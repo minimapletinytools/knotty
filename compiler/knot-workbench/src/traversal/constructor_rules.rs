@@ -29,12 +29,13 @@ impl Walker<'_> {
             let Some(knot_checker::ty::Structure::Fn(state, _)) = sub.head_normal(scheme.ty) else {
                 return unsupported("constructor rule needs field feeds");
             };
-            // One field: its plain value. Several: plain values or feeds.
-            let plain = arity == 1 || !valid_feed_shape(&mut sub, state, arity);
+            if !valid_feed_shape(&mut sub, state, arity) {
+                return unsupported("constructor rule needs one valid Feed per field");
+            }
             let feeds = (0..arity).map(|i| format!("feed{i}")).collect::<Vec<_>>();
             let values = feeds
                 .iter()
-                .map(|f| if plain { f.clone() } else { format!("{f}.value") })
+                .map(|f| format!("{f}.value"))
                 .collect::<Vec<_>>();
             let requests = (0..arity)
                 .map(|i| format!("request{i}"))
@@ -54,7 +55,7 @@ impl Walker<'_> {
                 .map(|(r, v)| format!("fits {r} {v}"))
                 .collect::<Vec<_>>()
                 .join(" && ");
-            self.probes.check(&format!("{source}validate {} request = case rule {} request of\n  Snag -> True\n  Splice -> True\n  Unravel ({}) -> fits request {value} && {checks}\n", group(&feeds), group(&feeds), group(&requests)))?;
+            self.probes.check(&format!("{source}validate {} request = case rule {} request of\n  Nothing -> True\n  Just ({}) -> fits request {value} && {checks}\n", group(&feeds), group(&feeds), group(&requests)))?;
         }
         Ok(())
     }
@@ -81,15 +82,7 @@ impl Walker<'_> {
             .iter()
             .map(|a| candidates::feed_type(a.ty.as_ref().unwrap()).source())
             .collect::<Vec<_>>();
-        let plain = args
-            .iter()
-            .map(|a| a.ty.as_ref().unwrap().source())
-            .collect::<Vec<_>>();
-        let mut declarations = format!(
-            "states :: {}\nstates = undefined\nvalues :: {}\nvalues = undefined\n",
-            group(&feeds),
-            group(&plain)
-        );
+        let mut declarations = format!("states :: {}\nstates = undefined\n", group(&feeds));
         for (i, rule) in rules.iter().enumerate() {
             declarations.push_str(&format!("rule{i} =\n{}", indent(rule)));
         }
@@ -98,11 +91,6 @@ impl Walker<'_> {
         let states = checked
             .schemes
             .get(&knot_checker::solve::SchemeKey::TopLevel("states".into()))
-            .unwrap()
-            .ty;
-        let values = checked
-            .schemes
-            .get(&knot_checker::solve::SchemeKey::TopLevel("values".into()))
             .unwrap()
             .ty;
         rules = rules
@@ -120,13 +108,10 @@ impl Walker<'_> {
                 let Some(knot_checker::ty::Structure::Fn(state, _)) = sub.head_normal(ty) else {
                     return Some(rule);
                 };
-                // Keep a rule whose inputs match this specialization, as
-                // plain values or (for several fields) as feeds.
-                let mut as_values = sub.clone();
-                if knot_checker::unify::unify(&mut as_values, state, values).is_ok()
-                    || (args.len() > 1
-                        && knot_checker::unify::unify(&mut sub, state, states).is_ok())
-                {
+                if !valid_feed_shape(&mut sub, state, args.len()) {
+                    return Some(rule); // Let normal registration report malformed contracts.
+                }
+                if knot_checker::unify::unify(&mut sub, state, states).is_ok() {
                     Some(rule)
                 } else {
                     None
@@ -192,7 +177,7 @@ impl Walker<'_> {
         let plan = call_frame::CallPlan::new(checked, args.len())?;
         Ok(plan
             .try_select(rules.len())?
-            .map(|(selected, input)| (plan.with_feeds(&rules[selected]), input)))
+            .map(|(selected, input)| (rules[selected].clone(), input)))
     }
 }
 
@@ -270,5 +255,5 @@ pub(super) fn exact_constructor_rule(constructor: &GlobalName, types: &[Ty]) -> 
         .map(|n| format!("Just {n}"))
         .collect::<Vec<_>>();
     let skipped = vec!["Nothing".to_owned(); names.len()];
-    format!("\\_ request -> case request of\n  Nothing -> Unravel ({})\n  Just candidate -> case candidate of\n    {} -> Unravel ({})\n    _ -> Splice", group(&skipped), constructor_pattern(constructor, &names), group(&requests))
+    format!("\\_ request -> case request of\n  Nothing -> Just ({})\n  Just candidate -> case candidate of\n    {} -> Just ({})\n    _ -> Nothing", group(&skipped), constructor_pattern(constructor, &names), group(&requests))
 }

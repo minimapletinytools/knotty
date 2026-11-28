@@ -43,11 +43,7 @@ pub(super) struct SourceCall {
     pub bodies: Vec<CallbackBody>,
 }
 pub(super) struct PreparedCall {
-    /// The selected rule takes its value inputs plain, not as feeds.
-    pub plain: bool,
     pub call: SourceCall,
-    /// Callbacks the selected rule takes as plain functions, with no companion.
-    pub forward_only: BTreeSet<usize>,
     pub policies: BTreeMap<usize, String>,
     pub generated: String,
     pub selected: usize,
@@ -83,19 +79,8 @@ impl Walker<'_> {
         let mut generated = BTreeSet::new();
         let mut generated_declarations = String::new();
         let mut contracts = Vec::new();
-        let mut forward_only = BTreeSet::new();
         let inferred_selection = if policies.is_empty() && call.bodies.is_empty() {
             let (selected, inferred) = self.infer_companions(&call)?;
-            forward_only = call
-                .args
-                .iter()
-                .enumerate()
-                .filter(|(i, arg)| {
-                    matches!(arg.ty, Some(Ty::Function(..)))
-                        && !inferred.iter().any(|(argument, _)| argument == i)
-                })
-                .map(|(i, _)| i)
-                .collect();
             contracts = inferred;
             Some(selected)
         } else {
@@ -140,17 +125,14 @@ impl Walker<'_> {
             let Ty::Function(output_request, result) = &**rest else {
                 return unsupported("body unravel contract needs an output request");
             };
-            // One argument: its plain value. Several: plain values, or feeds.
-            let (plain_state, feed_state, expected_request) = if inputs.len() == 1 {
+            let (expected_state, expected_request) = if inputs.len() == 1 {
                 (
-                    inputs[0].clone(),
-                    None,
+                    candidates::feed_type(&inputs[0]),
                     Ty::Named("Maybe".into(), vec![inputs[0].clone()]),
                 )
             } else {
                 (
-                    Ty::Tuple(inputs.clone()),
-                    Some(Ty::Tuple(inputs.iter().map(candidates::feed_type).collect())),
+                    Ty::Tuple(inputs.iter().map(candidates::feed_type).collect()),
                     Ty::Tuple(
                         inputs
                             .iter()
@@ -159,9 +141,8 @@ impl Walker<'_> {
                     ),
                 )
             };
-            let takes_feeds = Some(&**state) == feed_state.as_ref();
-            if !(takes_feeds || **state == plain_state)
-                || **result != Ty::Named("Unravelled".into(), vec![expected_request])
+            if **state != expected_state
+                || **result != Ty::Named("Maybe".into(), vec![expected_request])
             {
                 return unsupported(
                     "generated companions require one Maybe request per callback argument",
@@ -170,31 +151,12 @@ impl Walker<'_> {
             let body = self.generate_body_in(arg, output_request, ambient)?;
             generated_declarations.push_str(&body.declarations);
             call.declarations.push_str(&body.declarations);
-            // Generated code works on feeds throughout. For a companion that
-            // takes plain values, wrap each value as a feed with no pin.
-            let expression = if takes_feeds {
-                body.factory
-            } else {
-                let names = (0..inputs.len())
-                    .map(|n| format!("value{n}"))
-                    .collect::<Vec<_>>();
-                let feeds = names
-                    .iter()
-                    .map(|n| format!("{{ value = {n}, pinned = Nothing }}"))
-                    .collect::<Vec<_>>();
-                format!(
-                    "(\\actual {} request -> {} actual {} request)",
-                    group(&names),
-                    body.factory,
-                    group(&feeds)
-                )
-            };
             policies.insert(
                 i,
                 CallbackFactory {
                     function: call.name.clone(),
                     argument: i,
-                    expression,
+                    expression: body.factory,
                 },
             );
             generated.insert(i);
@@ -202,7 +164,7 @@ impl Walker<'_> {
         if policies.keys().any(|i| *i >= call.args.len()) {
             return unsupported("source callback position is outside the forward call");
         }
-        if policies.len() + forward_only.len() == call.args.len() {
+        if policies.len() == call.args.len() {
             return unsupported("source companion calls need at least one ordinary value argument");
         }
         for (i, policy) in &policies {
@@ -225,8 +187,6 @@ impl Walker<'_> {
                         forward,
                         companion: scheme(&format!("companion{i}")).ty,
                     }
-                } else if forward_only.contains(&i) {
-                    UnravelArgument::InferredCallback(forward)
                 } else {
                     UnravelArgument::Value(forward)
                 }
@@ -263,7 +223,6 @@ impl Walker<'_> {
         .ok_or_else(|| {
             EditError::Unsupported("no compatible higher-order unravel annotation".into())
         })?;
-        let plain = selected.plain;
         let mut sub = selected.substitution;
         let input = Ty::read(&mut sub, selected.input_constraint)?;
         let companions = selected
@@ -271,29 +230,17 @@ impl Walker<'_> {
             .iter()
             .map(|c| Ok((c.argument, Ty::read(&mut sub, c.companion)?)))
             .collect::<Result<BTreeMap<_, _>, EditError>>()?;
-        let mut rule_type = candidates::written_rule_type(
+        let mut rule_type = candidates::rule_type(
             call.args
                 .iter()
                 .enumerate()
-                .filter(|(i, _)| !policies.contains_key(i) && !forward_only.contains(i))
+                .filter(|(i, _)| !policies.contains_key(i))
                 .map(|(_, arg)| arg.ty.clone().unwrap()),
             &call.request_type,
             input.clone(),
-            plain,
         );
-        // Leading parameters, in argument order: a companion, or the callback itself.
-        for i in (0..call.args.len()).rev() {
-            let leading = if let Some(companion) = companions.get(&i) {
-                companion.clone()
-            } else if forward_only.contains(&i) {
-                call.args[i].ty.clone().unwrap()
-            } else {
-                continue;
-            };
-            rule_type = Ty::Function(Box::new(leading), Box::new(rule_type));
-        }
-        for i in &forward_only {
-            self.pin_source_dependencies(call.args[*i].clone())?;
+        for companion in companions.values().rev() {
+            rule_type = Ty::Function(Box::new(companion.clone()), Box::new(rule_type));
         }
         // Freeze source dependencies, including transitive lexical/global
         // captures and factory code. This needs neither Eq nor decoding of a
@@ -317,9 +264,6 @@ impl Walker<'_> {
             self.pin_source_dependencies(Site {
                 recipe: None,
                 candidate_source: false,
-                via: None,
-                lash: None,
-                cleat: None,
                 synthetic: false,
                 expr: factory.body.clone(),
                 module: checked.canonical.name.clone(),
@@ -337,9 +281,7 @@ impl Walker<'_> {
             })?;
         }
         Ok(PreparedCall {
-            plain,
             call,
-            forward_only,
             policies: policies
                 .into_iter()
                 .map(|(i, p)| (i, p.expression))
@@ -407,39 +349,19 @@ impl Walker<'_> {
             .collect::<Result<Vec<_>, EditError>>()?;
         Ok((selected.index, contracts))
     }
-    /// `site` is the higher-order call itself: a `Splice` replaces all of it.
-    pub(super) fn higher_order_call(
-        &mut self,
-        call: SourceCall,
-        site: &Site,
-        incoming: &TypedValue,
-    ) -> Result<(), EditError> {
-        let request_type = call.request_type.clone();
+    pub(super) fn higher_order_call(&mut self, call: SourceCall) -> Result<(), EditError> {
         let PreparedCall {
             mut call,
             policies,
-            forward_only,
             selected,
             input,
-            plain,
             ..
         } = self.prepare_companions(call, "")?;
-        let leading = (0..call.args.len())
-            .filter_map(|i| {
-                if policies.contains_key(&i) {
-                    Some(format!("companion{i}"))
-                } else if forward_only.contains(&i) {
-                    Some(format!("arg{i}"))
-                } else {
-                    None
-                }
-            })
-            .collect::<Vec<_>>();
         let values = call
             .args
             .into_iter()
             .enumerate()
-            .filter(|(i, _)| !policies.contains_key(i) && !forward_only.contains(i))
+            .filter(|(i, _)| !policies.contains_key(i))
             .collect::<Vec<_>>();
         for (_, arg) in &values {
             self.reject_partial_solver_pin(arg)?;
@@ -455,20 +377,9 @@ impl Walker<'_> {
             };
             states.push(format!("{{ value = arg{i}, pinned = {pin} }}"));
         }
-        if plain {
-            // The rule takes values. Pins are still retained above and
-            // checked at the end; the rule just does not see them.
-            states = values.iter().map(|(i, _)| format!("arg{i}")).collect();
-        }
         let state_types = values
             .iter()
-            .map(|(_, arg)| {
-                if plain {
-                    arg.ty.clone().unwrap()
-                } else {
-                    candidates::feed_type(arg.ty.as_ref().unwrap())
-                }
-            })
+            .map(|(_, arg)| candidates::feed_type(arg.ty.as_ref().unwrap()))
             .collect::<Vec<_>>();
         let state_type = if state_types.len() == 1 {
             state_types[0].clone()
@@ -482,19 +393,19 @@ impl Walker<'_> {
         ));
         // The original checked declarations already include `request`.
         self.probes.declarations = call.declarations;
+        let companions = policies
+            .keys()
+            .map(|i| format!("companion{i}"))
+            .collect::<Vec<_>>();
         let (proposal, _) = self.probes.evaluate_lazy_call(
-            &format!("rule{} {}", selected, leading.join(" ")),
+            &format!("rule{} {}", selected, companions.join(" ")),
             &[("states", state_type), ("request", call.request_type)],
-            &Ty::Named("Unravelled".into(), vec![input.clone()]),
+            &Ty::Named("Maybe".into(), vec![input.clone()]),
         )?;
-        let request = match self.probes.unravelled_payload(&proposal, &input)? {
-            RuleAnswer::Unravel(value) => value,
-            RuleAnswer::Splice => return self.materialize(site, incoming, &request_type),
-            RuleAnswer::Snag => {
-                self.note_snag(site, incoming);
-                return Err(EditError::RuleFailed);
-            }
-        };
+        let request = self
+            .probes
+            .maybe_payload(&proposal, &input)?
+            .ok_or(EditError::RuleFailed)?;
         if values.len() == 1 {
             return self.schedule(values.into_iter().next().unwrap().1, request, input);
         }

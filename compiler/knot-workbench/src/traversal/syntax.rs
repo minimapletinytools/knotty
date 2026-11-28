@@ -2,24 +2,8 @@ use super::*;
 use knot_syntax::ast::pattern::PatternLiteral;
 use std::{cell::RefCell, collections::BTreeSet};
 
-/// The call that led into a function body, with the request it was given. A
-/// replacement that cannot be made in the body is made here.
-pub(super) struct Caller {
-    pub site: Site,
-    pub request: TypedValue,
-    pub ty: Ty,
-}
 #[derive(Clone)]
 pub(super) struct Site {
-    /// The innermost bodied call this expression was reached through.
-    pub via: Option<Arc<Caller>>,
-    /// The outermost expression producing the same value as this one: the
-    /// start of the chain of calls that each pass the value on as their last
-    /// argument. A lasher is added there. `None` when this is that expression.
-    pub lash: Option<Arc<Site>>,
-    /// The first `@cleat` expression passed on the way down this chain, with
-    /// its mark: a lasher goes right after it, in preference to the very end.
-    pub cleat: Option<Arc<Site>>,
     /// Synthesized aggregate shell with original child spans, never a patch target.
     pub synthetic: bool,
     /// Candidate AST spans belong to the checked new revision. Original lexical
@@ -36,15 +20,9 @@ pub(super) struct Site {
     pub ty: Option<Ty>,
 }
 impl Site {
-    pub fn lash_root(&self) -> Arc<Site> {
-        self.lash.clone().unwrap_or_else(|| Arc::new(self.clone()))
-    }
     pub fn child(&self, expr: &Spanned<CExpr>) -> Self {
         Self {
             synthetic: false,
-            lash: None,
-            cleat: None,
-            via: self.via.clone(),
             candidate_source: self.candidate_source,
             recipe: None,
             projections: vec![],

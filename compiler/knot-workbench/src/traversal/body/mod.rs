@@ -60,8 +60,8 @@ impl Walker<'_> {
         output_request: &Ty,
         ambient: &str,
     ) -> Result<GeneratedBody, EditError> {
-        if self.body_depth >= 8 {
-            return unsupported("callback body compilation exceeded 8 nested companions");
+        if self.body_depth >= 16 {
+            return unsupported("callback body compilation exceeded 16 nested companions");
         }
         self.body_depth += 1;
         let result = self.compile_body(callback, output_request, ambient);
@@ -111,9 +111,6 @@ impl Walker<'_> {
         let application = Site {
             recipe: None,
             candidate_source: false,
-            via: None,
-            lash: None,
-            cleat: None,
             synthetic: true,
             projections: vec![],
             module: callback.module.clone(),
@@ -147,16 +144,13 @@ impl Walker<'_> {
             dependencies: BTreeMap::new(),
         };
         let root = compiler.emit(application, output_request)?;
-        // The solve stays in Maybe; the factory lifts it into a rule's answer.
-        let outer = format!("{}Factory", compiler.prefix);
-        let factory = format!("{outer}Solve");
-        compiler.declarations.push_str(&format!("{outer} :: ({} -> {}) -> {} -> {} -> Unravelled (Maybe {})\n{outer} actual input request = orSnag ({factory} actual input request)\n", input.source(), output.source(), candidates::feed_type(input).source(), output_request.source(), input.source()));
+        let factory = format!("{}Factory", compiler.prefix);
         compiler.declarations.push_str(&format!("{factory} :: ({} -> {}) -> {} -> {} -> Maybe (Maybe {})\n{factory} actual input request = if fits request (actual input.value) then Just Nothing else do\n  (candidate, guard) <- {} input input.value request\n  if guard candidate && fits request (actual candidate) && pinAllows input (Just candidate) then Just (Just candidate) else Nothing\n", input.source(), output.source(), candidates::feed_type(input).source(), output_request.source(), input.source(), root.unravel));
         // Check every generated signature/evidence before any reverse execution.
         compiler.walker.probes.declarations = ambient.into();
         compiler.walker.probes.check(&compiler.declarations)?;
         Ok(GeneratedBody {
-            factory: outer,
+            factory,
             declarations: compiler.declarations,
         })
     }
@@ -182,9 +176,6 @@ impl Walker<'_> {
         self.pin_source_dependencies(Site {
             recipe: None,
             candidate_source: false,
-            via: None,
-            lash: None,
-            cleat: None,
             synthetic: true,
             projections: vec![],
             module: checked.canonical.name.clone(),
@@ -473,9 +464,6 @@ impl Compiler<'_, '_> {
             let body = Site {
                 recipe: None,
                 candidate_source: false,
-                via: None,
-                lash: None,
-                cleat: None,
                 synthetic: true,
                 projections: vec![],
                 module: call.name.module,
@@ -490,14 +478,13 @@ impl Compiler<'_, '_> {
         }
         let (selected, input_requests) = call.select()?;
         let mut selected_rule = call.rules[selected].clone();
-        selected_rule.ty = Some(candidates::written_rule_type(
+        selected_rule.ty = Some(candidates::rule_type(
             call.args.iter().map(|arg| arg.ty.clone().unwrap()),
             request,
             input_requests.clone(),
-            call.shape().1,
         ));
         self.walker.pin_source_dependencies(selected_rule)?;
-        let rule = call.with_feeds(&self.walker.source(&call.rules[selected])?);
+        let rule = self.walker.source(&call.rules[selected])?;
         self.unravel_apply(&rule, call.args, input_requests, forward)
     }
     fn unravel_apply(
@@ -537,10 +524,8 @@ impl Compiler<'_, '_> {
         let requests = (0..children.len())
             .map(|i| format!("part{i}"))
             .collect::<Vec<_>>();
-        // Generated code cannot replace the callback's shared body, so a
-        // rule's Splice is a failure here, as Snag is.
         let mut body = format!(
-            "do\n  {} <- unravelledToMaybe ((\n{}  ) {} request)\n",
+            "do\n  {} <- (\n{}  ) {} request\n",
             group(&requests),
             indent(&indent(rule)),
             group(&states)

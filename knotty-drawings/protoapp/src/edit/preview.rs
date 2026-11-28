@@ -29,9 +29,6 @@ pub enum PreviewRequest {
         session: String,
         snapshot: String,
         value: Value,
-        /// Lash first: add a new setter in preference to changing what is written.
-        #[serde(default)]
-        lash: bool,
     },
     Accept {
         session: String,
@@ -122,8 +119,7 @@ impl Editor {
                 session,
                 snapshot,
                 value,
-                lash,
-            } => self.preview_update(drawing, &session, &snapshot, &value, lash),
+            } => self.preview_update(drawing, &session, &snapshot, &value),
             PreviewRequest::Accept { session } => self.preview_finish(drawing, &session, true),
             PreviewRequest::Cancel { session } => self.preview_finish(drawing, &session, false),
         };
@@ -262,7 +258,6 @@ impl Editor {
         session: &str,
         snapshot: &str,
         value: &Value,
-        lash: bool,
     ) -> Result<Value, String> {
         let started = Instant::now();
         let preview = self
@@ -307,10 +302,6 @@ impl Editor {
         if self.engine.is_none() {
             self.engine = Some(crate::edit::new_engine().map_err(|e| e.to_string())?);
         }
-        self.engine
-            .as_mut()
-            .unwrap()
-            .set_strategy(crate::edit::strategy(lash));
         if preview.context.is_none() {
             let engine = self.engine.as_ref().unwrap();
             #[cfg(feature = "incremental")]
@@ -516,7 +507,6 @@ mod tests {
             self.editor.preview(
                 &mut self.drawing,
                 PreviewRequest::Update {
-                    lash: false,
                     session: "picker".into(),
                     snapshot,
                     value,
@@ -550,7 +540,6 @@ mod tests {
     fn previews_replace_one_undo_entry_and_cancel_preserves_prior_history() {
         let mut t = TestDrawing::new();
         let edit = EditRequest {
-            lash: false,
             snapshot: t.snapshot(),
             key: "0".into(),
             field: "cx".into(),
@@ -619,8 +608,7 @@ mod tests {
         t.begin();
         assert_eq!(t.update(json!([0, 0, 0]))["ok"], true);
         let before = t.source();
-        // No fill used to be refused here; a `set_no_fill` is lashed on now.
-            assert_eq!(t.update(json!("not a colour"))["ok"], false);
+        assert_eq!(t.update(Value::Null)["ok"], false);
         assert_eq!(t.source(), before);
         assert_eq!(t.update(json!([255, 99, 71]))["ok"], true);
         assert_eq!(t.source(), SOURCE);
@@ -640,8 +628,7 @@ mod tests {
                 assert_eq!(t.update(color)["ok"], true);
                 assert_eq!(t.source(), SOURCE);
             }
-            // No fill used to be refused here; a `set_no_fill` is lashed on now.
-            assert_eq!(t.update(json!("not a colour"))["ok"], false);
+            assert_eq!(t.update(Value::Null)["ok"], false);
             let displayed = t.drawing.last_good().unwrap();
             let candidate = displayed.snapshot.sources()[t.drawing.path()].clone();
             assert_ne!(displayed.scene, original_scene);
@@ -680,7 +667,6 @@ mod tests {
         let result = t.editor.preview(
             &mut t.drawing,
             PreviewRequest::Update {
-                lash: false,
                 session: "picker".into(),
                 snapshot: stale,
                 value: json!([1, 2, 3]),
