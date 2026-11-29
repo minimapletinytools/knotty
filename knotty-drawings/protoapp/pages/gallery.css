@@ -2,6 +2,7 @@
 body { margin: 0; }
 main { max-width: 70rem; margin: auto; padding: 2rem clamp(1rem, 5vw, 5rem) 4rem; }
 header, .stories { display: flex; align-items: center; justify-content: space-between; gap: 1rem; flex-wrap: wrap; }
+header nav { display: flex; gap: 1.25rem; flex-wrap: wrap; }
 header { padding-bottom: 1.5rem; border-bottom: 1px solid #acae9e; }
 h1, h2 { font-family: "DM Serif Text", Georgia, serif; font-weight: 500; margin: 0; }
 h1 { font-size: clamp(3rem, 7vw, 5.5rem); letter-spacing: -.06em; }

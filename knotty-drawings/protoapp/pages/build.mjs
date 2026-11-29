@@ -69,6 +69,7 @@ for (const name of storyFiles) {
     `<a href="../unravel/?story=${slug}" target="_top" class="back-link">← Unravelling stories</a>`);
 }
 const repositorySource = "https://github.com/minimapletinytools/knotty/tree/" + (process.env.GITHUB_SHA || "main");
+const repositoryFile = repositorySource.replace("/tree/", "/blob/") + "/";
 await mkdir(path.join(out, "unravel"), { recursive: true });
 await writeFile(path.join(out, "unravel", "index.html"), (await text("pages/unravel.html"))
   .replace("STORIES_JSON", JSON.stringify(unravelStories).replaceAll("<", "\\u003c"))
@@ -89,7 +90,8 @@ const cards = demos.map(([slug, title]) =>
 const needWork = unravelStories.filter(story => story.status !== "works").length;
 await writeFile(path.join(out, "index.html"), (await text("pages/index.html")).replace("<!-- drawings -->", cards.join("\n"))
   .replace("UNRAVEL_SUMMARY", `${unravelStories.length} small drawings, each showing one way an edit travels back to the source. ${needWork} mark what still needs work.`)
-  .replace("REPOSITORY_SOURCE", repositorySource));
+  .replace("REPOSITORY_README", repositoryFile + "README.md")
+  .replace("REPOSITORY_DESIGN", repositoryFile + "unravel-design.md"));
 await cp("pages/gallery.css", path.join(out, "gallery.css"));
 await cp("../../LICENSE", path.join(out, "LICENSE"));
 await writeFile(path.join(out, ".nojekyll"), "");
