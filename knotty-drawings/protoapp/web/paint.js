@@ -19,7 +19,7 @@ class PaintSession {
   }
   pick(value) {
     if (this.finishing) return;
-    this.pending = { value };
+    this.last = this.pending = { value };
     this.pump();
   }
   pump() {

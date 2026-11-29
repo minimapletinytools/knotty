@@ -1,0 +1,16 @@
+-- story: Read-only source is not edited
+-- group: 7. Writing a rule
+-- status: works
+-- try: Change the radius. size is marked @belay and nothing says its use may be replaced, so the
+--   edit is refused.
+-- reject: edit 0 r 45
+module Story exposing (..)
+
+import KnottyDrawings exposing (..)
+import Types exposing (..)
+
+@belay
+size :: Float
+size = 30
+
+program = svg 240 160 [circle 120 80 size |> set_fill tomato]

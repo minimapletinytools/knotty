@@ -358,15 +358,18 @@ impl Walker<'_> {
                 },
                 CExpr::Var(r) => {
                     let name = reference(r, &site.module);
-                    if !read_only
-                        && name.module != self.snapshot.graph.entry().program.canonical.name
+                    let entry = &self.snapshot.graph.entry().program.canonical.name;
+                    let Some(f) = self.definition(&name) else {
+                        // A library name with no source to read.
+                        if !read_only && name.module != *entry {
+                            return Ok(Focus::Computed(site.projected(projection.clone(), None)));
+                        }
+                        return Err(EditError::Unsupported("opaque projected source".into()));
+                    };
+                    if !f.params.is_empty()
+                        || f.annotations.iter().any(|a| a.key == "unravel")
+                        || (!read_only && !self.own(&name, &f))
                     {
-                        return Ok(Focus::Computed(site.projected(projection.clone(), None)));
-                    }
-                    let f = self
-                        .definition(&name)
-                        .ok_or_else(|| EditError::Unsupported("opaque projected source".into()))?;
-                    if !f.params.is_empty() || f.annotations.iter().any(|a| a.key == "unravel") {
                         return Ok(Focus::Computed(site.projected(projection.clone(), None)));
                     }
                     Site {
@@ -426,13 +429,16 @@ impl Walker<'_> {
                     }
                     CExpr::Var(r) => {
                         let name = reference(r, &base.module);
-                        if name.module != self.snapshot.graph.entry().program.canonical.name {
-                            break;
-                        }
+                        let entry = &self.snapshot.graph.entry().program.canonical.name;
                         let Some(f) = self.definition(&name) else {
+                            if name.module != *entry {
+                                break;
+                            }
                             return true;
                         };
-                        if !f.params.is_empty() || f.annotations.iter().any(|a| a.key == "unravel")
+                        if !f.params.is_empty()
+                            || f.annotations.iter().any(|a| a.key == "unravel")
+                            || !self.own(&name, &f)
                         {
                             break;
                         }

@@ -139,13 +139,12 @@ impl Walker<'_> {
             )
         })?;
         let root = &recipe.root;
-        if site.locked
-            || site.fixed
-            || root.locked
-            || root.fixed
-            || root.module != self.snapshot.graph.entry().program.canonical.name
-        {
+        if site.locked || site.fixed || root.locked || root.fixed {
             return unsupported("this source construction is pinned or read-only");
+        }
+        // A construction in source that cannot be edited: a snag.
+        if !self.editable(root) {
+            return self.snag(site);
         }
         let value = self.choose_candidate(site, request, ty)?.edit;
         let key = (root.expr.span.start, root.expr.span.end);
@@ -157,6 +156,7 @@ impl Walker<'_> {
         }
         self.changed_spans
             .insert((recipe.affected.start, recipe.affected.end));
+        self.stepped = true;
         self.recipes.insert(key, PendingRecipe { recipe, value });
         Ok(())
     }

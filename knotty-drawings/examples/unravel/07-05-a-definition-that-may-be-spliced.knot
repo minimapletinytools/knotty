@@ -1,0 +1,20 @@
+-- story: A definition that may be replaced where it is used
+-- group: 7. Writing a rule
+-- status: works
+-- try: Change the radius of the left circle. size is marked @belay, so the 30 is not edited: the
+--   edit snags there. size is also marked @splice, so that use of it is replaced by the number
+--   asked for, and the right circle keeps reading size. Without @splice the edit is refused.
+-- check: edit 0 r 45
+-- source: size = 30
+-- source: [circle 70 80 (45.0) |> set_fill tomato, circle 170 80 size |> set_fill tomato]
+module Story exposing (..)
+
+import KnottyDrawings exposing (..)
+import Types exposing (..)
+
+@splice
+@belay
+size :: Float
+size = 30
+
+program = svg 240 160 [circle 70 80 size |> set_fill tomato, circle 170 80 size |> set_fill tomato]

@@ -17,7 +17,7 @@ pub use geometry::GeometryCheck;
 #[cfg(not(target_os = "wasi"))]
 pub use geometry::GeometryTask;
 use knot_workbench::{
-    traversal::{ConstructorRule, Request, SourceEditor},
+    traversal::{ConstructorRule, Lashing, Request, SourceEditor},
     unravel::{EditError, EditLimits},
 };
 pub use preview::PreviewRequest;
@@ -113,6 +113,17 @@ pub fn new_engine() -> Result<SourceEditor, EditError> {
     ]))
 }
 
+/// What an edit says about lashing: the lashers it may add, by name. The
+/// drawing library names each setter after the property it sets.
+pub(crate) fn lashing(lashers: &[&str]) -> Lashing {
+    Lashing {
+        lashers: lashers.iter().map(|name| name.to_string()).collect(),
+        cleats: None,
+    }
+}
+/// The shape functions a new shape may be written with.
+pub(crate) const MAKERS: [&str; 6] = ["rect", "rounded_rect", "circle", "ellipse", "line", "text"];
+
 impl Editor {
     pub fn new(preview: bool) -> Self {
         Editor {
@@ -154,7 +165,8 @@ impl Editor {
     }
 
     pub fn apply(&mut self, drawing: &mut Drawing, edit: &EditRequest) -> Value {
-        let result = self.apply_request(drawing, &edit.snapshot, |render| {
+        // A property edit may add the setter for that property at a cleat.
+        let result = self.apply_request(drawing, &edit.snapshot, lashing(&[&edit.field]), |render| {
             let key = render.source_key(&edit.key)?;
             let node = crate::find_node(&render.scene, &edit.key).ok_or("unknown scene element")?;
             if node["props"].get(&edit.field).is_none() {
@@ -176,7 +188,7 @@ impl Editor {
     }
 
     pub fn apply_whip(&mut self, drawing: &mut Drawing, edit: &crate::whips::WhipEdit) -> Value {
-        let result = self.apply_request(drawing, &edit.snapshot, |render| {
+        let result = self.apply_request(drawing, &edit.snapshot, Lashing::default(), |render| {
             let whip = render
                 .whips
                 .get(edit.index)
@@ -194,6 +206,7 @@ impl Editor {
         &mut self,
         drawing: &mut Drawing,
         revision: &str,
+        lashing: Lashing,
         resolve: impl FnOnce(&crate::drawing::Render) -> Result<(String, Request), String>,
     ) -> Result<(), String> {
         if self.active_preview.is_some() {
@@ -208,6 +221,7 @@ impl Editor {
         if self.engine.is_none() {
             self.engine = Some(new_engine().map_err(|e| e.to_string())?);
         }
+        self.engine.as_mut().unwrap().set_lashing(lashing);
         let before = render.snapshot.sources()[render.snapshot.entry_path()].clone();
         let prepared = self
             .engine

@@ -179,6 +179,7 @@ type Node
 
 -- Defaults (SVG initial values) ------------------------------------------------
 
+@splice
 black :: Color
 black = Rgb 0 0 0
 

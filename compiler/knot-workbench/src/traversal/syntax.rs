@@ -2,8 +2,27 @@ use super::*;
 use knot_syntax::ast::pattern::PatternLiteral;
 use std::{cell::RefCell, collections::BTreeSet};
 
+/// A call that was unravelled into, with the request it was given: into a
+/// function body, or into the arguments of a `@splice` function.
+pub(super) struct Caller {
+    /// The call is a use of a `@splice` definition: a snag inside is
+    /// answered by replacing the call.
+    pub splice: bool,
+    pub site: Site,
+    pub request: TypedValue,
+    pub ty: Ty,
+}
+/// A rule argument, by where it is written.
+pub(super) type Input = (Vec<String>, u32, u32);
 #[derive(Clone)]
 pub(super) struct Site {
+    /// The innermost bodied call this expression was reached through.
+    pub via: Option<Arc<Caller>>,
+    /// The rule argument this expression was reached under: what is pinned
+    /// when unravelling below it snags. With it, how many calls had been
+    /// unravelled into when it was marked, which tells whether it or `via`
+    /// is the nearer one. See `Walker::snag`.
+    pub input: Option<Arc<(Input, usize)>>,
     /// Synthesized aggregate shell with original child spans, never a patch target.
     pub synthetic: bool,
     /// Candidate AST spans belong to the checked new revision. Original lexical
@@ -20,9 +39,21 @@ pub(super) struct Site {
     pub ty: Option<Ty>,
 }
 impl Site {
+    /// How many calls this expression was reached through.
+    pub fn depth(&self) -> usize {
+        let mut depth = 0;
+        let mut via = self.via.as_ref();
+        while let Some(caller) = via {
+            depth += 1;
+            via = caller.site.via.as_ref();
+        }
+        depth
+    }
     pub fn child(&self, expr: &Spanned<CExpr>) -> Self {
         Self {
             synthetic: false,
+            input: self.input.clone(),
+            via: self.via.clone(),
             candidate_source: self.candidate_source,
             recipe: None,
             projections: vec![],

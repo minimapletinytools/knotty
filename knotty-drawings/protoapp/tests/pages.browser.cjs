@@ -283,7 +283,7 @@ async function checkLanternWaddle(page) {
     await page.locator("#comment-status", { hasText: "Copied 2" }).waitFor();
     const notes = await page.evaluate(() => navigator.clipboard.readText());
     assert.match(notes, /^# Review comments on the Unravelling stories\n\n2 of \d+ stories have a comment\./);
-    assert.match(notes, /## Tidy source after a list grows \(needs work\)\nFile: knotty-drawings\/examples\/unravel\/\S+\.knot\nStory: unravel\/\?story=tidy-source-after-growth\n\nWrap the new element\.\nSecond line\./);
+    assert.match(notes, /## A new shape is written as a call \(works\)\nFile: knotty-drawings\/examples\/unravel\/\S+\.knot\nStory: unravel\/\?story=tidy-source-after-growth\n\nWrap the new element\.\nSecond line\./);
     assert.match(notes, /\(needs work\)\nFile: \S+\nStory: unravel\/\?story=the-bezier-shapes\n\nThe handles should scale every shape\./);
     await page.goto(base + "unravel/?story=the-bezier-shapes");
     assert.equal(await page.getByLabel("Notes on this story").inputValue(), "The handles should scale every shape.");

@@ -1,11 +1,14 @@
 -- story: A setter that cannot say none
 -- group: 2. Setters and optional properties
 -- status: works
--- try: Set the fill to none. set_fill takes a Color, and no colour means no fill, so it is refused.
--- reject: edit 0 fill.paint null
+-- try: Set the fill to none. set_fill takes a Color and cannot say none. The cleat at the end is
+--   reached first, so a set_no_fill is added after it and the set_fill stays. Without that cleat
+--   the request would reach set_fill, snag there, and be refused.
+-- check: edit 0 fill.paint null
+-- source: |> set_fill tomato |> set_stroke dark_gray |> cleat |> set_no_fill]
 module Story exposing (..)
 
 import KnottyDrawings exposing (..)
 import Types exposing (..)
 
-program = svg 240 160 [circle 120 80 45 |> set_fill tomato |> set_stroke dark_gray]
+program = svg 240 160 [circle 120 80 45 |> set_fill tomato |> set_stroke dark_gray |> cleat]

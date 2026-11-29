@@ -738,7 +738,7 @@ pub fn project(snapshot: &ProjectSnapshot, name: &str) -> Result<Graph, String> 
         unreachable!()
     };
     let original = snapshot
-        .editable_source(snapshot.entry_path(), decl.span)
+        .entry_source(decl.span)
         .ok_or("This definition has no editable source.")?;
     let definition = program
         .definition(name)

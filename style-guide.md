@@ -46,6 +46,34 @@ does.
   (`DrawingUnravel`).
 - A callback's rule passed as an argument is called `rule` or `ruleF`.
 
+## What a rule takes
+
+- A rule with one input takes the plain value: `🧶not :: Bool -> Maybe Bool -> ...`.
+  It never takes a feed. With one input there is nowhere else to send a
+  request, so a pin tells it nothing.
+- A rule with several inputs takes a tuple of plain values, or a tuple of
+  feeds (`{ value, pinned }`) when it wants to send its request away from an
+  input that is pinned. Use feeds only when the rule reads `pinned`.
+- The same holds for the `unravel` field of a callback's `Unraveller`.
+
+## What a rule answers
+
+A rule returns `Unravelled s`. The type is the past participle; its
+constructors are what to do next.
+
+| Answer | Meaning |
+| --- | --- |
+| `Unravel s` | Ask `s` of the inputs |
+| `Splice` | Replace the call itself with the printed, materialized request |
+| `Snag` | This cannot be done here. A `@splice` use on the way back is replaced, or the request is sent to another input |
+
+- Write a rule's answers natively. Where the working-out is naturally in
+  `Maybe`, finish with `orSnag`, which turns `Nothing` into `Snag`.
+- A rule that takes a callback decides what the callback's `Splice` means.
+  `snagOnSplice` refuses it.
+- The record a higher-order rule receives for a callback is an `Unraveller`,
+  spelled with two l's like `Unravelled` and "unravelling".
+
 ## Constrictions and requests
 
 These are two different things, and the names keep them apart.
@@ -84,6 +112,8 @@ is no current value to adjust.
 | `...Back`, `back` | 🧶 for a rule, `rule` for a rule passed as an argument, `...Unravel` for a module | |
 | `...Request` as a type name | `...Constriction` | "Request" is for values |
 | seed | default | For the starting value of something being created |
+| replace, fail (as a rule's answer) | splice, snag | |
+| `Unraveler` (one l) | `Unraveller` | |
 
 ## Words held in reserve
 
@@ -98,12 +128,19 @@ settled.
 
 ## Annotations
 
+A mark with no value is written bare: `@lasher`. Arguments must follow the
+name directly, so `@cleat (e)` marks the expression `(e)`.
+
 | Annotation | On | Meaning |
 | --- | --- | --- |
 | `@unravel(🧶rule)` | A function or instance method | The rule that unravels it |
 | `@whip(control)` | A top-level binding | A control the application binds to that value |
 | `@position(x, y)` | An expression or definition | Where its knot sits in Tangle |
 | `@story("Group")` | A definition | Lists it in the Tangle storybook |
+| `@lasher`, `@lasher("name")` | A function | A request that names it may have it lashed on right after a cleat, or written as a call to make a new value. Unnamed, its name is the function's |
+| `@belay` | A definition | Its source is read-only: nothing inside it is edited, and an edit that would land there is a snag |
+| `@splice` | A definition | A use of it may be replaced by the printed request when unravelling through it snags |
+| `@cleat`, `@cleat("name")` | An expression or definition | The only place a lash goes: right after it. On a definition, every use of it is a cleat |
 
 Whip controls are named for what the control is (`IntSlider`, `ScaleHandle`),
 and their anchors for where it appears (`OnNode`, `OnNodes`).

@@ -9,7 +9,11 @@ pub use body::CallbackBody;
 mod callbacks;
 mod candidates;
 mod higher_order;
+mod lash;
+pub use lash::Lashing;
+use lash::{cleat_name, has, input_key};
 mod list_route;
+mod passes;
 mod locks;
 mod materialization;
 mod recipes;
@@ -65,6 +69,7 @@ pub struct OutputRequest<'a> {
 }
 pub struct SourceEditor {
     locked_bindings: Vec<String>,
+    lashing: Lashing,
     callbacks: Vec<CallbackFactory>,
     bodies: Vec<CallbackBody>,
     adapters: Vec<RequestAdapter>,
@@ -131,6 +136,7 @@ impl SourceEditor {
             locked_bindings: vec![],
             callbacks: vec![],
             bodies: vec![],
+            lashing: Lashing::default(),
             adapters: vec![],
             constructor_rules: vec![],
             products: vec![],
@@ -157,6 +163,14 @@ impl SourceEditor {
     pub fn with_request_adapters(mut self, adapters: Vec<RequestAdapter>) -> Self {
         self.adapters = adapters;
         self
+    }
+    /// What requests say about lashing: see [`Lashing`].
+    pub fn with_lashing(mut self, lashing: Lashing) -> Self {
+        self.lashing = lashing;
+        self
+    }
+    pub fn set_lashing(&mut self, lashing: Lashing) {
+        self.lashing = lashing;
     }
     /// Ordinary unravel contracts, in attachment order for each constructor.
     pub fn with_constructor_rules(mut self, rules: Vec<ConstructorRule>) -> Self {
@@ -346,6 +360,21 @@ impl SourceEditor {
         roots: &[std::path::PathBuf],
         limits: EditLimits,
     ) -> Result<SourceEdit, EditError> {
+        self.prepare_lashing(snapshot, context, requests, argument, roots, limits)
+    }
+    fn prepare_requests_once(
+        &self,
+        snapshot: &ProjectSnapshot,
+        context: &PreparedContext,
+        requests: &[OutputRequest<'_>],
+        argument: Option<&Request>,
+        roots: &[std::path::PathBuf],
+        limits: EditLimits,
+        snag_pins: &std::collections::BTreeSet<syntax::Input>,
+        snag: &lash::Slot<syntax::Input>,
+        growth: &lash::Slot<lash::LashPoint>,
+        halt: Option<&lash::Halt>,
+    ) -> Result<SourceEdit, EditError> {
         if requests.is_empty() {
             return unsupported("a source transaction needs at least one output request");
         }
@@ -398,6 +427,17 @@ impl SourceEditor {
             source_values: Default::default(),
             unravel_cache: Default::default(),
             obligations: vec![],
+            spliced: Default::default(),
+            spliced_calls: vec![],
+            patch_via: BTreeMap::new(),
+            snag: snag.clone(),
+            snag_pins: snag_pins.clone(),
+            halt: halt.cloned(),
+            growth: growth.clone(),
+            stepping: false,
+            stepped: false,
+            reversed: false,
+            step_proposals: vec![],
             guards: vec![],
         };
         if context.reuse_route
@@ -431,6 +471,7 @@ impl SourceEditor {
             return unsupported("source solving needs at least one attempt");
         }
         let mut accepted = None;
+        let mut failure = None;
         for attempt in 0..attempts {
             if attempt > 0 {
                 w.restart_attempt(&self.libraries)?;
@@ -482,10 +523,44 @@ impl SourceEditor {
                     | EditError::ValidationFailed
                     | EditError::ConflictingRequests,
                 ) if attempt + 1 < attempts => {}
-                Err(error) => return Err(error),
+                Err(error) => {
+                    failure = Some(error);
+                    break;
+                }
             }
         }
-        let (candidate, patches) = accepted.ok_or(EditError::ValidationFailed)?;
+        let (candidate, patches) = match accepted {
+            Some(accepted) => accepted,
+            None => {
+                let failure = failure.unwrap_or(EditError::ValidationFailed);
+                // Branches of one request may have converged on a shared
+                // value with different demands. Solve again one value at a
+                // time. If that fails too, report the original failure.
+                // It shows up two ways. Two demands on one literal are a
+                // conflict. A part of the request that held when it was
+                // visited and was broken by a later change (a drag that moves
+                // x and asks y to stay) only fails the final check.
+                let converged = outputs.len() == 1
+                    && w.user_locks.is_empty()
+                    && matches!(
+                        failure,
+                        EditError::ConflictingRequests | EditError::ValidationFailed
+                    );
+                if !converged {
+                    return Err(failure);
+                }
+                match w.solve_in_passes(&outputs[0], roots, &self.libraries) {
+                    Ok(solved) => solved,
+                    Err(
+                        EditError::RuleFailed
+                        | EditError::ValidationFailed
+                        | EditError::ConflictingRequests
+                        | EditError::Unsupported(_),
+                    ) => return Err(failure),
+                    Err(error) => return Err(error),
+                }
+            }
+        };
         let source_change = context
             .edit_domain
             .certify(snapshot, &candidate, &patches)?;
@@ -667,12 +742,50 @@ struct Walker<'a> {
     // Retain each input obligation, including unchanged siblings and pins.
     obligations: Vec<(Site, TypedValue, Ty)>,
     guards: Vec<(Site, String)>,
+    /// Spans of calls replaced as a whole. Patches inside them are dropped.
+    spliced: std::collections::BTreeSet<(u32, u32)>,
+    /// Those calls: what is reached through one is not unravelled further.
+    spliced_calls: Vec<Arc<syntax::Caller>>,
+    /// The call each literal patch was reached through, if any.
+    patch_via: BTreeMap<(u32, u32), Arc<syntax::Caller>>,
+    /// Where a lasher could be added after the first snag of this attempt.
+    snag: lash::Slot<syntax::Input>,
+    /// Rule inputs pinned because unravelling below them snagged before.
+    snag_pins: std::collections::BTreeSet<syntax::Input>,
+    /// This request lashes: stop at the first cleat it reaches.
+    halt: Option<lash::Halt>,
+    /// The first list literal this attempt added an element to.
+    growth: lash::Slot<lash::LashPoint>,
+    /// Solving in passes: each pass stops at the first source value it
+    /// changes, so the next starts from fresh values. See `passes.rs`.
+    stepping: bool,
+    stepped: bool,
+    reversed: bool,
+    step_proposals: Vec<(Site, TypedValue, Ty)>,
+}
+/// A rule's answer, read from its `Unravelled` value.
+pub(in crate::traversal) enum RuleAnswer {
+    Unravel(TypedValue),
+    Splice,
+    Snag,
 }
 impl Walker<'_> {
     fn validate_candidate(
         &mut self,
         roots: &[std::path::PathBuf],
         libraries: &knot_core::Program,
+    ) -> Result<(Arc<ProjectSnapshot>, Vec<LiteralPatch>, f64, f64), EditError> {
+        self.install_candidate(roots, libraries, true)
+    }
+    /// Check the source with the edits so far and evaluate it, so values read
+    /// from here on are the new ones. `check` also holds every retained
+    /// request against it; a pass that is not the last skips that, because its
+    /// requests were worked out from the old values.
+    fn install_candidate(
+        &mut self,
+        roots: &[std::path::PathBuf],
+        libraries: &knot_core::Program,
+        check: bool,
     ) -> Result<(Arc<ProjectSnapshot>, Vec<LiteralPatch>, f64, f64), EditError> {
         let recipes::Construction { patches, locations } = self.finish_recipes()?;
         self.validate_source_pins()?;
@@ -713,7 +826,9 @@ impl Walker<'_> {
         self.probes
             .install_candidate(self.snapshot, &updated, libraries)?;
         self.begin_candidate_values();
-        self.validate_obligations(true)?;
+        if check {
+            self.validate_obligations(true)?;
+        }
         Ok((
             Arc::new(updated),
             patches,
@@ -823,6 +938,8 @@ impl Walker<'_> {
         let site = Site {
             recipe: None,
             candidate_source: false,
+            via: None,
+            input: None,
             synthetic: false,
             projections: vec![],
             module: entry.clone(),
@@ -858,6 +975,19 @@ impl Walker<'_> {
                 _ => None,
             })
     }
+    fn through_spliced(&self, site: &Site) -> bool {
+        if self.spliced_calls.is_empty() {
+            return false;
+        }
+        let mut via = site.via.as_ref();
+        while let Some(caller) = via {
+            if self.spliced_calls.iter().any(|spliced| Arc::ptr_eq(spliced, caller)) {
+                return true;
+            }
+            via = caller.site.via.as_ref();
+        }
+        false
+    }
     fn fits(&mut self, s: &Site, r: &TypedValue, t: &Ty) -> Result<bool, EditError> {
         debug_assert_eq!(*t, Ty::from_value(r.value_type()));
         let current = self.source_value(s)?;
@@ -872,6 +1002,11 @@ impl Walker<'_> {
         }
     }
     fn walk_one(&mut self, s: Site, r: TypedValue, t: Ty) -> Result<(), EditError> {
+        // The call this was reached through has been replaced as a whole:
+        // nothing is asked of its inputs any more.
+        if self.through_spliced(&s) {
+            return Ok(());
+        }
         let mut completions = Vec::new();
         let result = self.walk_expansion(s, r, t, &mut completions);
         if result.is_ok() && !completions.is_empty() {
@@ -891,7 +1026,22 @@ impl Walker<'_> {
             self.visit_site()?;
             self.obligations.push((s.clone(), r.clone(), t.clone()));
             if self.fits(&s, &r, &t)? {
+                // An exact request that already fits is left alone for the
+                // rest of this pass, so a later request cannot break it. A
+                // request that asks for nothing (`Nothing`) holds nothing.
+                if self.stepping
+                    && matches!(&t, Ty::Named(name, _) if name == "Maybe")
+                    && self
+                        .probes
+                        .constructor_live(&r)
+                        .is_ok_and(|(name, _)| name.name == "Just")
+                {
+                    self.hold_values(&s, 0);
+                }
                 return Ok(());
+            }
+            if self.stepping && self.is_held(&s) {
+                return Err(EditError::ValidationFailed);
             }
             if s.fixed {
                 return unsupported("captured callback value is pinned");
@@ -899,8 +1049,15 @@ impl Walker<'_> {
             if self.solver_pinned(&s) {
                 return Err(EditError::ValidationFailed);
             }
+            // Pinned after a snag, and asked to change anyway.
+            if self.snag_pinned(&s) {
+                return self.snag(&s);
+            }
             if self.collect_proposals {
                 self.proposals.push(s.clone());
+            }
+            if self.stepping {
+                self.step_proposals.push((s.clone(), r.clone(), t.clone()));
             }
             if let Some((request, ty)) = self.adapt_request(&s, &r, &t)? {
                 r = request;
@@ -925,16 +1082,20 @@ impl Walker<'_> {
             ) {
                 if let Some((children, rule, input)) = self.default_product_rule(&s, &t)? {
                     self.remember_product_fields(&s, &children)?;
-                    return self.apply_field_rule(children, r, input, &rule);
+                    return self.apply_field_rule(&s, &t, children, r, input, &rule);
                 }
                 (r, t) = self.product_requests(&s, r, t)?;
             }
             return match &s.expr.node {
-                CExpr::Annotated(_, e) => {
-                    s = Site {
+                CExpr::Annotated(annotations, e) => {
+                    let inner = Site {
                         ty: s.ty.clone(),
                         ..s.child(e)
                     };
+                    if annotations.iter().any(|a| a.key == "cleat") {
+                        self.cleat(&s, cleat_name(annotations))?;
+                    }
+                    s = inner;
                     continue;
                 }
                 CExpr::Var(Ref::Local(n)) => {
@@ -946,21 +1107,56 @@ impl Walker<'_> {
                         next.ty = s.ty.clone();
                     }
                     next.fixed |= s.fixed;
+                    // The name stands for the same value as the expression
+                    // it is bound to, so it continues the use's chain.
+                    // A snag under the bound expression belongs to this use.
+                    next.input = s.input.clone();
                     s = next;
                     continue;
                 }
                 CExpr::Var(reference_) => {
                     let g = reference(reference_, &s.module);
                     if let Some(f) = self.definition(&g) {
-                        if f.params.is_empty()
-                            && g.module == self.snapshot.graph.entry().program.canonical.name
-                        {
+                        // A value marked `@cleat` is a cleat where it is used.
+                        if f.params.is_empty() && f.annotations.iter().any(|a| a.key == "cleat") {
+                            self.cleat(&s, cleat_name(&f.annotations))?;
+                        }
+                        // A value whose definition cannot be edited is
+                        // read like a call with no arguments. An edit
+                        // inside it is a snag, which replaces this use if
+                        // the definition is marked `@splice`.
+                        if f.params.is_empty() && !self.own(&g, &f) {
+                            let caller = Arc::new(syntax::Caller {
+                                splice: has(&f.annotations, "splice"),
+                                site: s.clone(),
+                                request: r.clone(),
+                                ty: t.clone(),
+                            });
+                            s = Site {
+                                recipe: None,
+                                candidate_source: false,
+                                via: Some(caller),
+                                input: s.input.clone(),
+                                synthetic: false,
+                                projections: vec![],
+                                module: g.module,
+                                expr: f.body,
+                                scope: 0,
+                                locked: s.locked,
+                                fixed: s.fixed,
+                                ty: s.ty.clone(),
+                            };
+                            continue;
+                        }
+                        if f.params.is_empty() && self.own(&g, &f) {
                             if self.shared_global(&s, &g, &r, &t, completions)? {
                                 return Ok(());
                             }
                             s = Site {
                                 recipe: None,
                                 candidate_source: false,
+                                via: s.via.clone(),
+                                input: s.input.clone(),
                                 synthetic: false,
                                 projections: vec![],
                                 module: g.module,
@@ -980,6 +1176,7 @@ impl Walker<'_> {
                     let taken = self.condition(&condition)?;
                     let mut selected = s.child(if taken { yes } else { no });
                     selected.ty = s.ty.clone();
+                    selected.input = s.input.clone();
                     s = selected;
                     continue;
                 }
@@ -1036,11 +1233,15 @@ impl Walker<'_> {
                 CExpr::List(_) => self.list(&s, r, t),
                 CExpr::App(_, _) | CExpr::BinOp(_, _, _) => self.call(s, r, t),
                 CExpr::Let(bs, b) => {
+                    let input = s.input.clone();
                     s = self.let_site(&s, bs, b)?;
+                    s.input = input;
                     continue;
                 }
                 CExpr::Case(value, arms) => {
+                    let input = s.input.clone();
                     s = self.case_site(&s, value, arms)?;
+                    s.input = input;
                     continue;
                 }
                 CExpr::FieldAccess(base, name) => {
@@ -1071,6 +1272,7 @@ impl Walker<'_> {
     }
     fn materialize(&mut self, s: &Site, r: &TypedValue, t: &Ty) -> Result<(), EditError> {
         self.reject_partial_solver_pin(s)?;
+        self.note_growth(s);
         if s.synthetic {
             return self.materialize_recipe(s, r, t);
         }
@@ -1084,13 +1286,11 @@ impl Walker<'_> {
         if s.locked {
             return unsupported("this source expression is pinned");
         }
-        let before = self
-            .snapshot
-            .editable_source(&module.path, s.expr.span)
-            .ok_or_else(|| {
-                EditError::Unsupported("this expression is in a read-only module".into())
-            })?
-            .to_string();
+        let Some(before) = self.snapshot.editable_source(&module.path, s.expr.span) else {
+            // Source that cannot be edited: a snag.
+            return self.snag(s);
+        };
+        let before = before.to_string();
         let candidate = self.choose_candidate(s, r, t)?;
         let mut replacement = candidate.edit;
         let source = &self.snapshot.sources()[self.snapshot.entry_path()];
@@ -1101,6 +1301,14 @@ impl Walker<'_> {
             self.probes.limits.source_bytes,
         )?;
         let key = (s.expr.span.start, s.expr.span.end);
+        if self
+            .spliced
+            .iter()
+            .any(|&(a, b)| a <= key.0 && key.1 <= b && (a, b) != key)
+        {
+            // The enclosing call is already being replaced as a whole.
+            return Ok(());
+        }
         if let Some(previous) = self.patches.get(&key) {
             if previous.replacement != replacement {
                 return Err(EditError::ConflictingRequests);
@@ -1110,6 +1318,10 @@ impl Walker<'_> {
                 return unsupported("overlapping source patches");
             }
             self.changed_spans.insert(key);
+            self.stepped = true;
+            if let Some(via) = &s.via {
+                self.patch_via.insert(key, via.clone());
+            }
             self.patch_locations.insert(
                 key,
                 vec![(key, knot_syntax::Span::new(0, replacement.len() as u32))],
@@ -1124,6 +1336,58 @@ impl Walker<'_> {
             );
         }
         Ok(())
+    }
+    /// Replace a whole call, a use of a `@splice` definition in source that
+    /// can be edited, because unravelling failed there. Edits already routed
+    /// out through its arguments are dropped: the printed value takes their
+    /// place.
+    fn splice_call(&mut self, caller: &Arc<syntax::Caller>) -> Result<(), EditError> {
+        // Requests recorded on the way through this call no longer apply:
+        // the call is replaced, and its own request is checked in their place.
+        let through = |site: &Site| {
+            let mut via = site.via.clone();
+            while let Some(found) = via {
+                if Arc::ptr_eq(&found, caller) {
+                    return true;
+                }
+                via = found.site.via.clone();
+            }
+            false
+        };
+        self.obligations.retain(|(site, _, _)| !through(site));
+        self.guards.retain(|(site, _)| !through(site));
+        let key = (caller.site.expr.span.start, caller.site.expr.span.end);
+        {
+            // Edits inside the call, and edits elsewhere that were reached
+            // through it (an argument's definition, say).
+            let inside = self
+                .patches
+                .keys()
+                .filter(|&&(a, b)| {
+                    (key.0 <= a && b <= key.1 && (a, b) != key)
+                        || self.patch_via.get(&(a, b)).is_some_and(|via| {
+                            let mut via = Some(via.clone());
+                            while let Some(found) = via {
+                                if Arc::ptr_eq(&found, caller) {
+                                    return true;
+                                }
+                                via = found.site.via.clone();
+                            }
+                            false
+                        })
+                })
+                .copied()
+                .collect::<Vec<_>>();
+            for span in inside {
+                self.patches.remove(&span);
+                self.changed_spans.remove(&span);
+                self.patch_locations.remove(&span);
+                self.patch_via.remove(&span);
+            }
+            self.spliced.insert(key);
+            self.spliced_calls.push(caller.clone());
+        }
+        self.materialize(&caller.site, &caller.request, &caller.ty)
     }
     fn list(
         &mut self,
@@ -1141,10 +1405,19 @@ impl Walker<'_> {
         self.route_constructor(site, ctor, fields.into(), request, request_type)
     }
 
-    fn call(&mut self, s: Site, r: TypedValue, t: Ty) -> Result<(), EditError> {
+    fn call(&mut self, mut s: Site, r: TypedValue, t: Ty) -> Result<(), EditError> {
         let (fun, args) = self.application_parts(&s, "")?;
         let request_name = self.probes.reference(&r)?;
         let call = self.checked_call(&s, fun, args, &t, &request_name, "")?;
+        // A call to a function marked `@cleat` is a cleat.
+        if call
+            .definition
+            .as_ref()
+            .is_some_and(|f| f.annotations.iter().any(|a| a.key == "cleat"))
+        {
+            let name = cleat_name(&call.definition.as_ref().unwrap().annotations);
+            self.cleat(&s, name)?;
+        }
         if call.definition.is_none() {
             return self.constructor(&s, call.name, call.args, r, t, call.output);
         }
@@ -1153,22 +1426,27 @@ impl Walker<'_> {
             || !call.bodies.is_empty()
             || call.has_companions()
         {
-            return self.higher_order_call(higher_order::SourceCall {
-                name,
-                args: call.args,
-                actuals: call.actuals,
-                declarations: call.declarations,
-                output: call.output,
-                request_type: t,
-                rules: call.rules.len(),
-                bodies: call.bodies,
-            });
+            return self.higher_order_call(
+                higher_order::SourceCall {
+                    name,
+                    args: call.args,
+                    actuals: call.actuals,
+                    declarations: call.declarations,
+                    output: call.output,
+                    request_type: t,
+                    rules: call.rules.len(),
+                    bodies: call.bodies,
+                },
+                &s,
+                &r,
+            );
         }
         let selection = if call.rules.is_empty() {
             None
         } else {
             Some(call.select()?)
         };
+        let shape = call.shape();
         let call_frame::CheckedCall {
             fun,
             args,
@@ -1185,13 +1463,23 @@ impl Walker<'_> {
             }
             let scope = self.scopes.len();
             self.scopes.push(self.scopes[fun.scope].clone());
-            for (p, a) in f.params.iter().zip(args) {
+            let caller = Arc::new(syntax::Caller {
+                splice: has(&f.annotations, "splice"),
+                site: s.clone(),
+                request: r.clone(),
+                ty: t.clone(),
+            });
+            for (p, mut a) in f.params.iter().zip(args) {
+                // An argument reached through the body belongs to this call.
+                a.via = Some(caller.clone());
                 self.bind_pattern(&p.node, a, scope, &name.module, false)?;
             }
             return self.schedule(
                 Site {
                     recipe: None,
                     candidate_source: false,
+                    via: Some(caller),
+                    input: s.input.clone(),
                     synthetic: false,
                     projections: vec![],
                     module: name.module,
@@ -1206,12 +1494,29 @@ impl Walker<'_> {
             );
         }
         let (selected, input) = selection.unwrap();
-        let expression = self.source(&rules[selected])?;
-        self.apply_rule(args, r, input, &expression)
+        let expression = call_frame::feeds_rule(&self.source(&rules[selected])?, shape.0, shape.1);
+        // A snag in a call to a `@splice` function, from its rule or from
+        // below its arguments, replaces the call.
+        let mut args = args;
+        if has(&f.annotations, "splice") {
+            let caller = Arc::new(syntax::Caller {
+                splice: true,
+                site: s.clone(),
+                request: r.clone(),
+                ty: t.clone(),
+            });
+            for a in &mut args {
+                a.via = Some(caller.clone());
+            }
+            s.via = Some(caller);
+        }
+        self.apply_rule(&s, &t, args, r, input, &expression)
     }
 
     fn apply_rule(
         &mut self,
+        site: &Site,
+        request_type: &Ty,
         args: Vec<Site>,
         r: TypedValue,
         input: Ty,
@@ -1220,13 +1525,16 @@ impl Walker<'_> {
         for arg in &args {
             self.reject_partial_solver_pin(arg)?;
         }
-        self.apply_field_rule(args, r, input, expression)
+        self.apply_field_rule(site, request_type, args, r, input, expression)
     }
 
     // Generated field routes and the standard cons rule ignore feeds and route
     // requests into children, where partial solver pins remain enforceable.
+    /// `site` is the call the rule answers for: a `Splice` replaces it.
     fn apply_field_rule(
         &mut self,
+        site: &Site,
+        request_type: &Ty,
         mut args: Vec<Site>,
         r: TypedValue,
         input: Ty,
@@ -1252,7 +1560,7 @@ impl Walker<'_> {
             states.push(format!("{{ value = arg{i}, pinned = {pin} }}"));
         }
         parameters.push("request".into());
-        values.push(r);
+        values.push(r.clone());
         let proposal = self.probes.call_typed(
             &format!(
                 "\\{} -> ({}) {} request",
@@ -1261,12 +1569,20 @@ impl Walker<'_> {
                 group(&states)
             ),
             &values,
-            &Ty::Named("Maybe".into(), vec![input.clone()]),
+            &Ty::Named("Unravelled".into(), vec![input.clone()]),
         )?;
-        let input_value = self
-            .probes
-            .maybe_payload(&proposal, &input)?
-            .ok_or(EditError::RuleFailed)?;
+        let input_value = match self.probes.unravelled_payload(&proposal, &input)? {
+            RuleAnswer::Unravel(value) => value,
+            RuleAnswer::Splice => return self.materialize(site, &r, request_type),
+            RuleAnswer::Snag => return self.snag(site),
+        };
+        // A snag below an argument pins that argument for the next attempt.
+        // One that is pinned already hands the snag to the call's own input.
+        for arg in &mut args {
+            if !self.snag_pinned(arg) {
+                arg.input = Some(Arc::new((input_key(arg), arg.depth())));
+            }
+        }
         if args.len() == 1 {
             return self.schedule(args.pop().unwrap(), input_value, input);
         }
@@ -1322,7 +1638,7 @@ impl Walker<'_> {
             {
                 return Ok(());
             }
-            return self.apply_rule(args, request, input, &expression);
+            return self.apply_rule(site, &request_type, args, request, input, &expression);
         }
         self.retain_argument_pins(&args)?;
         if let Some((expression, input)) =
@@ -1331,7 +1647,7 @@ impl Walker<'_> {
             if self.try_list_route(site, &request, &request_type)? {
                 return Ok(());
             }
-            return self.apply_field_rule(args, request, input, &expression);
+            return self.apply_field_rule(site, &request_type, args, request, input, &expression);
         }
         // Default adapter has the declared Maybe Parent contract. Other
         // requests need an explicit rule or instance materialization.
@@ -1345,12 +1661,9 @@ impl Walker<'_> {
         let (expression, input) = self
             .select_field_rule(site, &args, &request_type, &[expression])?
             .ok_or(EditError::RuleFailed)?;
-        match self.apply_field_rule(args, request.clone(), input, &expression) {
-            // The engine's exact default returns Nothing for a different variant.
-            // Only this default may hand off to the replacement boundary.
-            Err(EditError::RuleFailed) => self.materialize(site, &request, &request_type),
-            result => result,
-        }
+        // The exact default answers Splice for a different variant, like any
+        // rule that cannot express a request through its arguments.
+        self.apply_field_rule(site, &request_type, args, request, input, &expression)
     }
 }
 

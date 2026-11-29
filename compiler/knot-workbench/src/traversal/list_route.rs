@@ -31,7 +31,7 @@ impl Walker<'_> {
             || site.fixed
             || self.has_candidate_values()
             || !self.adapters.is_empty()
-            || site.module != self.snapshot.graph.entry().program.canonical.name
+            || !self.editable(site)
         {
             return Ok(false);
         }

@@ -159,6 +159,7 @@ impl Editor {
             if self.engine.is_none() {
                 self.engine = Some(new_engine().map_err(|e| e.to_string())?);
             }
+            self.engine.as_mut().unwrap().set_lashing(lashing(&MAKERS));
             let before = render.snapshot.sources()[render.snapshot.entry_path()].clone();
             let prepared = self
                 .engine

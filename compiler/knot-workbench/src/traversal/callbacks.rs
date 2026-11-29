@@ -53,7 +53,7 @@ impl Walker<'_> {
     }
 
     pub(super) fn is_pinned(&self, s: &Site, depth: usize) -> bool {
-        if s.fixed || depth > 128 || self.solver_pinned(s) {
+        if s.fixed || depth > 128 || self.solver_pinned(s) || self.snag_pinned(s) {
             return true;
         }
         if !s.projections.is_empty() {
@@ -64,8 +64,10 @@ impl Walker<'_> {
                 .get(n)
                 .is_none_or(|a| self.is_pinned(a, depth + 1));
         }
-        if !s.locked && s.module == self.snapshot.graph.entry().program.canonical.name {
-            return false;
+        if !s.locked && self.editable(s) {
+            // Solving in passes: an input is pinned once every source value
+            // it depends on has been decided.
+            return self.stepping && self.all_decided(s, depth + 1);
         }
         let pinned = |e: &Spanned<CExpr>| self.is_pinned(&s.child(e), depth + 1);
         match &s.expr.node {
@@ -76,6 +78,23 @@ impl Walker<'_> {
             CExpr::RecordUpdate(b, fs) => pinned(b) && fs.iter().all(|(_, e)| pinned(e)),
             CExpr::If(c, t, f) => pinned(c) && pinned(t) && pinned(f),
             CExpr::Let(bs, b) => pinned(b) && bs.iter().all(|(_, e)| pinned(e)),
+            // Source that cannot be edited may still read a value that can.
+            CExpr::Var(r) => {
+                let name = reference(r, &s.module);
+                self.definition(&name).is_none_or(|f| {
+                    !f.params.is_empty()
+                        || !self.own(&name, &f)
+                        || self.is_pinned(
+                            &Site {
+                                expr: f.body,
+                                module: name.module,
+                                scope: 0,
+                                ..s.clone()
+                            },
+                            depth + 1,
+                        )
+                })
+            }
             _ => true,
         }
     }
@@ -203,6 +222,8 @@ impl Walker<'_> {
                             fun = Site {
                                 recipe: None,
                                 candidate_source: false,
+                                via: None,
+                                input: None,
                                 synthetic: false,
                                 projections: vec![],
                                 module: g.module,

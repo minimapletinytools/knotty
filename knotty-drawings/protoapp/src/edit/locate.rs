@@ -43,6 +43,8 @@ impl Editor {
             if self.engine.is_none() {
                 self.engine = Some(new_engine().map_err(|e| e.to_string())?);
             }
+            // Looking for what is written, so nothing is lashed.
+            self.engine.as_mut().unwrap().set_lashing(Default::default());
             let engine = self.engine.as_ref().unwrap();
             // line -> fields whose edit rewrites a literal on that line
             let mut lines: BTreeMap<usize, Vec<&str>> = BTreeMap::new();

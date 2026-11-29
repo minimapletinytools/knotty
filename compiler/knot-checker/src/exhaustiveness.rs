@@ -321,6 +321,9 @@ pub enum WarningKind {
     /// This arm can never be reached — every earlier arm already matches
     /// everything it would.
     RedundantMatchArm,
+    /// A function marked both `@cleat` and `@lasher` that wraps a value:
+    /// every call a lash adds is itself a cleat, so lashings pile up after it.
+    CleatOnLasher,
 }
 
 /// The whole-module driver: walks every `CDecl::Fn`/`CDecl::Instance`
@@ -358,7 +361,28 @@ pub(crate) fn check_module_with_imports(
     let mut warnings = Vec::new();
     for d in decls {
         match &d.node {
-            CDecl::Fn(fndef) => walk_expr(&ctors, &fndef.body, &mut warnings),
+            CDecl::Fn(fndef) => {
+                let has = |key: &str| fndef.annotations.iter().any(|a| a.key == key);
+                // Only a lasher that wraps a value: one that makes a value is
+                // not added after a cleat, so nothing piles up.
+                let wraps = fndef.signature.as_ref().is_some_and(|signature| {
+                    use knot_canonical::ast::CType;
+                    let mut ty = &signature.node.ty;
+                    let mut last = None;
+                    while let CType::Fn(argument, rest) = ty {
+                        last = Some(&**argument);
+                        ty = rest;
+                    }
+                    last == Some(ty)
+                });
+                if has("cleat") && has("lasher") && wraps {
+                    warnings.push(Warning {
+                        span: d.span,
+                        kind: WarningKind::CleatOnLasher,
+                    });
+                }
+                walk_expr(&ctors, &fndef.body, &mut warnings)
+            }
             CDecl::Instance(inst) => {
                 for method in &inst.methods {
                     walk_expr(&ctors, &method.body, &mut warnings);
@@ -616,6 +640,17 @@ mod tests {
         let warnings = check_module_exhaustiveness(&cs);
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert_eq!(warnings[0].kind, WarningKind::NonExhaustiveMatch);
+    }
+
+    #[test]
+    fn a_lasher_that_is_also_a_cleat_is_a_warning() {
+        let cs = decls("@cleat\n@lasher\npaint :: Int -> Int -> Int\npaint a b = b\n");
+        let warnings = check_module_exhaustiveness(&cs);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert_eq!(warnings[0].kind, WarningKind::CleatOnLasher);
+        // One that makes a value is fine.
+        let cs = decls("@cleat\n@lasher\nmake :: Int -> Bool\nmake a = True\n");
+        assert!(check_module_exhaustiveness(&cs).is_empty());
     }
 
     #[test]

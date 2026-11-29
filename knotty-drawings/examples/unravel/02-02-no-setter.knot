@@ -1,10 +1,10 @@
 -- story: A property with no setter
 -- group: 2. Setters and optional properties
--- status: needs-work
--- try: Change the stroke width. It is refused, because the source never sets one.
--- note: The editor changes arguments that exist. Inserting a new setter into the source is not
---   implemented.
--- wanted: edit 0 stroke.width 6
+-- status: works
+-- try: Change the stroke width. The source never sets one, and rect is a cleat, so a
+--   set_stroke_width is added right after the call to rect.
+-- check: edit 0 stroke.width 6
+-- source: [rect 40 40 160 80 |> set_stroke_width (6.0) |> set_fill tomato |> set_stroke dark_gray]
 module Story exposing (..)
 
 import KnottyDrawings exposing (..)
