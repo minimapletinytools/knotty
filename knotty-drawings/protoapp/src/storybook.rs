@@ -1,5 +1,5 @@
 //! A bundled, checked source file drives the gallery independently of the open drawing.
-use knot_canonical::ast::CDecl;
+use knot_canonical::ast::{CDecl, CExpr, CFnDef};
 use knot_workbench::{project::ProjectSnapshot, tangle};
 use serde_json::{json, Value};
 use std::{collections::HashMap, path::Path, sync::OnceLock};
@@ -46,6 +46,36 @@ fn spans() -> &'static Result<HashMap<String, (usize, usize)>, String> {
     })
 }
 
+/// `@story("Group")` or `@story("Group", "Description")`: the group and its optional
+/// description. `None` when the definition is not a story.
+fn story_annotation(f: &CFnDef) -> Option<Result<(String, Option<String>), String>> {
+    let annotation = f.annotations.iter().find(|a| a.key == "story")?;
+    let text = |e: &CExpr| match e {
+        CExpr::StringLit(s) => Some(s.clone()),
+        _ => None,
+    };
+    Some(match &annotation.value.node {
+        CExpr::StringLit(group) => Ok((group.clone(), None)),
+        CExpr::Tuple(items) => match items.as_slice() {
+            [group, about] => text(&group.node)
+                .zip(text(&about.node))
+                .map(|(group, about)| (group, Some(about)))
+                .ok_or_else(|| format!("Expected @story(\"Group\", \"Description\") on {}", f.name)),
+            _ => Err(format!("Expected @story(\"Group\", \"Description\") on {}", f.name)),
+        },
+        _ => Err(format!("Expected a story group on {}", f.name)),
+    })
+}
+
+/// The description of `definition` in a checked module, if its story has one.
+fn description(snapshot: &ProjectSnapshot, definition: &str) -> Result<Option<String>, String> {
+    let story = snapshot.graph.entry().program.canonical.decls.iter().find_map(|decl| match &decl.node {
+        CDecl::Fn(f) if f.name == definition => story_annotation(f),
+        _ => None,
+    });
+    Ok(story.transpose()?.and_then(|(_, about)| about))
+}
+
 /// Replace one story's declaration with edited text, check the whole module and
 /// project the story again. Nothing is saved: a reload restores the original.
 /// Errors inside the edited text carry a line and column relative to it.
@@ -74,7 +104,8 @@ pub fn edit(definition: &str, source: &str) -> Value {
         };
         let snapshot = load(module).map_err(located)?;
         let graph = tangle::project(&snapshot, definition).map_err(located)?;
-        Ok(json!({ "ok": true, "graph": graph }))
+        let description = description(&snapshot, definition).map_err(located)?;
+        Ok(json!({ "ok": true, "graph": graph, "description": description }))
     })();
     result.unwrap_or_else(|(reason, at)| match at {
         Some((line, column)) => json!({ "ok": false, "reason": reason, "line": line, "column": column }),
@@ -104,17 +135,17 @@ fn position(reason: &str) -> Option<(usize, usize)> {
 
 #[cfg(not(target_os = "wasi"))]
 fn build() -> Result<Value, String> {
-    use knot_canonical::ast::CExpr;
     let snapshot = load(STORIES.into())?;
     let mut stories = Vec::new();
     for decl in &snapshot.graph.entry().program.canonical.decls {
         if let CDecl::Fn(f) = &decl.node {
-            if let Some(annotation) = f.annotations.iter().find(|a| a.key == "story") {
-                let CExpr::StringLit(group) = &annotation.value.node else {
-                    return Err(format!("Expected a story group on {}", f.name));
-                };
-                stories
-                    .push(json!({ "group": group, "graph": tangle::project(&snapshot, &f.name)? }));
+            if let Some(story) = story_annotation(f) {
+                let (group, description) = story?;
+                stories.push(json!({
+                    "group": group,
+                    "description": description,
+                    "graph": tangle::project(&snapshot, &f.name)?,
+                }));
             }
         }
     }
@@ -154,5 +185,18 @@ mod tests {
         assert_eq!(parse["ok"], false);
         assert!(parse["line"].is_u64(), "{parse}");
         assert_eq!(edit("missing", "x = 1")["ok"], false);
+    }
+
+    #[test]
+    fn stories_carry_an_optional_description_that_edits_can_change() {
+        let stories = catalog()["stories"].as_array().unwrap();
+        assert_eq!(stories[0]["group"], "Start Here");
+        let numbers = stories.iter().find(|s| s["graph"]["definition"] == "numbers").unwrap();
+        assert!(numbers["description"].is_null());
+        let original = story("numbers");
+        let described = original.replace(r#"@story("Values")"#, r#"@story("Values", "Literals.")"#);
+        assert_eq!(edit("numbers", &described)["description"], "Literals.");
+        let malformed = original.replace(r#"@story("Values")"#, r#"@story("Values", 3)"#);
+        assert_eq!(edit("numbers", &malformed)["ok"], false);
     }
 }

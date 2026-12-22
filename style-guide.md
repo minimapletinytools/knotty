@@ -136,7 +136,7 @@ name directly, so `@cleat (e)` marks the expression `(e)`.
 | `@unravel(🧶rule)` | A function or instance method | The rule that unravels it |
 | `@whip(control)` | A top-level binding | A control the application binds to that value |
 | `@position(x, y)` | An expression or definition | Where its knot sits in Tangle |
-| `@story("Group")` | A definition | Lists it in the Tangle storybook |
+| `@story("Group")`, `@story("Group", "Description")` | A definition | Lists it in the Tangle storybook, with the description shown above its source |
 | `@lasher`, `@lasher("name")` | A function | A request that names it may have it lashed on right after a cleat, or written as a call to make a new value. Unnamed, its name is the function's |
 | `@belay` | A definition | Its source is read-only: nothing inside it is edited, and an edit that would land there is a snag |
 | `@splice` | A definition | A use of it may be replaced by the printed request when unravelling through it snags |

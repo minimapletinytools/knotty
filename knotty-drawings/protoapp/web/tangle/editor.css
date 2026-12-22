@@ -745,6 +745,17 @@ footer {
 #stories a:hover, #stories a:focus-visible { text-decoration: underline; }
 #stories [aria-current="page"] { background: #ddebd9; color: #154831; }
 .story-mode #preview-heading[hidden] { display: none; }
+#story-about {
+  margin: 0 0 16px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: #fbfcf8;
+  color: #31443a;
+  line-height: 1.5;
+  white-space: pre-line;
+}
+#story-about[hidden] { display: none; }
 @media (max-width: 780px) {
   #stories { max-height: 145px; flex: none; }
 }

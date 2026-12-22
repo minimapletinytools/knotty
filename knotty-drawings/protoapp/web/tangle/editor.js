@@ -1324,7 +1324,7 @@ async function loadStory() {
   const nav = $('stories');
   nav.replaceChildren();
   const name = definition || stories[0].graph.definition;
-  for (const { group, graph } of stories) {
+  for (const { group, graph, description } of stories) {
     if (!groups.has(group)) {
       const section = el('section');
       section.append(el('h2', '', group));
@@ -1332,6 +1332,7 @@ async function loadStory() {
       nav.append(section);
     }
     const link = el('a', '', graph.definition.replaceAll('_', ' '));
+    if (description) link.title = description;
     link.href = '?definition=' + encodeURIComponent(graph.definition);
     if (graph.definition === name) link.setAttribute('aria-current', 'page');
     groups.get(group).append(link);
@@ -1377,7 +1378,12 @@ function storyStatus(message, error = false) {
   status(message, error);
   $('reload').hidden = true;
 }
-function showStory(next) {
+function describeStory(text) {
+  $('story-about').textContent = text || '';
+  $('story-about').hidden = !text;
+}
+function showStory(next, description) {
+  describeStory(description);
   graph = next;
   sourceBytes = new TextEncoder().encode(graph.source);
   render();
@@ -1397,7 +1403,7 @@ function editStory(text) {
         return;
       }
       sourceView.markers([]);
-      showStory(result.graph);
+      showStory(result.graph, result.description);
       storyStatus($('reset-story').hidden ? 'Hover an eyelet to inspect its type and ropes.'
         : 'Story edited. Reset story or reload to restore the original.');
     } catch (error) {
@@ -1411,7 +1417,7 @@ $('reset-story').onclick = () => {
   sourceView?.set(storyOriginal.graph.source);
   sourceView?.markers([]);
   $('reset-story').hidden = true;
-  showStory(storyOriginal.graph);
+  showStory(storyOriginal.graph, storyOriginal.description);
   hint();
 };
 
@@ -1443,6 +1449,7 @@ async function load() {
   if (definition !== asked) return load();
   if (storyMode) {
     storyOriginal = result;
+    describeStory(result.description);
     $('source-heading').textContent = 'Story source';
   }
   if (graph?.definition !== result.graph.definition) zoom = null;

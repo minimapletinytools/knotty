@@ -3,6 +3,56 @@ module TangleStories exposing (..)
 import Map as M
 import String
 
+@story("Start Here")
+primitives :: (Int, Float, String, Bool)
+primitives = (42, 3.14, "linen", True)
+
+@story("Start Here")
+calling_functions :: Int -> String -> (Int, Int, String)
+calling_functions n word = (negate n, max n 4, String.replace "l" "r" word)
+
+@story("Start Here")
+defining_functions :: Int -> Int
+defining_functions n =
+    let
+        double x = x * 2
+        increment x = x + 1
+        both x = increment (double x)
+    in both n
+
+@story("Start Here")
+slubbing :: Int -> Int
+slubbing x = x |> (+) 1 |> (*) 2 |> subtract 3
+
+@story("Start Here")
+conditionals :: Int -> String
+conditionals n = if n > 0 then "positive" else "not positive"
+
+@story("Start Here")
+pattern_matching :: List Int -> Int
+pattern_matching xs = case xs of
+    [] -> 0
+    [x] -> x
+    first : second : _ -> first + second
+
+@story("Start Here")
+higher_order_functions :: List Int -> List Int
+higher_order_functions xs =
+    let twice f x = f (f x)
+    in map (twice (\x -> x * 2)) xs
+
+@story("Start Here")
+recursion :: Int -> Int
+recursion n = if n <= 1 then 1 else n * recursion (n - 1)
+
+@story("Start Here")
+monadic_do :: Maybe Int -> Maybe Int -> Maybe Int
+monadic_do first second = do
+    a <- first
+    b <- second
+    let total = a + b
+    pure (total * 2)
+
 @story("Values")
 numbers :: (Int, Float)
 numbers = (0x10, 2.5)
