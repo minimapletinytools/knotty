@@ -491,7 +491,19 @@ function placeNodes(frame, moving, dx = 0, dy = 0) {
 
 // Size dependencies before their consumer. Value inputs share the consumer's
 // row; function definitions feed it from a separate row above.
-function arrange(frame, captureSources) {
+// Offset of an element inside a positioned ancestor, in unscaled pixels.
+// Measures the centre of `element`, so the board's zoom divides out.
+function offsetIn(element, box) {
+  const e = element.getBoundingClientRect(), b = box.getBoundingClientRect();
+  const scale = b.width / box.offsetWidth || 1;
+  return [(e.left + e.width / 2 - b.left) / scale, (e.top + e.height / 2 - b.top) / scale];
+}
+
+// A call whose function arrives through the socket on its top, from a name
+// rather than from a function drawn as one of its own inputs.
+const fedFromAbove = item => !!item.box.querySelector(':scope > .callee-socket');
+
+function arrange(frame, captureSources, links) {
   const { canvas, left, roots } = frame;
   if (!canvas.getClientRects().length) return;
   const gapX = 30, gapY = 16;
@@ -530,6 +542,15 @@ function arrange(frame, captureSources) {
       const shift = Math.max(0, diamondX + gapY - x);
       x += shift;
       for (const branch of definitions) branch.x += x - gapY - diamondX;
+      // Keep the functions clear of the socket a rope drops into from above.
+      if (fedFromAbove(item)) {
+        const overhang = last.x + last.width - (x + w / 2 - gapY);
+        if (overhang > 0) for (const branch of definitions) branch.x -= overhang;
+        const spill = Math.max(0, -Math.min(...definitions.map(b => b.x)));
+        for (const branch of definitions) branch.x += spill;
+        x += spill;
+        for (const branch of values) branch.x += spill;
+      }
       for (const branch of values) {
         branch.x += shift;
         branch.y += above;
@@ -540,7 +561,7 @@ function arrange(frame, captureSources) {
       width: Math.max(rowWidth, x + w), height: above + Math.max(mid + h / 2, bottom) };
   }
 
-  const nodes = [];
+  let nodes = [];
   function place(branch, x, y) {
     const item = branch.item;
     item.auto = [Math.round(x + branch.nodeX), Math.round(y + branch.nodeY)];
@@ -568,15 +589,42 @@ function arrange(frame, captureSources) {
   }
   const result = trees.pop();
   const top = captureLane ? left.offsetHeight + gapY : gapY;
-  // Named functions are shared producers. Lay them above the row of call sites.
+  // Named functions are shared producers. Lay them above the row of call sites,
+  // in layers: a function sits below the functions it uses.
   const bindings = trees.filter(tree => !tree.item.definition);
   const definitions = trees.filter(tree => tree.item.definition);
-  let definitionX = 0;
-  for (const tree of definitions) {
-    place(tree, definitionX, top);
-    definitionX += tree.width + gapX;
+  // A captured use reaches its call through anchors on each box it enters.
+  const ends = link => {
+    const next = links.filter(l => l.from === link.socket);
+    return next.length ? next.flatMap(ends) : [link.socket];
+  };
+  const uses = new Map(definitions.map(tree =>
+    [tree, links.filter(link => link.from === tree.item.out).flatMap(ends).map(socket => ({ socket }))]));
+  const calls = new Map(definitions.map(tree => [tree, definitions.filter(other => other !== tree
+    && uses.get(other).some(link => tree.item.box.contains(link.socket)))]));
+  const reaches = (from, to, seen = new Set()) => from === to
+    || (!seen.has(from) && (seen.add(from), calls.get(from).some(next => reaches(next, to, seen))));
+  // Functions that call each other share a layer.
+  const layer = new Map();
+  const depth = tree => {
+    if (!layer.has(tree)) {
+      layer.set(tree, 0);
+      const below = calls.get(tree).filter(other => !reaches(other, tree));
+      layer.set(tree, Math.max(-1, ...below.map(depth)) + 1);
+    }
+    return layer.get(tree);
+  };
+  definitions.forEach(depth);
+  const layers = [];
+  for (const tree of definitions) (layers[layer.get(tree)] ??= []).push(tree);
+  const layerTop = [];
+  let below = top;
+  for (const [i, row] of layers.entries()) {
+    layerTop[i] = below;
+    below += Math.max(...row.map(tree => tree.height)) + gapX;
   }
-  const bindingTop = top + Math.max(0, ...definitions.map(tree => tree.height + gapX));
+  const bindingTop = below;
+  const body = nodes.length;
   const width = Math.max(0, ...bindings.map(tree => tree.width));
   let y = bindingTop;
   for (const tree of bindings) {
@@ -586,6 +634,44 @@ function arrange(frame, captureSources) {
   // Place the bindings beside their result, retaining source order down the column.
   const resultY = Math.max(bindingTop, (bindingTop + y - gapY) / 2 - result.mid);
   place(result, bindings.length ? width + gapX : 0, resultY);
+  // A call fed through its top socket by a parameter sits low enough for the
+  // rope to drop into it rather than run along its top.
+  const fed = definitions.length ? [] : nodes.slice(body).filter(item => fedFromAbove(item)
+    && links.some(link => left.contains(link.from) && item.box.querySelector(':scope > .callee-socket').contains(link.socket)));
+  left.classList.toggle('feeds-from-above', fed.length > 0 && !captureLane);
+  if (fed.length) {
+    const sources = links.filter(link => left.contains(link.from)
+      && fed.some(item => item.box.contains(link.socket))).map(link => link.from);
+    const clear = Math.max(...sources.map(from => offsetIn(from, left)[1])) + gapX;
+    const drop = clear - Math.min(...fed.map(item => item.auto[1]));
+    if (drop > 0) for (const item of nodes.slice(body)) item.auto[1] += drop;
+  }
+  // Each layer, nearest the call sites first, centres its functions over their uses.
+  const centre = (element) => {
+    const owner = nodes.find(item => item.box.contains(element));
+    return owner && { x: owner.auto[0] + offsetIn(element, owner.box)[0], left: owner.auto[0] };
+  };
+  for (let i = layers.length - 1; i >= 0; i--) {
+    let fallback = 0;
+    const wanted = layers[i].map(tree => {
+      const at = uses.get(tree).map(link => centre(link.socket)).filter(Boolean);
+      const port = tree.nodeX + offsetIn(tree.item.out, tree.item.box)[0];
+      // Centre the port over its uses, but keep the box from reaching left of
+      // them, where ropes from the inputs arrive.
+      const x = at.length
+        ? Math.max(at.reduce((a, b) => a + b.x, 0) / at.length - port, Math.min(...at.map(u => u.left)))
+        : fallback;
+      fallback = x + tree.width + gapX;
+      return { tree, x };
+    }).sort((a, b) => a.x - b.x);
+    let next = -Infinity;
+    for (const { tree, x } of wanted) {
+      const at = Math.max(x, next);
+      place(tree, at, layerTop[i]);
+      next = at + tree.width + gapX;
+    }
+  }
+  for (const item of nodes) item.at = item.position ?? item.auto;
   frame.nodes = nodes;
   frame.bounds = placeNodes(frame);
 }
@@ -1183,7 +1269,8 @@ function resize() {
   for (const anchor of board.querySelectorAll('.capture'))
     anchor.hidden = !captures.has(anchor.querySelector('.eyelet'));
   const captureSources = new Set([...captures.values()].map(w => w.from.closest('.inputs-boundary')));
-  for (const layout of layouts) arrange(layout, captureSources);
+  const links = [...captures.values(), ...ordinary];
+  for (const layout of layouts) arrange(layout, captureSources, links);
   rootItem.auto = [24, 24];
   rootItem.at = rootItem.position ?? rootItem.auto;
   rootItem.frame.bounds = placeNodes(rootItem.frame);

@@ -251,7 +251,7 @@ aside {
 .scope-body > .scope-contents > * {
   position: absolute;
 }
-.inputs-boundary.above-captures {
+.inputs-boundary.above-captures, .inputs-boundary.feeds-from-above {
   align-self: flex-start;
   margin-top: 6px;
 }

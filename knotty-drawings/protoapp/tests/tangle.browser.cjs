@@ -687,6 +687,33 @@ two_callbacks x = compose_two (\a -> a + 1) (\b -> b + 2) x
           assert.equal(await page.getByRole('tooltip').locator('strong').innerText(), ty);
         }
       }
+      // Default placement: local functions sit above the functions that call
+      // them, over their own calls; a lambda argument leaves the socket a rope
+      // drops into clear; a call fed by a parameter sits below that parameter.
+      const rect = locator => locator.evaluate(e => {
+        const r = e.getBoundingClientRect();
+        return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, x: r.left + r.width / 2, y: r.top + r.height / 2 };
+      });
+      const region = name => page.getByRole('region', { name: name + ' scope', exact: true });
+      if (definition === 'defining_functions') {
+        const [double, increment, both] = await Promise.all(['double', 'increment', 'both'].map(n => rect(region(n))));
+        assert(double.bottom < both.top && increment.bottom < both.top, 'callees above their caller');
+        assert(double.x < increment.x, 'callees in the order of their calls');
+      }
+      if (definition === 'higher_order_functions') {
+        const lambda = await rect(region('λ'));
+        const sockets = await page.locator('.callee-socket').evaluateAll(all => all.map(e => {
+          const r = e.getBoundingClientRect();
+          return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+        }));
+        const below = sockets.filter(s => s.y > lambda.top);
+        assert(below.length > 0);
+        for (const s of below) assert(s.x > lambda.right || s.x < lambda.left, 'lambda clear of the socket');
+        const f = await rect(page.getByRole('button', { name: 'Connect parameter f' }));
+        const inner = sockets.filter(s => s.y < lambda.top);
+        assert.equal(inner.length, 2);
+        for (const s of inner) assert(s.y > f.bottom, 'calls of f sit below f');
+      }
       if (definition === 'fixed_length_pattern') {
         const arm = page.getByRole('region', { name: '[a, b] scope', exact: true });
         assert.deepEqual(await arm.locator('.pattern-symbol').allTextContents(), ['', ':', ':', '[]']);
