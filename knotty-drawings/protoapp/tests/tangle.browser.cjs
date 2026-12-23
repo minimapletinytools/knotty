@@ -699,6 +699,10 @@ two_callbacks x = compose_two (\a -> a + 1) (\b -> b + 2) x
         const [double, increment, both] = await Promise.all(['double', 'increment', 'both'].map(n => rect(region(n))));
         assert(double.bottom < both.top && increment.bottom < both.top, 'callees above their caller');
         assert(double.x < increment.x, 'callees in the order of their calls');
+        // Capture anchors slide along the header so their ropes do not cross.
+        const [takesDouble, takesIncrement] = await Promise.all(['double', 'increment']
+          .map(n => rect(page.getByRole('img', { name: 'Captured ' + n }))));
+        assert(takesDouble.x < takesIncrement.x, 'capture anchors in the order of their uses');
       }
       if (definition === 'higher_order_functions') {
         const lambda = await rect(region('λ'));

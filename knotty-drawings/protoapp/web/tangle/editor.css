@@ -471,6 +471,12 @@ aside {
   top: -4px;
   left: calc(50% - 4.5px);
 }
+.scope-header.tucked { position: relative; }
+.scope-header.tucked > .capture {
+  position: absolute;
+  top: 2px;
+}
+.inputs-boundary.tucked { align-self: flex-start; margin-top: 0; }
 .capture[hidden] {
   display: none;
 }

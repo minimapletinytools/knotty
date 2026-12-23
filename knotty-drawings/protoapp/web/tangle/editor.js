@@ -1251,9 +1251,93 @@ function render() {
   resize();
 }
 
+// Once every box is placed, slide each capture anchor along its header to where
+// the rope from its source would cross it, and each parameter towards the uses
+// it feeds. Order is kept so ropes do not cross, and no box changes size.
+function tuckPorts(links) {
+  const board = $('board');
+  const scale = board.getBoundingClientRect().width / board.offsetWidth || 1;
+  const centre = element => {
+    const r = element.getBoundingClientRect();
+    return [(r.left + r.width / 2) / scale, (r.top + r.height / 2) / scale];
+  };
+  const mean = points => points.reduce(([x, y], [a, b]) => [x + a / points.length, y + b / points.length], [0, 0]);
+  const ends = link => {
+    const next = links.filter(l => l.from === link.socket);
+    return next.length ? next.flatMap(ends) : [link.socket];
+  };
+  // Document order puts outer boxes first: an inner anchor's source may be an outer anchor.
+  for (const header of board.querySelectorAll('.scope-header')) {
+    const anchors = [...header.querySelectorAll(':scope > .capture:not([hidden])')];
+    if (!anchors.length) continue;
+    const labels = [...header.children].filter(child => !child.classList.contains('capture'));
+    const [headerLeft] = centre(header).map((c, i) => i ? c : c - header.offsetWidth / 2);
+    const start = Math.max(0, ...labels.map(l => (l.getBoundingClientRect().right) / scale - headerLeft)) + 8;
+    const end = header.offsetWidth - 14;
+    const width = 12, gap = 4;
+    if (end - start < anchors.length * (width + gap)) continue;
+    const wanted = anchors.map(row => {
+      const mark = row.querySelector('.eyelet');
+      const incoming = links.find(link => link.socket === mark);
+      const targets = links.filter(link => link.from === mark).flatMap(ends);
+      if (!incoming || !targets.length) return { row, x: null };
+      const [sx, sy] = centre(incoming.from), [tx, ty] = mean(targets.map(centre)), y = centre(mark)[1];
+      const t = ty === sy ? -1 : (y - sy) / (ty - sy);
+      const x = (t >= 0 && t <= 1 ? sx + t * (tx - sx) : tx) - headerLeft - width / 2;
+      return { row, x };
+    });
+    if (wanted.some(w => w.x === null)) continue;
+    wanted.sort((a, b) => a.x - b.x);
+    // Clamp into the header, then spread left to right and pull back from the right.
+    let next = start;
+    for (const w of wanted) next = (w.x = Math.max(w.x, next)) + width + gap;
+    let limit = end;
+    for (const w of wanted.reverse()) limit = (w.x = Math.min(w.x, limit - width)) - gap;
+    header.classList.add('tucked');
+    for (const { row, x } of wanted) row.style.left = x + 'px';
+  }
+  for (const left of board.querySelectorAll('.inputs-boundary:not(.above-captures)')) {
+    const body = left.parentElement;
+    const bobbins = [...left.children];
+    if (!bobbins.length || left.offsetHeight >= body.clientHeight) continue;
+    const top = centre(body)[1] - body.clientHeight / 2;
+    const wanted = bobbins.map(bobbin => {
+      const targets = links.filter(link => bobbin.contains(link.from)).flatMap(ends);
+      // A function socket takes its rope from above, so aim above it.
+      const aim = target => centre(target)[1] - (target.closest('.callee-socket, .callee-inlet') ? 30 : 0);
+      return targets.length ? targets.reduce((sum, t) => sum + aim(t), 0) / targets.length - top : null;
+    });
+    if (wanted.every(y => y === null)) continue;
+    // Unused parameters stay beside their neighbours.
+    const heights = bobbins.map(b => b.offsetHeight), gap = 8;
+    let y = 0;
+    const tops = bobbins.map((b, i) => {
+      const at = Math.max(y, wanted[i] === null ? y : wanted[i] - heights[i] / 2);
+      y = at + heights[i] + gap;
+      return at;
+    });
+    let limit = body.clientHeight;
+    for (let i = bobbins.length - 1; i >= 0; i--) limit = (tops[i] = Math.min(tops[i], limit - heights[i])) - gap;
+    left.classList.add('tucked');
+    let previous = 0;
+    bobbins.forEach((b, i) => {
+      b.style.marginTop = tops[i] - previous - (i ? gap : 0) + 'px';
+      previous = tops[i] + heights[i];
+    });
+  }
+}
+
+function untuckPorts() {
+  for (const tucked of $('board').querySelectorAll('.tucked')) {
+    tucked.classList.remove('tucked');
+    for (const child of tucked.children) child.style.left = child.style.marginTop = '';
+  }
+}
+
 function resize() {
   const board = $('board');
   if (!rootItem) return;
+  untuckPorts();
   const captures = new Map();
   const ordinary = wires.map((wire) => ({
     ...wire,
@@ -1274,6 +1358,7 @@ function resize() {
   rootItem.auto = [24, 24];
   rootItem.at = rootItem.position ?? rootItem.auto;
   rootItem.frame.bounds = placeNodes(rootItem.frame);
+  tuckPorts(links);
   board.style.translate = '';
   connections = [...captures.values(), ...ordinary];
   markUnusedBindings();
