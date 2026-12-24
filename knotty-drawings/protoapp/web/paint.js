@@ -41,7 +41,14 @@ class PaintSession {
         this.snapshot = result.drawing.snapshot;
         const domStart = performance.now();
         await this.drawing(result.drawing);
-        this.profile({ ...result.timings, response_ms: responseMs, dom_ms: performance.now() - domStart });
+        const timing = { ...result.timings, response_ms: responseMs, dom_ms: performance.now() - domStart };
+        this.profile(timing);
+        // Time until the browser has put the change on screen: the second
+        // animation frame starts after the first one's style, layout and paint.
+        if (typeof requestAnimationFrame === "function") {
+          const drawn = performance.now();
+          requestAnimationFrame(() => requestAnimationFrame(() => { timing.frame_ms = performance.now() - drawn; }));
+        }
         this.failed = false;
         this.status("Preview applied. OK keeps it; Cancel restores the original.", false);
       } catch (error) {

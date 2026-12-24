@@ -1326,10 +1326,10 @@ function renderStats() {
   $("update-stats").hidden = samples.length === 0;
   if (!samples.length) return;
   // Lead with the times a person feels, then list the engine's phases by name.
-  const lead = ["update", "response", "dom", "total", "unravel_wall", "unravel.total"];
+  const lead = ["update", "response", "dom", "frame", "total", "unravel_wall", "unravel.total"];
   const names = [...new Set(samples.flatMap(Object.keys))];
   names.sort((a, b) => (lead.indexOf(a) + 1 || 99) - (lead.indexOf(b) + 1 || 99) || a.localeCompare(b));
-  const labels = { update: "update (request to drawn)", response: "response", dom: "draw", total: "engine total" };
+  const labels = { update: "update (request to drawn)", response: "response", dom: "draw", frame: "browser frame after draw", total: "engine total" };
   const show = value => value === undefined ? "" : value.toFixed(value < 10 ? 2 : 1);
   for (const name of names) {
     const values = samples.map(sample => sample[name]).filter(value => value !== undefined);
