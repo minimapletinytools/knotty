@@ -73,6 +73,7 @@
         <button role="tab" id="tab-properties" aria-selected="true" aria-controls="pane-properties">Properties</button>
         <button role="tab" id="tab-options" aria-selected="false" aria-controls="pane-options" tabindex="-1">Options</button>
         <button role="tab" id="tab-log" aria-selected="false" aria-controls="pane-log" tabindex="-1">Log</button>
+        <button role="tab" id="tab-stats" aria-selected="false" aria-controls="pane-stats" tabindex="-1">Stats</button>
       </div>
       <section id="pane-properties" role="tabpanel" aria-labelledby="tab-properties">
         <h2 class="panel-title" id="properties-title">Properties</h2>
@@ -87,6 +88,15 @@
       </section>
       <section id="pane-log" role="tabpanel" aria-labelledby="tab-log" hidden>
         <ol id="drawing-log" role="log" aria-label="Drawing log"></ol>
+      </section>
+      <section id="pane-stats" role="tabpanel" aria-labelledby="tab-stats" hidden>
+        <p id="build-version" class="build-version">Build unknown</p>
+        <p id="stats-empty" class="empty">Change a property or drag a handle to see how long updates take.</p>
+        <table id="update-stats" hidden>
+          <thead><tr><th>Time in ms</th><th>Last</th><th>Median</th><th>95%</th></tr></thead>
+          <tbody></tbody>
+        </table>
+        <p class="stats-footer"><span id="stats-count"></span> <button id="stats-clear" type="button">Clear</button></p>
       </section>
     </aside>
   </main>

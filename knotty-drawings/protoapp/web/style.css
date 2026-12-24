@@ -425,7 +425,14 @@ button, select, input { font: inherit; color: inherit; }
 .inspector-tabs { display: flex; position: sticky; top: 0; z-index: 1; background: var(--panel); border-bottom: 1px solid var(--line); }
 .inspector-tabs button { flex: 1; border: 0; border-bottom: 2px solid transparent; background: transparent; color: var(--muted); padding: 8px 2px; cursor: pointer; font-size: 12px; }
 .inspector-tabs button[aria-selected="true"] { border-color: #28624c; color: #194832; font-weight: 600; }
-#pane-options, #pane-log { padding: 12px; }
+#pane-options, #pane-log, #pane-stats { padding: 12px; }
+.build-version { margin: 0 0 10px; font: 12px ui-monospace, monospace; color: var(--muted); user-select: all; }
+#update-stats { width: 100%; border-collapse: collapse; font-size: 12px; }
+#update-stats th { text-align: left; font-weight: 600; color: var(--muted); padding: 2px 4px; border-bottom: 1px solid var(--line); }
+#update-stats td { padding: 2px 4px; color: var(--muted); overflow-wrap: anywhere; }
+#update-stats tr.lead td { color: inherit; }
+#update-stats .number, #update-stats th:not(:first-child) { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.stats-footer { font-size: 12px; color: var(--muted); }
 #locked-style { display: block; margin-top: 6px; }
 #drawing-log { margin: 0; padding: 0; list-style: none; overflow-wrap: anywhere; }
 #drawing-log li { padding: 5px 0; border-bottom: 1px solid var(--line); white-space: pre-wrap; }

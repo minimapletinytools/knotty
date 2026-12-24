@@ -51,6 +51,7 @@ async function load() {
   const sequence = ++state.loadSequence;
   const response = await drawingRequest("/api/scene");
   const data = await response.json();
+  if (data.build) showBuild(data.build);
   if (sequence !== state.loadSequence) return;
   return displayScene(data);
 }
@@ -596,7 +597,7 @@ function openWhipPreview(index, key, label) {
     request: paintRequest, session, snapshot: state.snapshot, key, beginAction: "begin_whip", begin: { index },
     drawing(data) { ++state.loadSequence; return displayScene(data); },
     status(message, error) { preview.error = error ? message : null; if (error) { $("edit-status").textContent = message; $("edit-status").classList.add("error"); } },
-    profile(timing) { window.knotPaintProfile.push(timing); if (window.knotPaintProfile.length > 200) window.knotPaintProfile.shift(); },
+    profile: recordPaintTiming,
   });
   paintPicker = { controller: preview.controller, session, whip: true };
   try { sessionStorage.setItem("knotty.paintSession", session); } catch {}
@@ -777,7 +778,7 @@ function startGeometryDrag(event,handle) {
     request:paintRequest,session,snapshot:state.snapshot,key:active.key,beginAction:"begin_geometry",
     drawing(data) { ++state.loadSequence; return displayScene(data); },
     status(message,error) { if (error) drag.error=message; else drag.error=null; $("edit-status").textContent=error?message:"Drag to edit; release to keep, Escape to cancel."; $("edit-status").classList.toggle("error",error); },
-    profile(timing) { window.knotPaintProfile.push(timing); if (window.knotPaintProfile.length>200) window.knotPaintProfile.shift(); },
+    profile: recordPaintTiming,
   });
   paintPicker={controller,session,geometry:true};
   try { sessionStorage.setItem("knotty.paintSession",session); } catch {}
@@ -1097,7 +1098,7 @@ function openPropertyEditor(key, field) {
     request: paintRequest, session, snapshot: state.snapshot, key, field: field.name,
     drawing(data) { ++state.loadSequence; return displayScene(data); },
     status(message, error) { status.textContent = message; status.classList.toggle("error", error); },
-    profile(timing) { window.knotPaintProfile.push(timing); if (window.knotPaintProfile.length > 200) window.knotPaintProfile.shift(); },
+    profile: recordPaintTiming,
   });
   paintPicker = { controller, session };
   try { sessionStorage.setItem("knotty.paintSession", session); } catch {}
@@ -1174,7 +1175,7 @@ function openPaintPicker(key, field) {
     request: paintRequest, session, snapshot: state.snapshot, key, field: field.name,
     drawing(data) { ++state.loadSequence; return displayScene(data); },
     status(message, error) { status.textContent = message; status.classList.toggle("error", error); },
-    profile(timing) { window.knotPaintProfile.push(timing); if (window.knotPaintProfile.length > 200) window.knotPaintProfile.shift(); },
+    profile: recordPaintTiming,
   });
   paintPicker = { controller, session };
   try { sessionStorage.setItem("knotty.paintSession", session); } catch {}
@@ -1293,6 +1294,61 @@ function setupInspectorTabs() {
   });
 }
 
+// Stats tab -------------------------------------------------------------------------
+// Show which build is running and how long preview updates take.
+function showBuild(build) {
+  $("build-version").textContent = "Build " + build;
+}
+
+function recordPaintTiming(timing) {
+  window.knotPaintProfile.push(timing);
+  if (window.knotPaintProfile.length > 200) window.knotPaintProfile.shift();
+  if (!$("pane-stats").hidden) renderStats();
+}
+
+// Collect every number whose name ends in `_ms`, keyed by its dotted path.
+function timingFields(timing, prefix = "", out = {}) {
+  for (const [name, value] of Object.entries(timing || {})) {
+    if (typeof value === "number" && name.endsWith("_ms")) out[prefix + name.slice(0, -3)] = value;
+    else if (value && typeof value === "object" && !Array.isArray(value)) timingFields(value, prefix + name + ".", out);
+  }
+  return out;
+}
+
+function renderStats() {
+  const samples = window.knotPaintProfile.map(timing => {
+    const fields = timingFields(timing);
+    return { update: (timing.response_ms || 0) + (timing.dom_ms || 0), ...fields };
+  });
+  const body = $("update-stats").tBodies[0];
+  body.replaceChildren();
+  $("stats-empty").hidden = samples.length > 0;
+  $("update-stats").hidden = samples.length === 0;
+  if (!samples.length) return;
+  // Lead with the times a person feels, then list the engine's phases by name.
+  const lead = ["update", "response", "dom", "total", "unravel_wall", "unravel.total"];
+  const names = [...new Set(samples.flatMap(Object.keys))];
+  names.sort((a, b) => (lead.indexOf(a) + 1 || 99) - (lead.indexOf(b) + 1 || 99) || a.localeCompare(b));
+  const labels = { update: "update (request to drawn)", response: "response", dom: "draw", total: "engine total" };
+  const show = value => value === undefined ? "" : value.toFixed(value < 10 ? 2 : 1);
+  for (const name of names) {
+    const values = samples.map(sample => sample[name]).filter(value => value !== undefined);
+    const sorted = [...values].sort((a, b) => a - b);
+    const row = body.insertRow();
+    const cells = [labels[name] || name, show(samples.at(-1)[name]), show(sorted[Math.floor((sorted.length - 1) / 2)]), show(sorted[Math.ceil(sorted.length * 0.95) - 1])];
+    cells.forEach((text, index) => { const cell = row.insertCell(); cell.textContent = text; if (index) cell.className = "number"; });
+    if (lead.includes(name)) row.className = "lead";
+  }
+  const last = window.knotPaintProfile.at(-1);
+  $("stats-count").textContent = samples.length + " updates" + (last.steps ? " · last update " + last.steps.toLocaleString() + " steps" : "");
+}
+
+function setupStats() {
+  $("tab-stats").addEventListener("click", renderStats);
+  $("tab-stats").addEventListener("focus", renderStats);
+  $("stats-clear").onclick = () => { window.knotPaintProfile.length = 0; renderStats(); };
+}
+
 function logDrawing(message, error = false) {
   if (!message) return;
   const log = $("drawing-log");
@@ -1354,6 +1410,7 @@ function setupControls() {
     };
   }
   setupInspectorTabs();
+  setupStats();
   const lockedStyle = $("locked-style");
   lockedStyle.value = storage.get("lockedStyle", "dim");
   setLockedStyle(lockedStyle.value);
