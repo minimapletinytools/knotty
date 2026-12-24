@@ -434,6 +434,7 @@ button, select, input { font: inherit; color: inherit; }
 #update-stats .number, #update-stats th:not(:first-child) { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .stats-footer { font-size: 12px; color: var(--muted); }
 #locked-style { display: block; margin-top: 6px; }
+.option-check { display: block; margin-top: 12px; }
 #drawing-log { margin: 0; padding: 0; list-style: none; overflow-wrap: anywhere; }
 #drawing-log li { padding: 5px 0; border-bottom: 1px solid var(--line); white-space: pre-wrap; }
 #drawing-log time { display: block; color: var(--muted); font-size: 10px; }

@@ -29,6 +29,11 @@ pub enum PreviewRequest {
         session: String,
         snapshot: String,
         value: Value,
+        /// True to find the nodes of the anchored whips in this update.
+        /// Otherwise the update shows the anchors that the render before it
+        /// showed, and the end of the preview finds the nodes.
+        #[serde(default)]
+        live_whip_anchors: bool,
     },
     Accept {
         session: String,
@@ -119,13 +124,31 @@ impl Editor {
                 session,
                 snapshot,
                 value,
-            } => self.preview_update(drawing, &session, &snapshot, &value),
+                live_whip_anchors,
+            } => {
+                let anchors = if live_whip_anchors || self.live_whip_anchors {
+                    crate::drawing::WhipAnchors::Resolve
+                } else {
+                    crate::drawing::WhipAnchors::Reuse
+                };
+                self.preview_update(drawing, &session, &snapshot, &value, anchors)
+            }
             PreviewRequest::Accept { session } => self.preview_finish(drawing, &session, true),
             PreviewRequest::Cancel { session } => self.preview_finish(drawing, &session, false),
+        };
+        // The displayed render of a preview that ended, in any way, has the
+        // anchors of the render at which the preview began.
+        let anchors_ms = if self.active_preview.is_none() {
+            drawing.resolve_whip_anchors()
+        } else {
+            None
         };
         match result {
             Ok(mut value) => {
                 value["ok"] = json!(true);
+                if let Some(ms) = anchors_ms {
+                    value["whip_anchors_ms"] = json!(ms);
+                }
                 value["drawing"] =
                     crate::scene_response::payload(drawing, self, self.compact_previews, base);
                 value
@@ -258,6 +281,7 @@ impl Editor {
         session: &str,
         snapshot: &str,
         value: &Value,
+        anchors: crate::drawing::WhipAnchors,
     ) -> Result<Value, String> {
         let started = Instant::now();
         let preview = self
@@ -397,7 +421,7 @@ impl Editor {
         let save = if prepared.candidate_source() == current {
             Default::default()
         } else {
-            drawing.render_prepared(snapshot, &prepared, self.stage_previews)?
+            drawing.render_prepared(snapshot, &prepared, self.stage_previews, anchors)?
         };
         self.undo.truncate(preview.undo_depth);
         if changed {
@@ -512,6 +536,7 @@ mod tests {
             self.editor.preview(
                 &mut self.drawing,
                 PreviewRequest::Update {
+                    live_whip_anchors: false,
                     session: "picker".into(),
                     snapshot,
                     value,
@@ -674,6 +699,7 @@ mod tests {
         let result = t.editor.preview(
             &mut t.drawing,
             PreviewRequest::Update {
+                live_whip_anchors: false,
                 session: "picker".into(),
                 snapshot: stale,
                 value: json!([1, 2, 3]),

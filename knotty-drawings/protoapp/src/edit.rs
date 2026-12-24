@@ -39,6 +39,10 @@ pub struct Editor {
     preview: bool,
     reuse_path_queries: bool,
     stage_previews: bool,
+    /// True to find the nodes of the anchored whips in every preview update,
+    /// whatever the update asks for (`PreviewRequest::Update`). Set by
+    /// `KNOTTY_LIVE_WHIP_ANCHORS=1`.
+    live_whip_anchors: bool,
     compact_previews: bool,
     engine: Option<SourceEditor>,
     undo: Vec<(u64, String)>,
@@ -130,6 +134,7 @@ impl Editor {
             preview,
             compact_previews: std::env::var("KNOTTY_COMPACT_PREVIEWS").as_deref() == Ok("1"),
             stage_previews: std::env::var("KNOTTY_STAGE_PREVIEWS").as_deref() == Ok("1"),
+            live_whip_anchors: std::env::var("KNOTTY_LIVE_WHIP_ANCHORS").as_deref() == Ok("1"),
             reuse_path_queries: !cfg!(feature = "incremental")
                 && std::env::var("KNOTTY_PATH_QUERY_REUSE").as_deref() != Ok("0"),
             engine: None,
@@ -571,3 +576,5 @@ mod integration_tests {
 
 #[cfg(test)]
 mod coverage_tests;
+#[cfg(test)]
+mod kept_scene_tests;

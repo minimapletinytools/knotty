@@ -22,12 +22,30 @@ pub struct Render {
     pub source_root_key: String,
     pub timings: RenderTimings,
     exports: Exports,
-    /// Owns the previous revision for bounded pure-graph reuse.
-    session: OperationSession,
+    /// The session that evaluated this revision, from which the next render
+    /// copies values (`reuse_with_limits`). `None` when the scene came from
+    /// the drawing's kept session (`KeptScene`).
+    session: Option<OperationSession>,
+    /// The program in which `Drawing::resolve_whip_anchors` finds the nodes
+    /// of the anchored whips. `Some` when the keys of `whips` are those of
+    /// an earlier render of the same preview, `None` when this render found
+    /// them itself.
+    deferred_anchors: Option<Arc<knot_core::Program>>,
     #[cfg(feature = "incremental")]
     cache_age: usize,
     #[cfg(feature = "scene-observations")]
     decoded: crate::scene_value::DecodeCache,
+}
+
+/// The way a render gets the keys of its anchored whips.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WhipAnchors {
+    /// Find the nodes of every anchor in this render.
+    Resolve,
+    /// Copy the keys of the displayed render when it has the same nodes and
+    /// the same whips, and find the nodes otherwise. The caller resolves the
+    /// copied keys with `Drawing::resolve_whip_anchors` when its preview ends.
+    Reuse,
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize)]
@@ -63,6 +81,62 @@ pub struct RenderTimings {
     pub retained_runtime_entries: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_diagnostics: Option<CacheDiagnostics>,
+    /// Milliseconds of `scene_ms` spent reading the values and anchors of the
+    /// whips.
+    pub whips_ms: f64,
+    /// The steps of the session that read the whips. Finding the nodes of an
+    /// anchor evaluates `program` in that session.
+    pub whips_steps: u64,
+    /// `"resolved"` when this render found the nodes of the anchored whips,
+    /// `"reused"` when it copied the keys of the render displayed before it,
+    /// `"none"` when the drawing has no anchored whip.
+    pub whip_anchors: &'static str,
+    pub kept: KeptTimings,
+}
+/// What the drawing's kept session (`KeptScene`) did for one render.
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct KeptTimings {
+    /// How the render evaluated the scene:
+    ///
+    /// | Value | Meaning |
+    /// | --- | --- |
+    /// | `"kept"` | The kept session evaluated only what the revision affects. |
+    /// | `"new"` | The kept session started again and evaluated everything. |
+    /// | `"fallback"` | The kept session failed and a session of this render alone evaluated the scene. |
+    /// | `"off"` | The drawing has no kept session. |
+    pub mode: &'static str,
+    /// The reason for `"new"` (a `twine::NewSession`) or for `"fallback"`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// The steps the kept session took for this revision, decoding included.
+    pub steps: u64,
+    /// The steps of the latest render in which the kept session evaluated
+    /// everything: what `steps` would be without kept values.
+    pub fresh_steps: u64,
+    /// The globals the kept session evaluated again, of `globals`.
+    pub affected_globals: usize,
+    pub globals: usize,
+    /// The `map` rows the kept session found again instead of evaluating.
+    pub row_hits: u64,
+    /// The heap entries the kept session freed before this revision.
+    pub freed_entries: usize,
+    /// The heap entries the kept session holds after this revision.
+    pub heap_entries: usize,
+    /// The renders of this drawing so far whose mode was `"fallback"`.
+    pub fallbacks: u64,
+    /// Milliseconds the kept session spent before evaluation: comparing the
+    /// programs and collecting its heap (`collect_ms`).
+    pub bookkeeping_ms: f64,
+    pub collect_ms: f64,
+    /// Milliseconds from the start of the evaluation to the decoded scene.
+    pub evaluate_ms: f64,
+}
+/// The session that evaluates the scene of every revision of one drawing. It
+/// evaluates again only what a revision can affect (`twine::Rerun`).
+struct KeptScene {
+    rerun: twine::Rerun,
+    fresh_steps: u64,
+    fallbacks: u64,
 }
 /// Before-collection evidence pressure and optional retention at this render's
 /// collection boundary. These counters do not add runtime instrumentation.
@@ -124,7 +198,9 @@ pub struct SaveTimings {
 impl Render {
     #[cfg(feature = "incremental")]
     pub fn operations(&self) -> &OperationSession {
-        &self.session
+        self.session
+            .as_ref()
+            .expect("a drawing has no kept session under `incremental`")
     }
 
     pub fn source_key(&self, displayed: &str) -> Result<Vec<usize>, String> {
@@ -166,6 +242,9 @@ pub struct Drawing {
     last_good: Option<Render>,
     preview_base: Option<Render>,
     error: Option<String>,
+    /// `None` when every render evaluates the scene in a session of its own
+    /// (`Drawing::set_kept_scene`).
+    kept: Option<std::cell::RefCell<KeptScene>>,
 }
 
 impl Drawing {
@@ -179,6 +258,22 @@ impl Drawing {
         library: &Path,
         cache: Option<&Path>,
         svg_renderer: SvgRenderer,
+    ) -> Result<Self, String> {
+        let kept = std::env::var("KNOTTY_KEPT_SCENE").as_deref() != Ok("0");
+        Self::open(path, library, cache, svg_renderer, kept)
+    }
+    /// Open the drawing with a session of its own for every render, as
+    /// `KNOTTY_KEPT_SCENE=0` does.
+    #[cfg(test)]
+    pub fn without_kept_scene(path: PathBuf, library: &Path) -> Result<Self, String> {
+        Self::open(path, library, None, SvgRenderer::default(), false)
+    }
+    fn open(
+        path: PathBuf,
+        library: &Path,
+        cache: Option<&Path>,
+        svg_renderer: SvgRenderer,
+        kept: bool,
     ) -> Result<Self, String> {
         let path = knot_workbench::modules::module_path(&path)
             .map_err(|e| format!("{}: {e}", path.display()))?;
@@ -200,13 +295,38 @@ impl Drawing {
             last_good: None,
             preview_base: None,
             error: None,
+            kept: None,
         };
+        drawing.set_kept_scene(kept);
         drawing.refresh();
         Ok(drawing)
     }
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Give the drawing a kept session for its scenes, or take it away.
+    /// The drawing gets none when `wanted` is false, and none in the
+    /// configurations whose renders need more than values from the session:
+    ///
+    /// - The `incremental` feature reads the session of the displayed render
+    ///   for the unravel queries.
+    /// - The `knot` and `scene` renderers export through `Scene.knot`.
+    ///
+    /// A render with a profile (`KNOT_RENDER_PROFILE`) leaves the kept
+    /// session alone.
+    fn set_kept_scene(&mut self, wanted: bool) {
+        let keeps = wanted
+            && !cfg!(feature = "incremental")
+            && self.svg_renderer == SvgRenderer::Direct;
+        self.kept = keeps.then(|| {
+            std::cell::RefCell::new(KeptScene {
+                rerun: twine::Rerun::new(render_limits()),
+                fresh_steps: 0,
+                fallbacks: 0,
+            })
+        });
     }
 
     /// Follow staged previews as well as disk edits, including invalid source.
@@ -249,7 +369,7 @@ impl Drawing {
         snapshot: &str,
         edit: &knot_workbench::traversal::SourceEdit,
     ) -> Result<SaveTimings, String> {
-        self.render_prepared(snapshot, edit, false)
+        self.render_prepared(snapshot, edit, false, WhipAnchors::Resolve)
     }
 
     pub fn render_prepared(
@@ -257,6 +377,7 @@ impl Drawing {
         snapshot: &str,
         edit: &knot_workbench::traversal::SourceEdit,
         staged: bool,
+        anchors: WhipAnchors,
     ) -> Result<SaveTimings, String> {
         let started = Instant::now();
         let current = self.check_snapshot(snapshot)?;
@@ -281,6 +402,7 @@ impl Drawing {
             current.exports.clone(),
             0.0,
             Some(edit.candidate_operations(&names)?),
+            anchors,
         )?;
         if staged {
             self.check_snapshot(snapshot)?;
@@ -510,7 +632,65 @@ impl Drawing {
             self.last_good.as_ref().map(|r| r.snapshot.as_ref()),
         )?;
         let compile_ms = phase.elapsed().as_secs_f64() * 1000.0;
-        self.evaluate_checked(Arc::new(snapshot), exports, compile_ms, None)
+        self.evaluate_checked(
+            Arc::new(snapshot),
+            exports,
+            compile_ms,
+            None,
+            WhipAnchors::Resolve,
+        )
+    }
+
+    /// Read the values of `whips` for a render of `scene` and give every
+    /// anchored whip its keys, as `anchors` says. Return the milliseconds and
+    /// the steps of the reading, and the `Render::deferred_anchors` of the
+    /// render.
+    fn read_whips(
+        &self,
+        whips: &mut [crate::whips::Slider],
+        core: &Arc<knot_core::Program>,
+        module: &[String],
+        scene: &serde_json::Value,
+        source_root_key: &str,
+        anchors: WhipAnchors,
+    ) -> (f64, u64, Option<Arc<knot_core::Program>>) {
+        let started = Instant::now();
+        // Keys are positions in the scene, so the keys of the displayed
+        // render fit this one only when both have the same nodes.
+        let reused = anchors == WhipAnchors::Reuse
+            && crate::whips::anchored(whips)
+            && self.last_good.as_ref().is_some_and(|displayed| {
+                displayed.source_root_key == source_root_key
+                    && crate::whips::same_nodes(&displayed.scene, scene)
+                    && crate::whips::copy_anchors(whips, &displayed.whips)
+            });
+        let steps =
+            crate::whips::read_values(whips, core, module, scene, source_root_key, !reused);
+        (
+            started.elapsed().as_secs_f64() * 1000.0,
+            steps,
+            reused.then(|| core.clone()),
+        )
+    }
+
+    /// Find the nodes of the anchored whips of the displayed render, if that
+    /// render copied its keys from an earlier one (`WhipAnchors::Reuse`).
+    /// Return the milliseconds this took, or `None` when the keys were
+    /// already those of the displayed render.
+    pub fn resolve_whip_anchors(&mut self) -> Option<f64> {
+        let render = self.last_good.as_mut()?;
+        let core = render.deferred_anchors.take()?;
+        let started = Instant::now();
+        render.timings.whips_steps = crate::whips::read_values(
+            &mut render.whips,
+            &core,
+            &render.snapshot.graph.entry().program.canonical.name,
+            &render.scene,
+            &render.source_root_key,
+            true,
+        );
+        render.timings.whip_anchors = "resolved";
+        Some(started.elapsed().as_secs_f64() * 1000.0)
     }
 
     fn evaluate_checked(
@@ -519,6 +699,7 @@ impl Drawing {
         exports: Exports,
         compile_ms: f64,
         linked: Option<PreparedOperations>,
+        anchors: WhipAnchors,
     ) -> Result<Render, String> {
         let scene_name = &exports.scene;
         let reused_checked_candidate = linked.is_some();
@@ -538,23 +719,85 @@ impl Drawing {
             )?;
             (prepared, phase.elapsed().as_secs_f64() * 1000.0)
         };
-        // Large drawings need more than the CLI's default budget: the scene export
-        // and the SVG are both built from the same evaluated program.
-        let limits = Limits {
-            steps: 2_000_000_000,
-            heap_entries: 50_000_000,
-            #[cfg(feature = "incremental")]
-            cache_minimum_work: 64,
-            #[cfg(feature = "incremental")]
-            cache_eviction_samples: 8,
-            #[cfg(feature = "incremental")]
-            compact_evidence: cfg!(feature = "compact-evidence"),
-            #[cfg(feature = "incremental")]
-            region_evidence: cfg!(feature = "region-evidence"),
-            #[cfg(feature = "incremental")]
-            joint_retention: cfg!(feature = "joint-retention"),
-            ..Limits::default()
+        let mut kept_timings = KeptTimings {
+            mode: "off",
+            ..Default::default()
         };
+        // A render profile measures the session of the render it profiles.
+        let kept = self
+            .kept
+            .as_ref()
+            .filter(|_| self.profile_mode == ProfileMode::Off);
+        if let Some(kept) = kept {
+            let phase = Instant::now();
+            let module = &snapshot.graph.entry().program.canonical.name;
+            let mut kept = kept.borrow_mut();
+            match kept.scene(prepared.shared_program(), module, scene_name) {
+                Ok((scene, source_root_key, timings)) => {
+                    let (whips_ms, whips_steps, deferred_anchors) = self.read_whips(
+                        &mut whips,
+                        prepared.shared_program(),
+                        module,
+                        &scene,
+                        &source_root_key,
+                        anchors,
+                    );
+                    let scene_ms = phase.elapsed().as_secs_f64() * 1000.0;
+                    let phase = Instant::now();
+                    let svg = crate::scene_svg::render(&scene)?;
+                    let whip_anchors = anchor_mode(&whips, &deferred_anchors);
+                    return Ok(Render {
+                        whips,
+                        #[cfg(sparkle_loop_demo)]
+                        sparkle_layer: None,
+                        timings: RenderTimings {
+                            reused_checked_candidate,
+                            compile_ms,
+                            link_ms,
+                            svg_ms: phase.elapsed().as_secs_f64() * 1000.0,
+                            svg_renderer: "direct",
+                            scene_ms,
+                            reused_globals: timings.globals - timings.affected_globals,
+                            runtime_steps: timings.kept.steps,
+                            runtime_thunks: timings.thunks,
+                            runtime_entries: timings.kept.heap_entries,
+                            retained_runtime_entries: timings.kept.heap_entries,
+                            whips_ms,
+                            whips_steps,
+                            whip_anchors,
+                            kept: timings.kept,
+                            ..Default::default()
+                        },
+                        scene: Arc::new(scene),
+                        svg,
+                        snapshot,
+                        exports,
+                        session: None,
+                        deferred_anchors,
+                        #[cfg(feature = "incremental")]
+                        cache_age: 0,
+                        #[cfg(feature = "scene-observations")]
+                        decoded: Default::default(),
+                        source_root_key,
+                    });
+                }
+                // Evaluate this revision the way a drawing without a kept
+                // session does: that session reports the error, if the
+                // revision has one, with the origins of this revision.
+                Err(reason) => {
+                    kept.rerun.restart();
+                    kept.fallbacks += 1;
+                    kept_timings = KeptTimings {
+                        mode: "fallback",
+                        reason: Some(reason),
+                        fallbacks: kept.fallbacks,
+                        fresh_steps: kept.fresh_steps,
+                        ..Default::default()
+                    };
+                }
+            }
+        }
+        let limits = render_limits();
         #[cfg(feature = "incremental")]
         let context_started = Instant::now();
         #[cfg(feature = "incremental")]
@@ -584,7 +827,7 @@ impl Drawing {
             if let Some(previous) = self.last_good.as_ref().filter(|r| r.cache_age < 16) {
                 prepared
                     .start_reusing(
-                        &previous.session,
+                        previous.operations(),
                         limits.clone(),
                         Arc::new(twine::HostRegistry::default()),
                         twine::RevisionReuse {
@@ -602,10 +845,10 @@ impl Drawing {
         #[cfg(not(feature = "incremental"))]
         let (mut session, reused) = {
             let mut session = prepared.start(limits.clone()).map_err(describe)?;
-            let previous = self.last_good.as_ref();
-            let reused = previous.map_or_else(twine::ReuseStats::default, |r| {
+            let previous = self.last_good.as_ref().and_then(|r| r.session.as_ref());
+            let reused = previous.map_or_else(twine::ReuseStats::default, |previous| {
                 session.reuse_with_limits(
-                    &r.session,
+                    previous,
                     twine::ReuseLimits {
                         heap_entries: 200_000,
                         payload_bytes: 16 * 1024 * 1024,
@@ -737,12 +980,13 @@ impl Drawing {
             profile.as_mut().unwrap().scene_decode =
                 Some(render_profile::finish(&session, before, started));
         }
-        crate::whips::read_values(
+        let (whips_ms, whips_steps, deferred_anchors) = self.read_whips(
             &mut whips,
             prepared.shared_program(),
             &snapshot.graph.entry().program.canonical.name,
             &scene,
             &source_root_key,
+            anchors,
         );
         let scene_ms = phase.elapsed().as_secs_f64() * 1000.0;
         // Repeat the same decoder after its exact demands have been satisfied.
@@ -878,6 +1122,7 @@ impl Drawing {
             }
             cache_maintenance_ms = phase.elapsed().as_secs_f64() * 1000.0;
         }
+        let whip_anchors = anchor_mode(&whips, &deferred_anchors);
         Ok(Render {
             whips,
             timings: RenderTimings {
@@ -914,18 +1159,136 @@ impl Drawing {
                 runtime_entries,
                 retained_runtime_entries: session.heap_entries(),
                 cache_diagnostics,
+                whips_ms,
+                whips_steps,
+                whip_anchors,
+                kept: kept_timings,
             },
             scene: Arc::new(scene),
             svg,
             snapshot,
             exports,
-            session,
+            session: Some(session),
+            deferred_anchors,
             #[cfg(feature = "incremental")]
             cache_age,
             #[cfg(feature = "scene-observations")]
             decoded,
             source_root_key,
         })
+    }
+}
+
+/// The `RenderTimings::whip_anchors` of a render with `whips` and the given
+/// `Render::deferred_anchors`.
+fn anchor_mode(
+    whips: &[crate::whips::Slider],
+    deferred: &Option<Arc<knot_core::Program>>,
+) -> &'static str {
+    match deferred {
+        Some(_) => "reused",
+        None if crate::whips::anchored(whips) => "resolved",
+        None => "none",
+    }
+}
+
+/// The limits of the session that evaluates a scene. Large drawings need more
+/// than the CLI's default budget.
+fn render_limits() -> Limits {
+    Limits {
+        steps: 2_000_000_000,
+        heap_entries: 50_000_000,
+        #[cfg(feature = "incremental")]
+        cache_minimum_work: 64,
+        #[cfg(feature = "incremental")]
+        cache_eviction_samples: 8,
+        #[cfg(feature = "incremental")]
+        compact_evidence: cfg!(feature = "compact-evidence"),
+        #[cfg(feature = "incremental")]
+        region_evidence: cfg!(feature = "region-evidence"),
+        #[cfg(feature = "incremental")]
+        joint_retention: cfg!(feature = "joint-retention"),
+        ..Limits::default()
+    }
+}
+
+/// The scene of one revision from the kept session, with its counters.
+struct KeptRun {
+    kept: KeptTimings,
+    thunks: u64,
+    globals: usize,
+    affected_globals: usize,
+}
+impl KeptScene {
+    /// Evaluate global `scene_name` of `module` in `program`, a
+    /// `Types.Container`, and decode it. Return the scene, the key of its
+    /// source root and the counters of the run.
+    ///
+    /// An error is the reason the kept session produced no scene. It is not
+    /// the error to show: the caller evaluates the revision in a session of
+    /// its own, and that session reports the error of the revision if there
+    /// is one.
+    fn scene(
+        &mut self,
+        program: &Arc<knot_core::Program>,
+        module: &[String],
+        scene_name: &str,
+    ) -> Result<(serde_json::Value, String, KeptRun), String> {
+        let started = Instant::now();
+        let name = knot_core::GlobalName {
+            module: module.to_vec(),
+            name: scene_name.into(),
+        };
+        let root = self
+            .rerun
+            .evaluate(program, &name)
+            .map_err(|e| format!("evaluate: {}", outcome_kind(&e)))?;
+        let report = self.rerun.report();
+        fn reader(rerun: &mut twine::Rerun) -> Result<twine::ValueReader<'_>, String> {
+            rerun
+                .read_values()
+                .ok_or_else(|| "the run abandoned its session".into())
+        }
+        let source_root_key =
+            crate::drawing_value::source_root_key(reader(&mut self.rerun)?, root)?;
+        let scene = crate::drawing_value::decode(reader(&mut self.rerun)?, root, None)?;
+        let reader = reader(&mut self.rerun)?;
+        let (stats, heap_entries) = (reader.stats(), reader.heap_entries());
+        if !report.kept_values {
+            self.fresh_steps = stats.steps;
+        }
+        Ok((
+            scene,
+            source_root_key,
+            KeptRun {
+                kept: KeptTimings {
+                    mode: if report.kept_values { "kept" } else { "new" },
+                    reason: report.new_session.map(|reason| format!("{reason:?}")),
+                    steps: stats.steps,
+                    fresh_steps: self.fresh_steps,
+                    affected_globals: report.affected,
+                    globals: report.globals,
+                    row_hits: stats.row_hits,
+                    freed_entries: report.freed,
+                    heap_entries,
+                    fallbacks: self.fallbacks,
+                    bookkeeping_ms: report.bookkeeping_ms,
+                    collect_ms: report.collect_ms,
+                    evaluate_ms: started.elapsed().as_secs_f64() * 1000.0,
+                },
+                thunks: stats.thunk_evaluations,
+                globals: report.globals,
+                affected_globals: report.affected,
+            },
+        ))
+    }
+}
+
+/// The kind of `outcome` without its origin and trace.
+fn outcome_kind(outcome: &Outcome) -> String {
+    match outcome {
+        Outcome::Runtime(e) => format!("runtime error: {:?}", e.kind),
+        other => format!("{other:?}"),
     }
 }
 
@@ -1356,7 +1719,7 @@ scene_value document = JsonArray [JsonNull, case document.kind of
         let fresh = fresh.last_good().unwrap();
         assert_eq!(reused.scene, fresh.scene);
         assert_eq!(reused.svg, fresh.svg);
-        assert!(reused.session.stats().thunk_evaluations < fresh.session.stats().thunk_evaluations);
+        assert!(reused.timings.runtime_thunks < fresh.timings.runtime_thunks);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1390,7 +1753,7 @@ scene_value document = JsonArray [JsonNull, case document.kind of
             assert_eq!(current.scene, fresh.scene);
             assert_eq!(current.svg, fresh.svg);
             assert!(current.cache_age < 16);
-            assert!(current.session.heap_entries() < 100_000);
+            assert!(current.operations().heap_entries() < 100_000);
         }
         assert_eq!(collections, 2);
         // Simulate a collection miss. The next edit must discard the accumulated

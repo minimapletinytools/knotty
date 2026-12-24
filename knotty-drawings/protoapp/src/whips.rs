@@ -179,15 +179,21 @@ pub fn declared(program: &TypedProgram) -> Vec<Slider> {
     whips
 }
 
+/// Read the value of every whip of `whips` and return the steps the reading
+/// took. With `resolve_anchors`, also set the keys of every anchored whip to
+/// the nodes of `scene` that show its anchor, which evaluates `program` in a
+/// session of this call. Without it the keys stay as they are and the session
+/// evaluates only the bindings of the whips.
 pub fn read_values(
     whips: &mut [Slider],
     core: &Arc<knot_core::Program>,
     module: &[String],
     scene: &serde_json::Value,
     source_root_key: &str,
-) {
+    resolve_anchors: bool,
+) -> u64 {
     if whips.is_empty() {
-        return;
+        return 0;
     }
     // Shared bindings retain their identity through lazy evaluation. Avoid merging
     // independent constructor applications through an optional application cache.
@@ -203,7 +209,8 @@ pub fn read_values(
         name: name.into(),
     };
     for whip in whips {
-        if let Some(anchor) = &whip.anchor {
+        if let Some(anchor) = whip.anchor.as_ref().filter(|_| resolve_anchors) {
+            let mut keys = Vec::new();
             if let (Ok(target), Ok(root), Some(displayed)) = (
                 session.evaluate(&global(anchor)),
                 session.evaluate(&global("program")),
@@ -214,10 +221,11 @@ pub fn read_values(
                 } else {
                     crate::drawing_value::anchor_keys
                 };
-                if let Ok(keys) = find(session.read_values(), root, target, displayed) {
-                    whip.keys = Some(keys);
+                if let Ok(found) = find(session.read_values(), root, target, displayed) {
+                    keys = found;
                 }
             }
+            whip.keys = Some(keys);
         }
         if let Ok(handle) = session.evaluate(&global(&whip.binding)) {
             match session.read_values().view(handle) {
@@ -231,4 +239,42 @@ pub fn read_values(
             }
         }
     }
+    session.stats().steps
+}
+
+/// Copy the keys of `previous` to `whips` and return true, when both declare
+/// the same whips in the same order. Otherwise change nothing and return false.
+pub fn copy_anchors(whips: &mut [Slider], previous: &[Slider]) -> bool {
+    let same = whips.len() == previous.len()
+        && whips.iter().zip(previous).all(|(whip, old)| {
+            whip.kind == old.kind
+                && whip.binding == old.binding
+                && whip.anchor == old.anchor
+                && whip.anchor_list == old.anchor_list
+        });
+    if same {
+        for (whip, old) in whips.iter_mut().zip(previous) {
+            whip.keys.clone_from(&old.keys);
+        }
+    }
+    same
+}
+
+/// True if any whip of `whips` belongs to nodes of the drawing.
+pub fn anchored(whips: &[Slider]) -> bool {
+    whips.iter().any(|whip| whip.anchor.is_some())
+}
+
+/// True if the scenes `a` and `b` have the same nodes: every key of one is a
+/// key of the other, at a node of the same kind and id.
+pub fn same_nodes(a: &serde_json::Value, b: &serde_json::Value) -> bool {
+    fn children(node: &serde_json::Value) -> &[serde_json::Value] {
+        node["children"].as_array().map_or(&[], Vec::as_slice)
+    }
+    let (left, right) = (children(a), children(b));
+    a["key"] == b["key"]
+        && a["kind"] == b["kind"]
+        && a["id"] == b["id"]
+        && left.len() == right.len()
+        && left.iter().zip(right).all(|(a, b)| same_nodes(a, b))
 }

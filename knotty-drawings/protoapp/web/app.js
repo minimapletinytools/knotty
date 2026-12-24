@@ -1141,6 +1141,8 @@ function openPropertyEditor(key, field) {
 async function paintRequest(body) {
   const headers = {"Content-Type":"application/json"};
   if (body.action === "update" && body.snapshot === state.snapshot) headers["X-Knot-Scene-Patch"] = "subtrees-v1";
+  // The Options tab chooses whether each update finds the objects of the whips again.
+  if (body.action === "update" && $("live-whip-anchors").checked) body = { ...body, live_whip_anchors: true };
   const response = await drawingRequest("/api/paint", { method: "POST", headers, body: JSON.stringify(body) });
   return response.json();
 }
@@ -1340,7 +1342,13 @@ function renderStats() {
     if (lead.includes(name)) row.className = "lead";
   }
   const last = window.knotPaintProfile.at(-1);
-  $("stats-count").textContent = samples.length + " updates" + (last.steps ? " · last update " + last.steps.toLocaleString() + " steps" : "");
+  // `kept` says how the server evaluated the scene: in its kept session ("kept"), in a new kept
+  // session ("new"), or in a session of that render alone after the kept one failed ("fallback").
+  const kept = last.save?.render?.kept;
+  const scene = kept && kept.mode !== "off" && kept.steps
+    ? ` · scene ${kept.mode}: ${kept.steps.toLocaleString()} of ${kept.fresh_steps.toLocaleString()} steps, ${kept.fallbacks} fallbacks`
+    : kept?.mode === "fallback" ? ` · scene fallback (${kept.fallbacks})` : "";
+  $("stats-count").textContent = samples.length + " updates" + (last.steps ? " · last update " + last.steps.toLocaleString() + " steps" : "") + scene;
 }
 
 function setupStats() {
@@ -1418,6 +1426,9 @@ function setupControls() {
     storage.set("lockedStyle", lockedStyle.value);
     setLockedStyle(lockedStyle.value);
   };
+  const liveWhipAnchors = $("live-whip-anchors");
+  liveWhipAnchors.checked = storage.get("liveWhipAnchors", false);
+  liveWhipAnchors.onchange = () => storage.set("liveWhipAnchors", liveWhipAnchors.checked);
   const palette = $("shape-tools");
   for (const type of ["pointerdown", "pointermove", "pointerup", "click", "dblclick", "wheel"]) {
     palette.addEventListener(type, event => event.stopPropagation());

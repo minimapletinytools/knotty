@@ -309,6 +309,11 @@ impl ValueReader<'_> {
     pub fn stats(&self) -> Stats {
         self.session.stats()
     }
+    /// The number of heap entries the session holds, including those that
+    /// demands made through this reader allocated.
+    pub fn heap_entries(&self) -> usize {
+        self.session.heap_entries()
+    }
     pub fn force(&mut self, value: ThunkHandle) -> Result<ValueHandle, Outcome> {
         self.session.force(value)
     }
