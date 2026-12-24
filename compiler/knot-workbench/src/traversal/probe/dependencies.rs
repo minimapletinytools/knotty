@@ -50,7 +50,7 @@ impl Probes {
             }
             *visited += 1;
             if *visited > self.limits.traversal.dependency_nodes {
-                return unsupported("callback executable dependencies exceeded their node budget");
+                return out_of_budget("callback executable dependencies exceeded their node budget");
             }
             match &core.expressions[id.0].kind {
                 Kind::Global(global) => {

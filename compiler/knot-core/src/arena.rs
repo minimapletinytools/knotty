@@ -47,6 +47,19 @@ impl Expressions {
         Arc::make_mut(self.chunks.last_mut().unwrap()).push(expr);
         self.len += 1;
     }
+    /// Return the number of leading expressions that `self` and `other` hold
+    /// in the same allocations. Two programs built by appending to clones of
+    /// one program share the complete chunks of that program.
+    pub fn shared_prefix(&self, other: &Self) -> usize {
+        let chunks = self
+            .chunks
+            .iter()
+            .zip(&other.chunks)
+            .take_while(|(a, b)| Arc::ptr_eq(a, b))
+            .count();
+        (chunks * CHUNK).min(self.len).min(other.len)
+    }
+    #[inline]
     pub fn get(&self, index: usize) -> Option<&Expr> {
         self.chunks.get(index / CHUNK)?.get(index % CHUNK)
     }
@@ -81,6 +94,7 @@ impl Expressions {
 }
 impl Index<usize> for Expressions {
     type Output = Expr;
+    #[inline]
     fn index(&self, index: usize) -> &Expr {
         self.get(index).expect("expression ID outside program")
     }

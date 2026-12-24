@@ -4,8 +4,9 @@
 //! development engine makes all optional index kinds evictable under one bound.
 //! Captured keys also point to ordinary lazy cells.
 //! No index forces inputs or compares their values.
-use super::{cost, CellId, ExprId, LocalId, ValueId};
+use super::{cost, index_hash::{IndexHasher, WordHasher}, CellId, ExprId, LocalId, ValueId};
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::hash::BuildHasherDefault;
 #[derive(Clone, Debug)]
 pub(super) struct Call {
     pub function: ValueId,
@@ -224,10 +225,10 @@ impl CallFilter {
 }
 #[derive(Default, Clone)]
 pub(super) struct Memo {
-    values: HashMap<Call, Completion>,
+    values: HashMap<Call, Completion, BuildHasherDefault<WordHasher>>,
     order: VecDeque<Indexed>,
     expressions: BTreeMap<ExprId, IndexedCell>,
-    captures: HashMap<ExprId, Captures>,
+    captures: HashMap<ExprId, Captures, BuildHasherDefault<IndexHasher>>,
     capture_slots: usize,
     call_slots: usize,
     #[cfg(feature = "incremental")]
@@ -371,6 +372,76 @@ impl Memo {
     }
     pub(super) fn expressions(&self) -> impl Iterator<Item = (ExprId, CellId)> + '_ {
         self.expressions.iter().map(|(e, t)| (*e, t.cell))
+    }
+    /// Call `cell` with every cell and `value` with every value that the
+    /// memo holds, in keys and in results. `state` is passed to both.
+    #[cfg(not(any(feature = "incremental", feature = "compact-captures")))]
+    pub(super) fn ids<S>(
+        &self,
+        cell: &mut impl FnMut(CellId, &mut S),
+        value: &mut impl FnMut(ValueId, &mut S),
+        state: &mut S,
+    ) {
+        for (key, completion) in &self.values {
+            value(key.function, state);
+            cell(key.argument, state);
+            value(completion.value, state);
+        }
+        for entry in self.expressions.values() {
+            cell(entry.cell, state);
+        }
+        for (key, entry) in self.captures.values().flat_map(|c| &c.entries) {
+            key.iter().for_each(|(_, c)| cell(*c, state));
+            cell(entry.cell, state);
+        }
+    }
+    /// Replace every cell the memo holds with `cell` of it and every value
+    /// with `value` of it.
+    #[cfg(not(any(feature = "incremental", feature = "compact-captures")))]
+    pub(super) fn remap(
+        &mut self,
+        cell: impl Fn(CellId) -> CellId,
+        value: impl Fn(ValueId) -> ValueId,
+    ) {
+        let moved = |key: &Call| Call::allocated(value(key.function), cell(key.argument));
+        self.values = std::mem::take(&mut self.values)
+            .into_iter()
+            .map(|(key, mut completion)| {
+                completion.value = value(completion.value);
+                (moved(&key), completion)
+            })
+            .collect();
+        for entry in &mut self.order {
+            let Indexed::Call(key) = entry;
+            *key = moved(key);
+        }
+        for entry in self.expressions.values_mut() {
+            entry.cell = cell(entry.cell);
+        }
+        for captures in self.captures.values_mut() {
+            captures.entries = std::mem::take(&mut captures.entries)
+                .into_iter()
+                .map(|(key, mut entry)| {
+                    entry.cell = cell(entry.cell);
+                    (key.into_iter().map(|(l, c)| (l, cell(c))).collect(), entry)
+                })
+                .collect();
+        }
+    }
+    /// Drop the result of every call and every cell indexed by its captured
+    /// locals. Keep the cells of closed expressions.
+    #[cfg(not(feature = "incremental"))]
+    pub(super) fn forget_calls(&mut self) {
+        self.values.clear();
+        self.order.clear();
+        self.call_slots = 0;
+        self.captures.clear();
+        self.capture_slots = 0;
+    }
+    /// Drop the cell of closed expression `expr`.
+    #[cfg(not(feature = "incremental"))]
+    pub(super) fn forget_expression(&mut self, expr: ExprId) {
+        self.expressions.remove(&expr);
     }
     pub(super) fn expression(&self, expr: ExprId) -> Option<CellId> {
         self.expressions.get(&expr).map(|entry| entry.cell)

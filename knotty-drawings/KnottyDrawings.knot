@@ -467,8 +467,24 @@ set_visible visible = map_common (\common -> { common | visible = visible })
 -- are left out: nothing is ever set on a <g>, so an omitted attribute always
 -- means the initial value.
 
+-- `render` writes no attribute that depends on where a node is, so its
+-- functions take the node alone. The text of a node is then the same
+-- wherever the node is and whatever its siblings are, and an evaluator that
+-- shares the results of `map` over equal elements (Twine's `Rerun`) renders
+-- an unchanged node once.
 render :: Container -> String
-render document = render_with (\_ -> "") document
+render document = render_plain_container True (as_document document)
+
+render_plain_container :: Bool -> Container -> String
+render_plain_container root container =
+    container_element root container (render_common container.common)
+        (String.concat (map render_plain_node container.children))
+
+render_plain_node :: Node -> String
+render_plain_node target =
+    case target of
+        ShapeNode common geometry -> render_shape (render_common common) geometry
+        ContainerNode container -> render_plain_container False container
 
 -- Renders with extra attributes per node, computed from the node's key: the
 -- path of child indices from the root. The viewer uses this for data-key.
@@ -489,10 +505,13 @@ keyed_children key children =
 
 render_container :: (List Int -> String) -> List Int -> Bool -> Container -> String
 render_container extra key root container =
-    let
-        body = String.concat (map (\(childKey, child) -> render_node extra childKey child) (keyed_children key container.children))
-        attributes = render_common container.common <> extra key
-    in
+    container_element root container (render_common container.common <> extra key)
+        (String.concat (map (\(childKey, child) -> render_node extra childKey child) (keyed_children key container.children)))
+
+-- The element of a container, given its attributes and the text of its
+-- children.
+container_element :: Bool -> Container -> String -> String -> String
+container_element root container attributes body =
     case container.kind of
         Group -> element "g" attributes body
         Viewport viewport ->

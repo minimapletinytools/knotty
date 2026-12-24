@@ -20,6 +20,12 @@ impl Globals {
     pub fn get(&self, name: &Global) -> Option<&ExprId> {
         self.chunks.range(..=name).next_back()?.1.get(name)
     }
+    pub fn len(&self) -> usize {
+        self.len
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
     pub fn contains_key(&self, name: &Global) -> bool {
         self.get(name).is_some()
     }

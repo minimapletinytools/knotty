@@ -79,11 +79,14 @@ impl Walker<'_> {
         })
     }
     fn assignment(&self, site: &Site, depth: usize) -> (Option<ProjectedPin>, bool) {
-        if (self.solver_pins.assignments.is_empty()
+        if self.solver_pins.assignments.is_empty()
             && self.solver_pins.user.is_empty()
-            && self.solver_pins.partial.is_empty())
-            || depth >= 128
+            && self.solver_pins.partial.is_empty()
         {
+            return (None, false);
+        }
+        if depth >= 128 {
+            self.too_deep.set(true);
             return (None, false);
         }
         let mut partial = false;
@@ -141,7 +144,7 @@ impl Walker<'_> {
                             if f.params.is_empty() && self.own(&name, &f) {
                                 aliased = self.assignment(
                                     &Site {
-                                        expr: f.body,
+                                        expr: Arc::new(f.body),
                                         module: name.module,
                                         scope: 0,
                                         ..site.clone()
@@ -179,9 +182,10 @@ impl Walker<'_> {
     pub(super) fn solver_pinned(&self, site: &Site) -> bool {
         self.assignment(site, 0).0.is_some()
     }
-    /// Whether this source node was frozen, whatever type the site carries.
-    /// A site reached by walking syntax, not by unravelling, has no type yet.
-    pub(super) fn frozen_node(&self, site: &Site) -> bool {
+    /// True if a pass pinned this source value or holds it until the pass
+    /// ends, whatever type the site carries. A site reached by walking
+    /// syntax, not by unravelling, has no type yet.
+    pub(super) fn source_value_pinned(&self, site: &Site) -> bool {
         let Some(id) = self.source_identity(site) else {
             return false;
         };
@@ -225,7 +229,7 @@ impl Walker<'_> {
         }
         Ok(())
     }
-    pub(super) fn freeze_solutions(&mut self) -> Result<(), EditError> {
+    pub(super) fn pin_solutions(&mut self) -> Result<(), EditError> {
         for mut site in std::mem::take(&mut self.proposals) {
             let value = self.source_value(&site)?;
             let ty = Ty::from_value(value.value_type());

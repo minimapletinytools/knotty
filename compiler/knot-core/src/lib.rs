@@ -1,5 +1,6 @@
 //! Executable, type-erased Knot. Arena edges keep the runtime and core printer
 //! independent of the native call stack. The typed AST remains Tangle's input.
+pub mod affected;
 mod arena;
 pub mod free_inputs;
 pub use arena::Expressions;
@@ -9,6 +10,7 @@ mod globals;
 pub use globals::Globals;
 pub mod equivalence;
 mod generate;
+pub mod host_reach;
 pub mod lower;
 pub use knot_checker::host::{HostDeclarations, HostSignature, HostType};
 pub use knot_checker::interface::instance::StructuralShape;
@@ -149,8 +151,7 @@ impl Program {
 }
 /// Two's-complement wrapping, including arbitrarily large source literals.
 pub fn wrapping_int(n: &BigInt) -> i64 {
-    let (_, digits) = n.to_u64_digits();
-    let low = digits.first().copied().unwrap_or(0);
+    let low = n.iter_u64_digits().next().unwrap_or(0);
     if n.sign() == num_bigint::Sign::Minus {
         low.wrapping_neg() as i64
     } else {

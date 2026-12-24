@@ -29,7 +29,7 @@ pub enum Pattern {
 
 /// `Int` and `String` literal patterns are both fine; no `Float` variant — Float
 /// literal patterns are forbidden (unsound equality, matches Elm).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PatternLiteral {
     Int(num_bigint::BigInt),
     Str(String),

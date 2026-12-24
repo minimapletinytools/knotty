@@ -21,6 +21,7 @@
 //! not bindings visible to each other, so reusing a name across two arms
 //! (`Circle r -> ... | Square r -> ...`) is completely normal.
 
+use std::sync::Arc;
 use knot_syntax::ast::expr::{DoStmt, Expr};
 use knot_syntax::span::Spanned;
 
@@ -61,11 +62,11 @@ pub fn resolve_expr(
             let cparams = resolve_pattern_group(env, params, errors);
             let cbody = resolve_expr(env, body, errors);
             env.pop_scope();
-            CExpr::Lambda(cparams, Box::new(cbody))
+            CExpr::Lambda(cparams, Arc::new(cbody))
         }
         Expr::App(f, a) => CExpr::App(
-            Box::new(resolve_expr(env, f, errors)),
-            Box::new(resolve_expr(env, a, errors)),
+            Arc::new(resolve_expr(env, f, errors)),
+            Arc::new(resolve_expr(env, a, errors)),
         ),
         Expr::OpChain(first, rest) => {
             return crate::resolve::operator::resolve_chain(env, first, rest, errors);
@@ -77,11 +78,11 @@ pub fn resolve_expr(
             };
             CExpr::Var(r)
         }
-        Expr::Negate(inner) => CExpr::Negate(Box::new(resolve_expr(env, inner, errors))),
+        Expr::Negate(inner) => CExpr::Negate(Arc::new(resolve_expr(env, inner, errors))),
         Expr::If(c, t, e) => CExpr::If(
-            Box::new(resolve_expr(env, c, errors)),
-            Box::new(resolve_expr(env, t, errors)),
-            Box::new(resolve_expr(env, e, errors)),
+            Arc::new(resolve_expr(env, c, errors)),
+            Arc::new(resolve_expr(env, t, errors)),
+            Arc::new(resolve_expr(env, e, errors)),
         ),
         Expr::Let(bindings, body) => {
             env.push_scope();
@@ -97,7 +98,7 @@ pub fn resolve_expr(
             let cbindings = patterns.into_iter().zip(values).collect();
             let cbody = resolve_expr(env, body, errors);
             env.pop_scope();
-            CExpr::Let(cbindings, Box::new(cbody))
+            CExpr::Let(cbindings, Arc::new(cbody))
         }
         Expr::Case(scrutinee, arms) => {
             let cscrutinee = resolve_expr(env, scrutinee, errors);
@@ -111,7 +112,7 @@ pub fn resolve_expr(
                     (cpat, cbody)
                 })
                 .collect();
-            CExpr::Case(Box::new(cscrutinee), carms)
+            CExpr::Case(Arc::new(cscrutinee), carms)
         }
         Expr::Do(stmts, final_expr) => {
             env.push_scope();
@@ -121,7 +122,7 @@ pub fn resolve_expr(
                 .collect();
             let cfinal = resolve_expr(env, final_expr, errors);
             env.pop_scope();
-            CExpr::Do(cstmts, Box::new(cfinal))
+            CExpr::Do(cstmts, Arc::new(cfinal))
         }
         Expr::List(items) => {
             CExpr::List(items.iter().map(|e| resolve_expr(env, e, errors)).collect())
@@ -136,14 +137,14 @@ pub fn resolve_expr(
                 .collect(),
         ),
         Expr::RecordUpdate(base, fields) => CExpr::RecordUpdate(
-            Box::new(resolve_expr(env, base, errors)),
+            Arc::new(resolve_expr(env, base, errors)),
             fields
                 .iter()
                 .map(|(name, value)| (name.clone(), resolve_expr(env, value, errors)))
                 .collect(),
         ),
         Expr::FieldAccess(base, field) => {
-            CExpr::FieldAccess(Box::new(resolve_expr(env, base, errors)), field.clone())
+            CExpr::FieldAccess(Arc::new(resolve_expr(env, base, errors)), field.clone())
         }
         Expr::Annotated(annotations, target) => CExpr::Annotated(
             annotations
@@ -153,7 +154,7 @@ pub fn resolve_expr(
                     value: resolve_expr(env, &a.value, errors),
                 })
                 .collect(),
-            Box::new(resolve_expr(env, target, errors)),
+            Arc::new(resolve_expr(env, target, errors)),
         ),
     };
     Spanned::new(span, node)

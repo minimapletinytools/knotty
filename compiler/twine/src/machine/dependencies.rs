@@ -312,6 +312,9 @@ impl Session {
         if self.stats.steps != 0 || !self.values.is_empty() || self.tracking.is_some() {
             return Err("dependency tracking must be enabled once, before evaluation");
         }
+        if self.provenance == Provenance::ResultOnly {
+            return Err("dependency tracking needs a session that keeps provenance");
+        }
         self.tracking = Some(Tracking::new(self.id, self.thunks.len(), limits));
         Ok(())
     }

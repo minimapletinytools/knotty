@@ -61,7 +61,7 @@ impl Walker<'_> {
         ambient: &str,
     ) -> Result<GeneratedBody, EditError> {
         if self.body_depth >= 8 {
-            return unsupported("callback body compilation exceeded 8 nested companions");
+            return out_of_budget("callback body compilation exceeded 8 nested companions");
         }
         self.body_depth += 1;
         let result = self.compile_body(callback, output_request, ambient);
@@ -91,14 +91,14 @@ impl Walker<'_> {
             prefix.push('x');
         }
         let symbol = format!("{prefix}Argument");
-        let callback = self.freeze(callback.clone())?;
+        let callback = self.fix_captures(callback.clone())?;
         let mut argument = callback.clone();
         argument.module = vec![];
         argument.scope = 0;
-        argument.expr = Spanned::new(
+        argument.expr = Arc::new(Spanned::new(
             callback.expr.span,
             CExpr::Var(Ref::TopLevel(symbol.clone())),
-        );
+        ));
         argument.ty = Some(*input.clone());
         argument.fixed = false;
         argument.synthetic = true;
@@ -116,19 +116,19 @@ impl Walker<'_> {
             synthetic: true,
             projections: vec![],
             module: callback.module.clone(),
-            expr: Spanned::new(
+            expr: Arc::new(Spanned::new(
                 span,
                 CExpr::App(
-                    Box::new(Spanned::new(
+                    Arc::new(Spanned::new(
                         span,
                         CExpr::Var(Ref::Local("bodyCallback".into())),
                     )),
-                    Box::new(Spanned::new(
+                    Arc::new(Spanned::new(
                         span,
                         CExpr::Var(Ref::Local("bodyArgument".into())),
                     )),
                 ),
-            ),
+            )),
             scope,
             locked: true,
             fixed: false,
@@ -186,7 +186,7 @@ impl Walker<'_> {
             synthetic: true,
             projections: vec![],
             module: checked.canonical.name.clone(),
-            expr: definition.body.clone(),
+            expr: Arc::new(definition.body.clone()),
             scope: 0,
             locked: true,
             fixed: true,
@@ -291,7 +291,7 @@ impl Compiler<'_, '_> {
             selected.projections.extend(rest);
             value = selected;
         }
-        unsupported("callback projection dependency exceeded 128 levels")
+        out_of_budget("callback projection dependency exceeded 128 levels")
     }
     fn emit(&mut self, site: Site, request: &Ty) -> Result<Node, EditError> {
         if field_requests::payload(request).is_some() {
@@ -300,7 +300,7 @@ impl Compiler<'_, '_> {
         self.nodes += 1;
         self.walker.body_nodes += 1;
         if self.walker.body_nodes > 128 {
-            return unsupported("callback body compilation exceeded 128 nodes");
+            return out_of_budget("callback body compilation exceeded 128 nodes");
         }
         let mut site = self.walker.resolve_local(site)?;
         let forward = format!("{}Forward{}", self.prefix, self.nodes);
@@ -385,16 +385,16 @@ impl Compiler<'_, '_> {
                     )?
                 }
                 CExpr::Negate(child) => {
-                    let expr = Spanned::new(
+                    let expr = Arc::new(Spanned::new(
                         site.expr.span,
                         CExpr::App(
-                            Box::new(Spanned::new(
+                            Arc::new(Spanned::new(
                                 site.expr.span,
                                 CExpr::Var(Ref::Builtin("negate".into())),
                             )),
                             child.clone(),
                         ),
-                    );
+                    ));
                     self.application(
                         &Site {
                             expr,
@@ -476,7 +476,7 @@ impl Compiler<'_, '_> {
                 synthetic: true,
                 projections: vec![],
                 module: call.name.module,
-                expr: definition.body.clone(),
+                expr: Arc::new(definition.body.clone()),
                 scope,
                 locked: true,
                 fixed: false,

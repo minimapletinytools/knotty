@@ -225,6 +225,9 @@ impl super::Session {
             identity_support: self.identity_support.fork(limits.application_cache_entries),
             global_refs: self.global_refs.clone(),
             limits,
+            provenance: self.provenance,
+            closed: self.closed.clone(),
+            rows: self.rows.clone(),
             stats: Stats {
                 steps: work as u64,
                 maintenance_steps: work as u64,

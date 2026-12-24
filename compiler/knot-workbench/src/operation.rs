@@ -422,14 +422,31 @@ impl PreparedOperations {
     ) -> Result<OperationSession, CallError> {
         let runtime = Session::with_hosts(self.program.clone(), limits, hosts)
             .map_err(|e| CallError::HostLink(format!("{e:?}")))?;
-        Ok(OperationSession {
+        Ok(self.session(runtime))
+    }
+    /// Start a session that evaluates for results alone: its runtime is a
+    /// `twine::Provenance::ResultOnly` session. Calls and views return what a
+    /// session from `start_with_hosts` returns, in fewer steps. Use it to
+    /// render or rerun a program. Do not hand it to code that looks thunks up
+    /// by source node and activation, such as the unravel traversal.
+    pub fn start_forward_with_hosts(
+        &self,
+        limits: Limits,
+        hosts: Arc<HostRegistry>,
+    ) -> Result<OperationSession, CallError> {
+        let runtime = Session::forward_with_hosts(self.program.clone(), limits, hosts)
+            .map_err(|e| CallError::HostLink(format!("{e:?}")))?;
+        Ok(self.session(runtime))
+    }
+    fn session(&self, runtime: Session) -> OperationSession {
+        OperationSession {
             runtime,
             exports: self.exports.clone(),
             #[cfg(feature = "incremental")]
             inheritance: None,
             #[cfg(feature = "incremental")]
             source_context: self.source_context.clone(),
-        })
+        }
     }
 }
 

@@ -76,6 +76,15 @@ impl Bindings {
         one.into_iter()
             .chain(many.into_iter().flat_map(|map| map.iter()))
     }
+    /// Call `visit` with every thunk the bindings hold.
+    #[cfg(not(any(feature = "incremental", feature = "compact-captures")))]
+    pub fn for_each_mut(&mut self, mut visit: impl FnMut(&mut ThunkId)) {
+        match self {
+            Self::Empty => {}
+            Self::One(_, thunk) => visit(thunk),
+            Self::Many(map) => map.values_mut().for_each(visit),
+        }
+    }
     #[cfg(feature = "compact-captures")]
     pub fn is_capture_boundary(&self) -> bool {
         matches!(self, Self::Captured(..))

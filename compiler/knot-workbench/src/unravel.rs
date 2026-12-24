@@ -20,7 +20,15 @@ pub enum EditError {
     RuleFailed,
     ConflictingRequests,
     ValidationFailed,
+    /// The edit ran into one of the engine's limits: sites visited, queries,
+    /// passes, pins, or how deep an expression nests. Says nothing about
+    /// whether the request could be met with a larger budget.
+    OutOfBudget(String),
     NonFinite,
+    /// The request writes a literal outside the range of its type, such as an
+    /// `Int` literal past the largest `Int`. The engine refuses the request
+    /// before it unravels anything.
+    OutOfRange(String),
     Runtime(Outcome),
     SourceTooLarge,
     StaleRevision,

@@ -20,7 +20,7 @@ pub(super) struct Repair {
 impl Walker<'_> {
     pub(super) fn prepare_user_locks(&mut self, names: &[String]) -> Result<(), EditError> {
         if names.len() > self.probes.limits.traversal.source_sites {
-            return unsupported("value locks exceed the source site budget");
+            return out_of_budget("value locks exceed the source site budget");
         }
         for name in names {
             self.probes.declarations.clear();
@@ -95,7 +95,7 @@ impl Walker<'_> {
             validation_ms += phase.elapsed().as_secs_f64() * 1000.0;
             let Some(lock) = broken else { break };
             if self.lock_repairs >= self.probes.limits.traversal.lock_repairs {
-                return unsupported("value lock repair budget exceeded");
+                return out_of_budget("value lock repair budget exceeded");
             }
             self.lock_repairs += 1;
             self.solver_pins.repairing = Some(lock.identity.clone());
@@ -113,7 +113,7 @@ impl Walker<'_> {
             if !self.fits(&lock.site, &lock.request, &lock.ty)? {
                 return Err(EditError::ValidationFailed);
             }
-            self.freeze_solutions()?;
+            self.pin_solutions()?;
             validation_ms += phase.elapsed().as_secs_f64() * 1000.0;
             latest = Some((candidate, patches));
         }

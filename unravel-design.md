@@ -4,9 +4,37 @@ Intended design · 2026-11-26. Open work is tracked in
 [follow-ups](unravel-design-followups.md). Working examples are in the
 [unravelling stories](knotty-drawings/examples/unravel/).
 
-Unravel rules translate output requests into input requests. The engine turns these into source changes and validates the output.
+Unravels translate output requests into input requests in a composable way. The engine turns these into source changes and validates the output.
+
+## Terminology
+
+| Term | Meaning |
+| --- | --- |
+| unravel | A function attached to another function with `@unravel`. It takes the function's inputs and a request on its output, and returns requests on its inputs (§2). Never called a "rule". |
+| unravelling | The process: the engine carries a request from the program's output back through the source by calling unravels (§3). |
+| request | An output that is requested. Unravelling tries to produce a candidate program whose output fits the request. |
+| constriction | The same thing as a request, at the lower level: a value of a `Constriction` type, which `fits` checks values against (§1). |
+| fits | A value fits a request when it satisfies the request. `fits` is also the name of the function that checks this (§1). |
+| materialize | To make a value that fits a request, with the `materialize` function (§1). The engine prints a materialized value as source wherever it splices. This includes replacing a literal with another literal, not only writing new code. |
+| default | The value `default` gives for a type, for when no request describes the value (§1). |
+| input | One argument of the function an unravel is attached to. |
+| feed | An input's current value together with its pin, as an unravel receives them (§2). |
+| source value | A value written in source that the engine can replace, such as a literal. |
+| pinned | A source value or an input is pinned when it can no longer change during this unravelling. A pass pins the source value that it changes. An input is pinned after a snag in it, or when every source value it depends on is pinned or read-only. A pinned input keeps the value that the program gives it with the source edits made so far: the original value if nothing under the input has changed, otherwise the value from evaluating the program with those edits (§2 Pins). |
+| splice | To replace an expression with a materialized request (§3 Splicing). |
+| snag | A failure at one place in the source. The engine can still try to satisfy the request another way (§3 Snags). |
+| failure | The unravelling ends and the engine publishes no edit. A snag that reaches the top is a failure. Some failures are not snags and end the unravelling immediately (§3 Failures that are not snags). |
+| lash, lasher, cleat | To lash is to keep an expression and add a call around it. A lasher is a function that may be added. A cleat is a place where one may be added (§3 Lashing). |
+| belay | Belayed code is read-only: no edit may land in it. Library code is belayed. You can belay your own definition with `@belay` (§3 Read-only source). |
+| candidate | The program that unravelling has produced, with the source edits made so far. A successful candidate type checks and its output fits the original request (§3). |
+| branch, converge | A request branches when an unravel sends a request to several inputs. Branches converge when two of them reach the same source value (§3). |
+| branch guard | A record of which branch of an `if` or `case` ran. The candidate must choose the same branch (§3 `if` and `case`). |
+| pass | The engine unravels converging requests in passes. Each pass changes one source value and pins it (§3 Branching and Converging). |
+| whip | An annotation that binds a value to a control in the application (§8). |
 
 ## 1. Constrictions and materialization
+
+Each "output request" is modeled as a "Constriction" 
 
 ```knot
 interface Constriction c t where
@@ -18,29 +46,29 @@ interface Constriction c t where
 `fits c value` checks if `value` satisfies the constriction `c`. `materialize c` optionally creates a fresh
 `value`, which must pass `fits c value`. `Nothing` means no materialization available, not that the constriction is impossible. 
 
-We can refer to the value `c` as a "request".
+We may refer to the value `c` as either a "request" or a "constriction". Do not refer to it as a "constraint".
 
 ### Defaults
+
+The default typeclass complements `materialize` 
 
 ```knot
 interface Default a where
   default :: a
 ```
 
-`default` is the value to start from when one has to be created and there is no current value to adjust.
-A reverse rule runs against a real forward evaluation, so creating an input needs a starting input first:
-run the callback on `default`, reverse the request through it, then materialize the result.
+`materialize` alone is also insufficient when inserting new expressions (rather than replacing them) because the unravel for the inserted expression unravels against a forward evaluation which does not exist. So `default` is useful in these cases.
 
-- `materialize` turns a request into the value it describes. `default` supplies what no request describes.
-  An instance's `materialize` may call `default` for the parts its request leaves open.
+- `materialize` turns a `Constriction` into a fitting value. `default` supplies what no request describes.
+- An instance's `materialize` may call `default` for the parts its constriction does not constrict.
 - Built-in types have defaults: zero for numbers, `False`, `""`, `[]`, `Nothing`.
-- Tuples, closed records and unit take theirs from their parts, like `Eq` and `Show`.
+- Tuples, closed records and unit take theirs from their parts.
 - Any other type declares an instance. There is no derived default, so a sum type's author picks the constructor.
-- A missing instance is not a type error where growth is optional. The edit that needs it is rejected.
+- If an `Default` instance is needed during unravelling and it's missing, it's an error. 
 
 ## 2. Feeds and Unravels
 
-A function can be annotated with one or more "unravel" function.
+A function can be annotated with one or more "unravel" functions. Each one is called an "unravel".
 
 For a non higher order function:
 
@@ -56,13 +84,13 @@ similarly
 ```
 g :: a -> b -> out
 some_valid_unravel_for_g :: (a, b) -> sOut -> Unravelled (sA, sB)
--- or, when the rule wants to know which inputs are pinned (see below)
+-- or, when the unravel wants to know which inputs are pinned (see below)
 some_valid_unravel_for_g :: (Feed a, Feed b) -> sOut -> Unravelled (sA, sB)
 ```
 
 Requires `Constriction sA a`, `Constriction sB b` and `Constriction sOut out`.
 
-The rule is given the current value of each input.
+The unravel is given the current value of each input.
 
 The result type
 
@@ -71,30 +99,35 @@ type Unravelled s = Unravel s | Splice | Snag
 ```
 
 - `Unravel s` requests `s` of the inputs
-- `Splice` replaces the expression the rule was called on (the whole call, including its arguments). The engine materializes the rule's output request and prints that value as source. If the request does not materialize the edit fails
-- `Snag` fails the edit
+- `Splice` replaces the expression the unravel was called on (the whole call, including its arguments). The engine materializes the unravel's output request and prints that value as source. If the request does not materialize it is a snag
+- `Snag` the unravel fails at this call (§3 Snags)
+
+An unravel that can satisfy its request by changing more than one of its inputs must try each of those inputs before it answers `Snag`. The engine calls an unravel again after a `Snag` only when one of the unravel's inputs has been pinned since.
 
 `Unravelled` is a monad, `Splice` and `Snag` both end a `do` block.
 
 
+TODO since we have Splice here, do we want @always_splice? Do we still want @splice_on_snag?
+
+
 ### Pins
 
-An input is "pinned" when it can no longer change in this edit: every source value it depends on has already been decided (§3 Branching and Converging), or is locked or read only.
+An input is "pinned" when it can no longer be changed in the unravel process: every source value it depends on has already been decided (§3 Branching and Converging), or is read-only (belayed).
 
-A rule with several inputs can ask to see the pins by taking a `Feed` for each input in place of the plain value
+An unravel with several inputs can optionally choose to see the pins by taking a `Feed` for each input in place of the plain value
 
 ```knot
 type alias Feed a = { value : a, pinned : Maybe a }
 ```
 
-`value` is the current input value. If `pinned = Just p` the input is pinned at `p`, and the rule should send its request to the other inputs.
+`value` is the current input value. If `pinned = Just p` the input is pinned at `p`, and the unravel can decide how to handle it (for example sending the request down the other input if appropriate).
 
-- pins are optional. A rule that takes plain values works the same, it just can not route around a pinned input
-- the engine enforces pins either way. If a rule requests `s` of a pinned input then `fits s p` must hold, otherwise it is a snag
-- a rule with one input never takes a `Feed`. If its only input is pinned nothing can change, so the engine does not call the rule: the request must already fit
-- TODO the pinned type should be Sensitivy type rather than Maybe for more granularity
+- pins are optional. An unravel that takes plain values works the same, it just can not route around a pinned input
+- the engine enforces pins either way. If an unravel requests `s` of a pinned input then `fits s p` must hold, otherwise it is a snag
+- an unravel with one input never takes a `Feed`. If its only input is pinned nothing can change, so the engine does not call the unravel: the request must already fit
+- TODO the pinned type should be Sensitivy type rather than Maybe for more granularity, note that this means we must Feed in single input functions 
 
-Attach rules using `@unravel(🧶rule)` on functions or data constructors. A rule is named 🧶 plus the name of the function it unravels.
+Attach unravels using `@unravel(🧶name)` on functions or data constructors. An unravel is named 🧶 plus the name of the function it unravels.
 
 ### Data constructors
 
@@ -105,22 +138,21 @@ A data constructor is unravelled like any other function, e.g.
 🧶pair :: (Feed a, Feed b) -> sOut -> Unravelled (sA, sB)
 ```
 
-- the rule edits the constructor's arguments, the existing constructor is kept
-- when the default constructor unravel sees a request for a different constructor it returns `Splice`. A rule you attach yourself can do the same
+- the unravel edits the constructor's arguments, the existing constructor is kept
+- when the default constructor unravel sees a request for a different constructor it returns `Splice` so that the constrnuctor expression can be replaced. An unravel you attach yourself can do the same
 - the engine tracks constructor identity, source field locations and reconstruction
+- the engine provides default unravels for records, tuples and cons. They are generated in the engine because Knot can not yet express a transformation over the fields of an arbitrary record or tuple.
 
-The engine generates default rules for records, tuples and cons. These go through the same checks as a rule you write. They are generated in the engine because Knot can not yet express a transformation over the fields of an arbitrary record or tuple.
-
-TODO source syntax for attaching a rule to a data constructor
+TODO source syntax for attaching an unravel to a data constructor
 
 ### Unravel selection
 
 The unravel function to be used is chosen in the following order
 
-1. Prefer rules accepting the output request type directly, including polymorphic specialization.
+1. Prefer unravels accepting the output request type directly, including polymorphic specialization.
 2. Otherwise use declared `ToSensitivity` / `FromSensitivity` conversions (§5).
 3. Break ties within each group by annotation order. No ranking by input matches.
-4. If the selected rule returns `Snag`, fail; do not try another rule.
+4. If the selected unravel returns `Snag`, fail; do not try another unravel.
 
 
 ## 3. Unravelling
@@ -137,22 +169,39 @@ Given a "request" a basic unravel is as follows:
 Boundaries include literals, any expression that is spliced (see Splicing), and structural
 replacement such as a missing list suffix.
 
-A function with no rule is unravelled through its body.
+A function with no unravel is unravelled through its body.
+
+The final validation checks `fits` on each request and the final validation is accepted if it passes. Since fits is a looser constraint than equality, applications should be able handle the unequal case when requesting a loose constriction.
+
+### `if` and `case`
+
+The engine evaluates the condition of an `if` with the current values and unravels the request into the branch that ran. For a `case` it unravels into the arm that matched.
+
+- the engine never sends a request to the condition, and it never changes which branch runs in order to satisfy a request
+- the engine records which branch ran as a "branch guard". When the engine checks the candidate, each guard's condition must still choose the same branch. If an edit changed the choice, the candidate is rejected the same way as a candidate whose output does not fit the request
+- a source value in the condition can still change when a request reaches it another way, e.g. through another use of the same variable. The guard is what stops such a change from flipping the branch
+
+```knot
+x = 10
+program = if x > 5 then x else 0
+-- asked for 8: the request goes into the `then` branch, `x = 8`, the guard `x > 5` still holds
+-- asked for 3: `x = 3` fits the request but the guard fails, so the edit fails
+-- asked for 0: the same. The engine does not consider the `else` branch
+```
 
 ### Read-only source
 
-Imported library definitions are read-only. `@belay` on a definition flags your own code as read-only too, nothing inside it is edited.
+Imported library definitions are read-only. `@belay` on a definition flags your own code as read-only too, nothing inside can be edited in an unravel.
 
 - an edit that would land in read-only source is a snag
-- read-only source can still read a value that is not read-only, and that value can be edited
-- the arguments of a call to a read-only function are edited as usual
+- read-only function can still arguments that are not read-only, and those arguments can be edited
 
 ### Splicing
 
-A splice throws the expression away and replaces it with the materialized request. A splice only happens where it is written, there are 3 places
+A splice replaces the expression with a materialized request. A splice only happens where it is written, there are 3 places
 
-- a literal: there are no inputs to request anything of, so the literal is replaced
-- a rule that returns `Splice`: the call the rule was run on is replaced
+- a literal: there are no inputs to request anything of, so the literal is replaced. If the request does not materialize it is a snag
+- an unravel that returns `Splice`: the call the unravel was run on is replaced
 - a use of a definition marked `@splice` (a call to it, or its name if it has no parameters): if unravelling through it snags, the use is replaced
 
 ```knot
@@ -165,42 +214,60 @@ program = circle 0 0 10 |> set_fill tomato
 program = circle 0 0 10 |> set_fill (Rgb 0 0 255)
 ```
 
-- splices never bubble up. A splice inside read-only source can not be done, so it is a snag there. Only a `@splice` use that is written in source that can be edited is ever replaced
-- there is no implicit splice. A use of a library value is not replaced unless the library marked it `@splice`
-- `@belay` does not imply `@splice`
+- there is no implicit splicing for now. A read only library constant is only replaced if it marked it `@splice`, otherwise it's a snag.
 - the request must materialize, otherwise it is a snag
 
 FUTURE an "always splice" mark that replaces the use without unravelling through it first
+TODO explain how to materialize a request (you should do this earlier in the doc)
 
 ### Snags
 
+Each of the following is a snag:
+
+- an unravel answers `Snag`
+- the edit would land in read-only source
+- a splice whose request does not materialize (at a literal, an unravel that answered `Splice`, or a `@splice` use)
+- an unravel requests something of a pinned input, and the pinned value does not fit that request
+- an unravel has no request it can send to one of its inputs, e.g. the value that input would need is not in the input's type. This is a snag in that input. No request was sent, so the unravel handles the snag itself: it treats that input as pinned and tries its other inputs, and answers `Snag` if none is left
+
 A snag does not fail the edit right away. It goes back up one call at a time, and unravelling always comes before splicing
 
-1. if the snag came from an input of a rule, that input is pinned and the rule is asked again. It may now send the request to another input. This is the same mechanism as converging requests (see Branching and Converging)
-2. if the rule has nowhere else to send it, unravelling has failed at that call. If the call is a use of a `@splice` definition in source that can be edited, it is spliced
-3. otherwise the call itself has snagged, and the same happens one call further up
+1. if the snag happened while unravelling into an input of an unravel, the engine pins that input at its current value and calls the unravel again. This is the same mechanism as converging requests (see Branching and Converging), and the engine does the same for a snag that happens during a pass
+2. if step 1 fails and there are no other inputs to unravel into, then the call that the unravel is attached to snags. The engine handles that snag the same way one level up, where the whole call may be an input of another unravel
 
-If nothing takes it the edit fails.
+If the snag reaches the top the edit fails.
 
-e.g. with `mix` marked `@splice` and `plain` read-only
+e.g. with `plus` marked `@splice` and `plain` read-only
 
 ```knot
-mix plain shared   -- asking plain snags, so it is pinned and mix sends the request to shared
-mix plain plain    -- both snag, so unravelling has failed at mix and the call is spliced
+plus plain shared   -- asking plain snags, so it is pinned and the `plus` unravel sends the request to shared
+plus plain plain    -- both snag, so unravelling has failed at `plus` and the call is spliced
 ```
 
 - a `@splice` value has no inputs, so a snag inside it has failed at that use and it is spliced. e.g. `set_fill tomato` asked for blue becomes `set_fill (Rgb 0 0 255)`
-- `rings * 10` asked for 45 with `rings :: Int`. Asking `rings` for 4.5 snags, so that input is pinned and `*` sends the request to the other side, the `10` becomes `15`
+- `rings * 10` asked for 45 with `rings :: Int`. `rings` would need to be 4.5, which is not an `Int`. That is a snag in the `rings` input, so `*` sends the request to its other input and the `10` becomes `15`
+- `(rings * 7) + 0` asked for 45 with `rings = 4`. `+` requests 45 of `rings * 7`. Neither 45 / 7 nor 45 / 4 is an `Int`, so both inputs of `*` snag and `*` answers `Snag`. The engine pins the left input of `+` at 28 and calls `+` again, and `+` requests 17 of the `0`
 
-List insertion can preserve existing expressions through constructor-context recipes.
+### Failures that are not snags
 
-The final validation checks `fits` on each request and the final validation is accepted if it passes. Since fits is a looser constraint than equality, applications should be able handle the unequal case when requesting a loose constriction.
+The following failures are not snags and immediately end the unravel as a failure:
+
+- **out of budget.** The application sets limits on how many places in the source the engine visits, how many passes and pins the engine tries, and how deeply an expression may nest. When the engine reaches a limit it reports that limit, not a snag or a conflict
+- **a runtime error** in an unravel, in `fits` or `materialize`, or in the parts of the candidate's output that `fits` evaluates
+- **a request out of range.** The engine refuses a request that names a value outside the range of its type, e.g. an `Int` literal past the largest `Int`
+- **a candidate that does not type check**, or that changes the type of a definition. This should never happen, because a source edit should never produce an invalid program. The check guards against a mistake in the engine
+
+A candidate can fit its request and still have a runtime error in a part of the output that `fits` did not evaluate. e.g. `(y, div x y)` asked for `(Just 0, Nothing)` sets `y = 0`. The engine evaluates the whole output of the candidate and reports that runtime error as it is, together with the edit. The application decides whether to refuse the edit, or to publish it and show the error.
+
+TODO not built: today the engine does not evaluate the parts of the output outside the request, so it returns the edit `y = (0)` as a success and reports no error.
+
+List insertion can preserve existing expressions through constructor-context recipes. TODO ?????
 
 ### Lashing
 
 A lash keeps the expression and adds a call around it, e.g. `e` becomes `e |> set_stroke blue`.
 
-A function that can be lashed on is marked with `@lasher("name")`. The expression being wrapped is its last argument (the one `|>` feeds), which has the same type as its result.
+A function that can be lashed on is marked with `@lasher("name")`. The type it can lash onto is its last argument (the one `|>` feeds), which has the same type as its result.
 
 ```knot
 @lasher("stroke")
@@ -208,7 +275,7 @@ A function that can be lashed on is marked with `@lasher("name")`. The expressio
 set_stroke :: Color -> Node -> Node
 ```
 
-A lash only ever goes right after a cleat. `@cleat` or `@cleat("name")` marks an expression as a cleat, the expression inside it is not changed by a lash.
+A lash goes after a cleat. `@cleat` or `@cleat("name")` marks an expression as a cleat.
 
 ```knot
 @cleat (circle 120 80 30 |> set_fill tomato) |> rotate 30
@@ -221,25 +288,27 @@ A lash only ever goes right after a cleat. `@cleat` or `@cleat("name")` marks an
 The application sends with its request
 
 - the lashers it is willing to use, by name, in the order to try them. None means never lash
-- optionally the cleats it is willing to lash onto, by name. Default is any cleat
+- the cleats it is willing to lash onto, it will attempt to lash onto cleats in the order in which they are seen when unravelling down the execution stack 
 
-When the unravel reaches a matching cleat it tries each of those lashers whose type fits, before unravelling into the cleat. The engine inserts the call with `default` arguments and unravels the request through it, e.g. `e |> set_stroke default`. The lasher is kept if the request now fits without reaching the cleat again, i.e. the lasher took what was asked there and what is inside the cleat stays as written. If none is kept the unravel carries on into the cleat as usual.
+When the unravel reaches a matching cleat it tries each of those lashers whose type fits. The engine inserts the lasher with `default` arguments everywhere but the last ragument and then unravels the request through it.
 
-- there is no "very end". No cleat, no lash
-- a setter inside the cleat is not edited, a new one is added after the cleat. e.g. with `set_fill red` inside the cleat, asking for blue adds `set_fill blue` after it and keeps the red one
-- a setter after the cleat is reached before the cleat, so it is edited as usual. The next request for green edits the `set_fill blue`
-- a lasher has to take the request by itself. A request for 2 properties that needs 2 lashers is not lashed
+e.g. `e` -> `e |> set_stroke default` `e |> set_stroke blue`.
+
+If lashing fails either because no lash exists or no fit could be found, then the engine unravels into the cleat.
+
+- a setter that got lashed onto after a cleat may pick up future requests thus preventing compatible lashes from acumulating.
+- a single lasher has to handle the full request by itself. We do not support double lashing yet.
 - each branch of a request lashes at its own cleat. e.g. `(@cleat (a), @cleat (b))` asked for a stroke on both becomes `(@cleat (a) |> set_stroke blue, @cleat (b) |> set_stroke blue)`. A branch that does not lash is unravelled as usual, and a value shared between branches converges as usual
-- if 2 branches reach the same cleat they must ask it the same thing, then it is lashed once. Otherwise the request fails
+- if 2 branches reach the same cleat and their requsets are compatible, then it is lashed once. Otherwise the request fails
 - cleats can be nested, the outer one is reached first
 - a cleat in read-only source is ignored since nothing can be written after it
 - a cleat inside one branch of an `if` lashes inside that branch
 
-Creating a value with a library function uses the same marks, only the result type has to match. e.g. `circle` marked `@lasher("circle")` and a request that lists it writes a new list element as `circle default default default` and unravels through `🧶circle`. Otherwise the element is written as data.
+Creating a value with a library function uses the same marks, only the result type has to match. e.g. `circle` marked `@lasher("circle")` and a request that lists it writes a new list element as `circle default default default` and unravels through `circle`'s unravel. Otherwise the element is written using the engine's source deserialization of the element.
 
 ### Braching and Converging
 
-A request may "branch" (a rule with several inputs sends a request to each) and later "converge" (2 branches reach the same source value, e.g. a variable that is used twice). The 2 branches may ask that value for different things.
+A request may "branch" (an unravel with several inputs sends a request to each) and later "converge" (2 branches reach the same source value, e.g. a variable that is used twice). The 2 branches may ask that value for different things.
 
 e.g.
 ```knot
@@ -254,27 +323,42 @@ The engine unravels in passes. Each pass decides one source value:
 
 1. evaluate the program with the edits made so far ("push forward"). If the output fits the request we are done
 2. unravel from the output using the current values. A request that already fits stops there
-3. the first source value that needs to change is changed and frozen. Go to 1
-4. if a request reaches a frozen value that it does not fit, the pass fails
+3. the first source value that needs to change is changed and pinned. Go to 1
+4. if a request reaches a pinned value that it does not fit, the pass fails
 
-An input whose source values are all frozen is pinned (§2 Pins), so a rule with several inputs can send its request the other way.
+An input whose source values are all pinned is itself pinned (§2 Pins), so an unravel with several inputs can send its request the other way.
+
+To decide whether an input is pinned, the engine checks whether every source value is pinned in the input expression and in the definitions of the values that expression names. The engine skips two places:
+
+- the body of a function that the input calls. This applies to top-level functions, local functions and lambdas alike. A call is pinned once its arguments are. e.g. with `f x = x + 5`, the input `f base` is pinned when `base` is pinned, even though the `5` could still change
+- the condition of an `if` or `case`. The engine unravels into the branch that ran and never sends a request to the condition, so a source value in the condition can not change
+
+The engine does not inline a function to unravel it. If the request should be able to change the `5`, write `base + 5` at the use.
+
+FUTURE let the engine check function bodies when it decides whether a call is pinned. The way to do this is one engine unravel for function application (`$`), not a special case for each kind of function.
+
+The engine handles a snag during a pass like any other snag (see Snags): it pins the input that the snag happened in and calls the unravel again.
+
+e.g. `(base * 2, base * 3 + 1)` asked for `(Just 22, Just 40)`. Pass 1 sets `base = 11`. In pass 2 `+` asks `base * 3` for 39, and `*` snags since `base` is pinned and 39 is not a multiple of 11. So `base * 3` is pinned at 33 and `+` requests `7` of the `1`.
 
 In the example
-- pass 1: the first branch sets `base = 11` and freezes it
+- pass 1: the first branch sets `base = 11` and pins it
 - pass 2: the first branch fits. For `base + 5` to be `20`, `+` sees its left input pinned at `11` and requests `9` of the `5`
 - pass 3: the output fits
 
-Every rule always runs on fresh values because each pass starts again from the output. There is no need to track which branch a value came from.
+Every unravel always runs on fresh values because each pass starts again from the output. There is no need to track which branch a value came from.
 
 If a pass fails the engine tries once more deciding values in the other order.
 
 This is not complete:
-- a frozen value is never revisited. `base * 2 + base` requested to be `36` needs `base = 12`, but going left first gives `13` and going right first gives `16`, and both fail. Only a rule for the whole expression can solve this
+- a pinned value is never revisited. `base * 2 + base` requested to be `36` needs `base = 12`, but going left first gives `13` and going right first gives `16`, and both fail. Only an unravel for the whole expression can solve this
 - a failed candidate does not prove the requests conflict. For example, ranges `[0, 10]` and `[5, 15]` overlap even if materialization chooses 0 and 15. Arbitrary `fits` predicates provide no general conflict test
+
+- an accepted edit fits the request, but it is not always the edit you would pick. The engine unravels a recursive function with no unravel through its body like any other function, and the result can be odd: `fact 4 + 0` asked for 48 becomes `fact 8 + (-40272)`. To get a better edit, wrap the function in one that has an unravel
 
 Any edit that is accepted is correct, the output is always checked against the request at the end.
 
-Better rules for producing more liekly shared candidates can be added in the future, the above is sufficient for now.
+Better unravels for producing more liekly shared candidates can be added in the future, the above is sufficient for now.
 
 
 ### Editable Nodes and Source Edits (creation and replacement boundaries)
@@ -287,9 +371,9 @@ Replacement/creation boundaries are hardcoded in the engine:
 
 all replaceable expressions are currently hardcoded at the engine level
 
-FUTURE User specificed rules for replacing non-atomic expressions and replacing with non-atomic expressions is deferred
+FUTURE User specificed policies for replacing non-atomic expressions and replacing with non-atomic expressions is deferred
 
-FUTURE User or Caller rules for replacing with wrapped expressions is deferred (e.g. if we request n'th element of [1..100] to x could become `[1..100] & ix n .~ x` granted no normal unravel possible here, sometimes a normal unravel is premitted but we still want this "override" style which could be specified in the unravelling output handler in code or as a parameter somewhere in the application's unravelling handle)
+FUTURE User or Caller policies for replacing with wrapped expressions is deferred (e.g. if we request n'th element of [1..100] to x could become `[1..100] & ix n .~ x` granted no normal unravel possible here, sometimes a normal unravel is premitted but we still want this "override" style which could be specified in the unravelling output handler in code or as a parameter somewhere in the application's unravelling handle)
 
 ### List creation example
 
@@ -330,10 +414,10 @@ type alias Unraveller a b sIn sOut =
   }
 ```
 
-A higher-order rule receives an `Unraveller` for each "callback" instead of a `Feed`.
+A higher-order unravel receives an `Unraveller` for each "callback" instead of a `Feed`.
 These packages come first, in "callback" argument order, followed by feeds for the
 ordinary arguments and the output request. Callback code stays fixed, and so do arguments
-already supplied to the callback (see §9). The attached rule's signature specifies the "callback" request types;
+already supplied to the callback (see §9). The attached unravel's signature specifies the "callback" request types;
 `a -> b` alone cannot determine them.
 For example, the default `map` unravel for lists has the following signature
 
@@ -343,7 +427,7 @@ For example, the default `map` unravel for lists has the following signature
   ListConstriction sOut -> Unravelled (ListConstriction sIn)
 ```
 
-A callback's unravel is only called by the rule it was passed to, so that rule decides what a `Splice` from the callback means. Passing it on splices the whole higher-order call (e.g. all of `map f xs`). The default `map` rules turn it into a `Snag`.
+A callback's unravel is only called by the unravel it was passed to, so that unravel decides what a `Splice` from the callback means. Passing it on splices the whole higher-order call (e.g. all of `map f xs`). The default `map` unravels turn it into a `Snag`.
 
 `map` keeps the shape of the list. Growing a list through a callback is a different policy, so it is a different function: `growMap` uses `Default` (§1) to create the new input.
 
@@ -360,15 +444,15 @@ type alias Unraveller2 a b c sA sB sOut =
 AGENT NOTES BELOW REDUNDANT CAN DELETE
 - each input has its own pin
 - `Snag` fails the whole call, `Unravel (requestA, requestB)` proposes both requests together
-- which side changes is up to the rule, informed by pins. The engine does not favor one side
-- the tuples are lazy, an input the rule does not look at is not forced
+- which side changes is up to the unravel, informed by pins. The engine does not favor one side
+- the tuples are lazy, an input the unravel does not look at is not forced
 - `a -> b -> c` is one call with 2 arguments, `(a, b) -> c` is one call with 1 tuple argument. These are different contracts and are not interchangeable
 - for 3 or more arguments extend the tuples in argument order
 
 ### Generated callback unravels
 
-A function with no rule of its own (e.g. a lambda passed to `map`) gets a rule generated from its body.
-The generated rule only makes exact requests, so its input request type is `Maybe a` and it needs `Eq a`. This is the `sIn` a higher-order rule sees for such a callback.
+A function with no unravel of its own (e.g. a lambda passed to `map`) gets an unravel generated from its body.
+The generated unravel only makes exact requests, so its input request type is `Maybe a` and it needs `Eq a`. This is the `sIn` a higher-order unravel sees for such a callback.
 
 Nested higher-order callbacks extend naturally with recursion. The example below
 is illustrative; support is deferred for simplicity.
@@ -426,7 +510,7 @@ interface FromSensitivity s t where
 ```
 
 Use declared conversions to sensitivity and, if needed, from sensitivity to the
-selected rule's request type. No arbitrary conversion chains or instance synthesis.
+selected unravel's request type. No arbitrary conversion chains or instance synthesis.
 
 **Conversion law:** if conversion from request `r` succeeds with `r'`, then
 `fits r' value` must imply `fits r value`. Narrowing is allowed; widening is not.

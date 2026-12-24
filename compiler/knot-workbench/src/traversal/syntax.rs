@@ -31,7 +31,7 @@ pub(super) struct Site {
     pub recipe: Option<Arc<recipes::Recipe>>,
     pub projections: Vec<projections::Projection>,
     pub module: Vec<String>,
-    pub expr: Spanned<CExpr>,
+    pub expr: Arc<Spanned<CExpr>>,
     pub scope: usize,
     pub locked: bool,
     /// The entire captured value is fixed, independently of its internal syntax.
@@ -57,7 +57,7 @@ impl Site {
             candidate_source: self.candidate_source,
             recipe: None,
             projections: vec![],
-            expr: expr.clone(),
+            expr: Arc::new(expr.clone()),
             ty: None,
             fixed: false,
             module: self.module.clone(),
@@ -163,7 +163,7 @@ fn render_inner(
     captures: &RefCell<Captures>,
 ) -> Result<String, EditError> {
     if depth > 128 {
-        return unsupported("cyclic or deeply nested source expression");
+        return out_of_budget("cyclic or deeply nested source expression");
     }
     if let Some((values, _)) = patches.filter(|_| s.synthetic) {
         if let Some(recipe) = s.recipe.as_ref().filter(|recipe| {
@@ -186,7 +186,7 @@ fn render_inner(
         if s.module == entry && !s.synthetic && !s.candidate_source {
             if let Some(expression) = values.get(&(s.expr.span.start, s.expr.span.end)) {
                 let mut candidate = s.clone();
-                candidate.expr = expression.clone();
+                candidate.expr = Arc::new(expression.clone());
                 candidate.candidate_source = true;
                 return render_inner(
                     &candidate,

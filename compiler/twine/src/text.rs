@@ -6,7 +6,8 @@ use unicode_general_category::{get_general_category as category, GeneralCategory
 pub(crate) fn space(c: char) -> bool {
     matches!(c, '\t'..='\r') || category(c) == G::SpaceSeparator
 }
-pub(crate) fn predicate(name: &str, s: &str) -> bool {
+pub(crate) fn predicate(prim: crate::primitive::Prim, s: &str) -> bool {
+    use crate::primitive::Prim;
     let mut chars = s.chars();
     let Some(c) = chars.next() else {
         return false;
@@ -23,14 +24,14 @@ pub(crate) fn predicate(name: &str, s: &str) -> bool {
             | G::ModifierLetter
             | G::OtherLetter
     );
-    match name {
-        "primStringIsSpace" => space(c),
-        "primStringIsAlpha" => alpha,
-        "primStringIsAlphaNum" => {
+    match prim {
+        Prim::StringIsSpace => space(c),
+        Prim::StringIsAlpha => alpha,
+        Prim::StringIsAlphaNum => {
             alpha || matches!(g, G::DecimalNumber | G::LetterNumber | G::OtherNumber)
         }
-        "primStringIsUpper" => matches!(g, G::UppercaseLetter | G::TitlecaseLetter),
-        "primStringIsLower" => g == G::LowercaseLetter,
+        Prim::StringIsUpper => matches!(g, G::UppercaseLetter | G::TitlecaseLetter),
+        Prim::StringIsLower => g == G::LowercaseLetter,
         _ => unreachable!("known text predicate"),
     }
 }
@@ -147,6 +148,9 @@ mod tests {
     #[test]
     fn category_predicates_match_data_char_edge_cases() {
         assert_eq!(unicode_general_category::UNICODE_VERSION, (16, 0, 0));
+        let is = |p: &str| {
+            crate::primitive::Prim::from_name(&format!("primStringIs{p}")).expect("predicate")
+        };
         for (c, space, alpha, alnum, upper, lower) in [
             ('\t', true, false, false, false, false),
             ('\u{a0}', true, false, false, false, false),
@@ -169,7 +173,7 @@ mod tests {
                 ("Lower", lower),
             ] {
                 assert_eq!(
-                    predicate(&format!("primStringIs{p}"), &c.to_string()),
+                    predicate(is(p), &c.to_string()),
                     want,
                     "{c:?} {p}"
                 );
@@ -177,7 +181,7 @@ mod tests {
         }
         for p in ["Space", "Alpha", "AlphaNum", "Upper", "Lower"] {
             for s in ["", "ab", "Á"] {
-                assert!(!predicate(&format!("primStringIs{p}"), s));
+                assert!(!predicate(is(p), s));
             }
         }
     }

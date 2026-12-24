@@ -77,7 +77,7 @@ impl Walker<'_> {
                 CDecl::Fn(def)
                     if def.params.is_empty()
                         && def.body.span == site.expr.span
-                        && def.body == site.expr =>
+                        && def.body == *site.expr =>
                 {
                     Some(global_source(&GlobalName {
                         module: site.module.clone(),
@@ -110,16 +110,42 @@ impl Walker<'_> {
             indent(&source)
         ))
     }
+    /// Return the key of `site` in `SourceValues`. Two sites get the same
+    /// key when they are in the same module, span and scope and
+    /// `value_source` gives the same text for both.
     fn value_key(&self, site: &Site) -> Result<String, EditError> {
-        Ok(format!(
-            "{:?}:{}:{}:{}:{}:{}",
-            site.module,
-            site.expr.span.start,
-            site.expr.span.end,
-            site.synthetic,
-            site.scope,
-            self.value_source(site, false)?
-        ))
+        let place = format!(
+            "{:?}:{}:{}:{}:{}:",
+            site.module, site.expr.span.start, site.expr.span.end, site.synthetic, site.scope,
+        );
+        if site.projections.is_empty() && self.global_value_source(site).is_none() {
+            if let Some(summary) = self.expr_summary(site) {
+                // `value_source` would render the expression on one line
+                // under `current =`. Its digest takes the place of that text.
+                let ty = site
+                    .ty
+                    .as_ref()
+                    .map(|t| format!("current :: {}\n", t.source()))
+                    .unwrap_or_default();
+                return Ok(format!("{place}{ty}#{:032x}", summary.digest));
+            }
+        }
+        Ok(format!("{place}{}", self.value_source(site, false)?))
+    }
+    /// Summarize the expression of `site`, or return `None` if its key must
+    /// hold its rendered text: see `ExprKeys::summary`.
+    fn expr_summary(&self, site: &Site) -> Option<expr_keys::Summary> {
+        if let Some(summary) = self.site_summaries.borrow().get(&site.expr) {
+            return summary;
+        }
+        let summary = self
+            .expr_keys
+            .lock()
+            .unwrap()
+            .summary(&site.expr)
+            .filter(|summary| summary.fits(&site.module));
+        self.site_summaries.borrow_mut().insert(&site.expr, summary);
+        summary
     }
     fn value_node(&mut self, key: String) -> Option<usize> {
         if let Some(id) = self.source_values.keys.get(&key) {

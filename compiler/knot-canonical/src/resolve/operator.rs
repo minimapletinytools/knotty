@@ -14,6 +14,7 @@ use knot_syntax::ast::decl::{Assoc, Fixity};
 use knot_syntax::ast::expr::Expr;
 use knot_syntax::ast::Name;
 use knot_syntax::span::{Span, Spanned};
+use std::sync::Arc;
 
 use crate::ast::{CExpr, Ref};
 use crate::env::Env;
@@ -104,8 +105,8 @@ impl Chain {
                 span,
                 CExpr::BinOp(
                     self.operators[op].reference.clone(),
-                    Box::new(left),
-                    Box::new(right),
+                    Arc::new(left),
+                    Arc::new(right),
                 ),
             );
         }

@@ -774,7 +774,7 @@ impl<const DESCRIBE: bool> Builder<'_, DESCRIBE> {
                     )?,
                     Value::Partial(Callable::Host(n, _), _) => self
                         .payload(n.module.iter().map(String::len).sum::<usize>() + n.name.len())?,
-                    Value::Partial(Callable::Primitive(n), _) => self.payload(n.len())?,
+                    Value::Partial(Callable::Primitive(n), _) => self.payload(n.name().len())?,
                     Value::Partial(Callable::Constructor(n, _), _) => self
                         .payload(n.module.iter().map(String::len).sum::<usize>() + n.name.len())?,
                     _ => {}

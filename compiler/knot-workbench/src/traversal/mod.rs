@@ -18,12 +18,14 @@ mod locks;
 mod materialization;
 mod recipes;
 mod replacements;
+mod request_range;
 mod solver_pins;
 mod source_pins;
 mod unravel_cache;
 pub use higher_order::CallbackFactory;
 mod constructor_rules;
 pub use constructor_rules::ConstructorRule;
+mod expr_keys;
 mod field_requests;
 mod probe;
 mod products;
@@ -53,6 +55,14 @@ use syntax::{reference, Scopes, Site};
 fn unsupported<T>(message: &str) -> Result<T, EditError> {
     Err(EditError::Unsupported(message.into()))
 }
+/// Fail the edit because it ran into a limit. No caller may answer this by
+/// pinning an input or trying another route: see `EditError::OutOfBudget`.
+fn out_of_budget<T>(message: &str) -> Result<T, EditError> {
+    Err(EditError::OutOfBudget(message.into()))
+}
+/// The message of the `OutOfBudget` error for an expression that nests deeper
+/// than the engine follows.
+const TOO_DEEP: &str = "source expression nests deeper than 128 levels";
 
 /// A request expression is checked in an internal module which imports the
 /// project's modules by their full names. Callers must quote untrusted data.
@@ -77,6 +87,9 @@ pub struct SourceEditor {
     products: Vec<ProductRule>,
     libraries: knot_core::Program,
     bundled: Vec<knot_checker::program::TypedProgram>,
+    /// The query environment of the snapshot `context` last saw. The next
+    /// one takes from it what the two snapshots have in common.
+    last_context: std::sync::Mutex<Option<Arc<ProbeContext>>>,
 }
 /// Reusable checked-query environment, scoped to one immutable snapshot.
 /// Retains bounded checked code and optionally an immutable runtime baseline.
@@ -88,6 +101,7 @@ pub struct PreparedContext {
     snapshot: String,
     edit_domain: EditDomain,
     probes: Arc<ProbeContext>,
+    expr_keys: Arc<std::sync::Mutex<expr_keys::ExprKeys>>,
     baseline: BaselineStats,
 }
 /// Preparation is paid once per context, separately from each edit's budget.
@@ -150,10 +164,11 @@ impl SourceEditor {
             libraries: crate::libraries::Libraries::bundled(None)
                 .map_err(EditError::Check)?
                 .core,
+            last_context: Default::default(),
         })
     }
     /// Keep these entry bindings at their original values. Computed locks may
-    /// be repaired through free dependencies; they do not freeze every input.
+    /// be repaired through free dependencies; they do not pin every input.
     pub fn with_locked_bindings(mut self, bindings: Vec<String>) -> Self {
         self.locked_bindings = bindings;
         self
@@ -235,13 +250,29 @@ impl SourceEditor {
         edit.timings.total_ms += context_ms;
         Ok(edit)
     }
+    fn probe_context(&self, snapshot: &ProjectSnapshot) -> Result<ProbeContext, EditError> {
+        let previous = self.last_context.lock().unwrap().clone();
+        ProbeContext::new_reusing(snapshot, &self.libraries, previous.as_deref())
+    }
+    /// Build the query environment of `snapshot`.
+    ///
+    /// The libraries linked for queries, and the interfaces and linked code
+    /// of the modules before the entry, come from the environment of the
+    /// snapshot this editor last built one for when those modules are the
+    /// same checked programs. Only the entry module is lowered and linked.
+    /// The checked queries come with them when `snapshot` keeps that
+    /// snapshot's interface. A snapshot with other modules gets all of it
+    /// built for itself.
     pub fn context(&self, snapshot: &ProjectSnapshot) -> Result<PreparedContext, EditError> {
+        let probes = Arc::new(self.probe_context(snapshot)?);
+        *self.last_context.lock().unwrap() = Some(probes.clone());
         Ok(PreparedContext {
             list_hints: None,
             reuse_route: false,
             snapshot: snapshot.id().into(),
             edit_domain: EditDomain::entry(snapshot, usize::MAX)?,
-            probes: Arc::new(ProbeContext::new(snapshot, &self.libraries)?),
+            probes,
+            expr_keys: Arc::default(),
             baseline: BaselineStats::default(),
         })
     }
@@ -262,14 +293,17 @@ impl SourceEditor {
         {
             return Err(twine::Outcome::Cancelled.into());
         }
-        let mut probes = ProbeContext::new(snapshot, &self.libraries)?;
+        let mut probes = self.probe_context(snapshot)?;
         let baseline = probes.seed(previous, limits)?;
+        let probes = Arc::new(probes);
+        *self.last_context.lock().unwrap() = Some(probes.clone());
         Ok(PreparedContext {
             list_hints: None,
             reuse_route: false,
             snapshot: snapshot.id().into(),
             edit_domain: EditDomain::entry(snapshot, usize::MAX)?,
-            probes: Arc::new(probes),
+            probes,
+            expr_keys: Arc::default(),
             baseline,
         })
     }
@@ -360,8 +394,15 @@ impl SourceEditor {
         roots: &[std::path::PathBuf],
         limits: EditLimits,
     ) -> Result<SourceEdit, EditError> {
-        self.prepare_lashing(snapshot, context, requests, argument, roots, limits)
+        let started = Instant::now();
+        let mut edit = self.prepare_lashing(snapshot, context, requests, argument, roots, limits)?;
+        // `edit.timings` describes the traversal that produced the edit.
+        let total_ms = started.elapsed().as_secs_f64() * 1000.0;
+        edit.timings.earlier_attempts_ms = (total_ms - edit.timings.total_ms).max(0.0);
+        edit.timings.total_ms = total_ms;
+        Ok(edit)
     }
+    #[allow(clippy::too_many_arguments)]
     fn prepare_requests_once(
         &self,
         snapshot: &ProjectSnapshot,
@@ -375,11 +416,47 @@ impl SourceEditor {
         growth: &lash::Slot<lash::LashPoint>,
         halt: Option<&lash::Halt>,
     ) -> Result<SourceEdit, EditError> {
+        let too_deep = std::rc::Rc::new(std::cell::Cell::new(false));
+        let started = Instant::now();
+        let mut result = self.prepare_requests_within_depth(
+            snapshot, context, requests, argument, roots, limits, snag_pins, snag, growth, halt,
+            &too_deep,
+        );
+        if let Ok(edit) = &mut result {
+            // The traversal dropped its `Walker` after it took `total_ms`.
+            let total_ms = started.elapsed().as_secs_f64() * 1000.0;
+            edit.timings.teardown_ms = (total_ms - edit.timings.total_ms).max(0.0);
+            edit.timings.total_ms = total_ms;
+        }
+        // Whatever the attempt came to, part of it rested on a check that
+        // gave up.
+        if too_deep.get() {
+            return out_of_budget(TOO_DEEP);
+        }
+        result
+    }
+    /// One attempt at the requests. Sets `too_deep` when a pin check gave up
+    /// on a deeply nested expression; the caller then discards the result.
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_requests_within_depth(
+        &self,
+        snapshot: &ProjectSnapshot,
+        context: &PreparedContext,
+        requests: &[OutputRequest<'_>],
+        argument: Option<&Request>,
+        roots: &[std::path::PathBuf],
+        limits: EditLimits,
+        snag_pins: &std::collections::BTreeSet<syntax::Input>,
+        snag: &lash::Slot<syntax::Input>,
+        growth: &lash::Slot<lash::LashPoint>,
+        halt: Option<&lash::Halt>,
+        too_deep: &std::rc::Rc<std::cell::Cell<bool>>,
+    ) -> Result<SourceEdit, EditError> {
         if requests.is_empty() {
             return unsupported("a source transaction needs at least one output request");
         }
         if requests.len() > limits.traversal.source_sites {
-            return unsupported("output requests exceed the source site budget");
+            return out_of_budget("output requests exceed the source site budget");
         }
         if context.snapshot != snapshot.id() {
             return Err(EditError::StaleRevision);
@@ -425,6 +502,8 @@ impl SourceEditor {
             body_depth: 0,
             pending: vec![],
             source_values: Default::default(),
+            expr_keys: &context.expr_keys,
+            site_summaries: Default::default(),
             unravel_cache: Default::default(),
             obligations: vec![],
             spliced: Default::default(),
@@ -439,6 +518,7 @@ impl SourceEditor {
             reversed: false,
             step_proposals: vec![],
             guards: vec![],
+            too_deep: too_deep.clone(),
         };
         if context.reuse_route
             && requests.len() == 1
@@ -462,6 +542,7 @@ impl SourceEditor {
         let mut route_ms = 0.0;
         let mut candidate_check_ms = 0.0;
         let mut validation_ms = 0.0;
+        let mut passes_ms = 0.0;
         let attempts = if outputs.len() > 1 {
             limits.traversal.solve_attempts.min(2)
         } else {
@@ -495,7 +576,7 @@ impl SourceEditor {
                     validation_ms += validation;
                     if w.collect_proposals {
                         let phase = Instant::now();
-                        w.freeze_solutions()?;
+                        w.pin_solutions()?;
                         validation_ms += phase.elapsed().as_secs_f64() * 1000.0;
                     }
                     latest = Some((candidate, patches));
@@ -549,7 +630,10 @@ impl SourceEditor {
                 if !converged {
                     return Err(failure);
                 }
-                match w.solve_in_passes(&outputs[0], roots, &self.libraries) {
+                let phase = Instant::now();
+                let solved = w.solve_in_passes(&outputs[0], roots, &self.libraries);
+                passes_ms = phase.elapsed().as_secs_f64() * 1000.0;
+                match solved {
                     Ok(solved) => solved,
                     Err(
                         EditError::RuleFailed
@@ -557,6 +641,8 @@ impl SourceEditor {
                         | EditError::ConflictingRequests
                         | EditError::Unsupported(_),
                     ) => return Err(failure),
+                    // Includes `OutOfBudget`: running out is reported as
+                    // running out, not as the conflict that led here.
                     Err(error) => return Err(error),
                 }
             }
@@ -581,6 +667,9 @@ impl SourceEditor {
                 route_ms,
                 candidate_check_ms,
                 validation_ms,
+                passes_ms,
+                teardown_ms: 0.0,
+                earlier_attempts_ms: 0.0,
                 query_check_ms: w.probes.check_ms,
                 query_link_ms: w.probes.link_ms,
                 query_run_ms: w.probes.run_ms,
@@ -621,7 +710,13 @@ fn preserve_types(
     }
     Ok(())
 }
-/// Wall-clock phase timings. Query subtotals overlap the encompassing phases.
+/// Wall-clock timings of one request, in milliseconds.
+///
+/// `total_ms` is the whole request. `setup_ms`, `route_ms`,
+/// `candidate_check_ms`, `validation_ms`, `passes_ms`, `teardown_ms` and
+/// `earlier_attempts_ms` are its phases: they do not overlap, and they add
+/// up to `total_ms` less the short stretches between them. The three
+/// `query_*_ms` subtotals overlap the phases.
 #[derive(Debug, Clone, Copy, Default, serde::Serialize)]
 pub struct SourceTimings {
     pub total_ms: f64,
@@ -629,6 +724,20 @@ pub struct SourceTimings {
     pub route_ms: f64,
     pub candidate_check_ms: f64,
     pub validation_ms: f64,
+    /// Time spent solving in passes (see `passes.rs`), which the engine does
+    /// after the first traversal ends in a conflict or fails validation.
+    /// The routing, candidate checks and validation of the passes count
+    /// here and not in the three fields above.
+    pub passes_ms: f64,
+    /// Time spent freeing the query session and the other state of the
+    /// traversal that produced the edit.
+    pub teardown_ms: f64,
+    /// Time spent on traversals of this request whose result the engine
+    /// discarded: one that ended in a snag and was run again with an input
+    /// pinned, one that stopped at a cleat, and one whose lasher or maker
+    /// was not kept. The other phases describe the traversal that produced
+    /// the edit.
+    pub earlier_attempts_ms: f64,
     // Query subtotals overlap the phases above; they are not additional phases.
     pub query_check_ms: f64,
     pub query_link_ms: f64,
@@ -738,6 +847,11 @@ struct Walker<'a> {
     body_depth: usize,
     pending: Vec<worklist::Work>,
     source_values: values::SourceValues,
+    /// Summaries of child expressions, kept by the `PreparedContext`.
+    expr_keys: &'a std::sync::Mutex<expr_keys::ExprKeys>,
+    /// Summaries of the expressions of this request's sites, at most
+    /// `expr_keys::MAX_REMEMBERED` of them.
+    site_summaries: std::cell::RefCell<expr_keys::Remembered>,
     unravel_cache: unravel_cache::UnravelCache,
     // Retain each input obligation, including unchanged siblings and pins.
     obligations: Vec<(Site, TypedValue, Ty)>,
@@ -762,7 +876,15 @@ struct Walker<'a> {
     stepped: bool,
     reversed: bool,
     step_proposals: Vec<(Site, TypedValue, Ty)>,
+    /// True once a check that answers yes or no (is this input pinned, is
+    /// this value decided) gave up at 128 levels of nesting. Its answer is
+    /// not used: the edit fails with `OutOfBudget`.
+    too_deep: std::rc::Rc<std::cell::Cell<bool>>,
 }
+/// The error of a splice whose request does not materialize: the request's
+/// type has no `materialize` for the value, it answered `Nothing`, or the
+/// value it gave cannot be written as source. Holds the error that says which.
+pub(in crate::traversal) struct Unmaterialized(EditError);
 /// A rule's answer, read from its `Unravelled` value.
 pub(in crate::traversal) enum RuleAnswer {
     Unravel(TypedValue),
@@ -825,6 +947,7 @@ impl Walker<'_> {
         let phase = Instant::now();
         self.probes
             .install_candidate(self.snapshot, &updated, libraries)?;
+        self.bind_literal_replacements(&updated)?;
         self.begin_candidate_values();
         if check {
             self.validate_obligations(true)?;
@@ -897,6 +1020,7 @@ impl Walker<'_> {
                 input.type_name,
                 indent(&input.expression)
             );
+            self.check_request_range(&input.expression)?;
             let (value, _) = self.probes.evaluate_lazy("input", None)?;
             let reference = self.probes.reference(&value)?;
             (
@@ -910,10 +1034,21 @@ impl Walker<'_> {
             "requested :: {ty}\nrequested =\n{}",
             indent(&output.request.expression)
         );
+        self.check_request_range(&output.request.expression)?;
         let (r, t) = self.probes.evaluate_lazy(&call, None)?;
         self.probes.declarations.clear();
         let site = self.output_site(output.output)?;
         Ok((site, r, t))
+    }
+    /// Refuse the request declared in `self.probes.declarations` if
+    /// `expression`, its source, writes an `Int` literal outside the range of
+    /// `Int`: evaluating the request would wrap the literal to another value.
+    fn check_request_range(&mut self, expression: &str) -> Result<(), EditError> {
+        if !request_range::may_exceed_int(expression) {
+            return Ok(());
+        }
+        let checked = self.probes.check("")?;
+        request_range::check_int_literals(&checked)
     }
     pub(super) fn output_site(&mut self, output: &str) -> Result<Site, EditError> {
         let entry = &self.snapshot.graph.entry().program.canonical.name;
@@ -943,7 +1078,7 @@ impl Walker<'_> {
             synthetic: false,
             projections: vec![],
             module: entry.clone(),
-            expr: f.body,
+            expr: Arc::new(f.body),
             scope: 0,
             locked: false,
             fixed: false,
@@ -1140,7 +1275,7 @@ impl Walker<'_> {
                                 synthetic: false,
                                 projections: vec![],
                                 module: g.module,
-                                expr: f.body,
+                                expr: Arc::new(f.body),
                                 scope: 0,
                                 locked: s.locked,
                                 fixed: s.fixed,
@@ -1160,7 +1295,7 @@ impl Walker<'_> {
                                 synthetic: false,
                                 projections: vec![],
                                 module: g.module,
-                                expr: f.body,
+                                expr: Arc::new(f.body),
                                 scope: 0,
                                 locked: s.locked,
                                 fixed: s.fixed,
@@ -1185,7 +1320,7 @@ impl Walker<'_> {
                         s.expr.span,
                         CExpr::Var(Ref::Builtin("negate".into())),
                     ));
-                    let expr = Spanned::new(s.expr.span, CExpr::App(Box::new(fun.expr), e.clone()));
+                    let expr = Arc::new(Spanned::new(s.expr.span, CExpr::App(fun.expr, e.clone())));
                     self.call(Site { expr, ..s }, r, t)
                 }
                 CExpr::IntLit(_)
@@ -1270,11 +1405,53 @@ impl Walker<'_> {
             };
         }
     }
+    /// Replace the expression at `s` with the value materialized from its
+    /// request. A request that does not materialize is a snag at `s`.
     fn materialize(&mut self, s: &Site, r: &TypedValue, t: &Ty) -> Result<(), EditError> {
+        match self.splice(s, r, t) {
+            Err(Unmaterialized(cause)) => {
+                let recorded = self.snag.lock().unwrap().is_some();
+                match self.snag(s) {
+                    // Nothing took the snag: report why the request did
+                    // not materialize.
+                    Err(EditError::RuleFailed)
+                        if !recorded && self.snag.lock().unwrap().is_none() =>
+                    {
+                        Err(cause)
+                    }
+                    result => result,
+                }
+            }
+            Ok(result) => result,
+        }
+    }
+    /// Replace the expression at `s` with the value materialized from its
+    /// request. Returns `Err(Unmaterialized)`, with nothing changed, when the
+    /// request does not materialize; the caller decides where that snags.
+    fn splice(
+        &mut self,
+        s: &Site,
+        r: &TypedValue,
+        t: &Ty,
+    ) -> Result<Result<(), EditError>, Unmaterialized> {
+        match self.splice_inner(s, r, t) {
+            Ok(Ok(())) => Ok(Ok(())),
+            Ok(Err(unmaterialized)) => Err(unmaterialized),
+            Err(error) => Ok(Err(error)),
+        }
+    }
+    /// Does the work of [`Self::splice`], with the two results the other way
+    /// round so that `?` passes on every other error.
+    fn splice_inner(
+        &mut self,
+        s: &Site,
+        r: &TypedValue,
+        t: &Ty,
+    ) -> Result<Result<(), Unmaterialized>, EditError> {
         self.reject_partial_solver_pin(s)?;
         self.note_growth(s);
         if s.synthetic {
-            return self.materialize_recipe(s, r, t);
+            return self.materialize_recipe(s, r, t).map(Ok);
         }
         let module = self
             .snapshot
@@ -1288,10 +1465,15 @@ impl Walker<'_> {
         }
         let Some(before) = self.snapshot.editable_source(&module.path, s.expr.span) else {
             // Source that cannot be edited: a snag.
-            return self.snag(s);
+            return self.snag(s).map(Ok);
         };
         let before = before.to_string();
-        let candidate = self.choose_candidate(s, r, t)?;
+        let candidate = match self.choose_candidate(s, r, t) {
+            Err(cause @ (EditError::RuleFailed | EditError::Unsupported(_))) => {
+                return Ok(Err(Unmaterialized(cause)))
+            }
+            candidate => candidate?,
+        };
         let mut replacement = candidate.edit;
         let source = &self.snapshot.sources()[self.snapshot.entry_path()];
         replacement = materialization::at_column(
@@ -1307,7 +1489,7 @@ impl Walker<'_> {
             .any(|&(a, b)| a <= key.0 && key.1 <= b && (a, b) != key)
         {
             // The enclosing call is already being replaced as a whole.
-            return Ok(());
+            return Ok(Ok(()));
         }
         if let Some(previous) = self.patches.get(&key) {
             if previous.replacement != replacement {
@@ -1335,13 +1517,28 @@ impl Walker<'_> {
                 },
             );
         }
-        Ok(())
+        Ok(Ok(()))
     }
     /// Replace a whole call, a use of a `@splice` definition in source that
     /// can be edited, because unravelling failed there. Edits already routed
     /// out through its arguments are dropped: the printed value takes their
-    /// place.
-    fn splice_call(&mut self, caller: &Arc<syntax::Caller>) -> Result<(), EditError> {
+    /// place. Returns `Err(Unmaterialized)`, with nothing changed, when the
+    /// call's request does not materialize.
+    pub(super) fn splice_call(
+        &mut self,
+        caller: &Arc<syntax::Caller>,
+    ) -> Result<Result<(), EditError>, Unmaterialized> {
+        // Kept to put back if the request does not materialize.
+        let before = (
+            self.obligations.clone(),
+            self.guards.clone(),
+            self.patches.clone(),
+            self.changed_spans.clone(),
+            self.patch_locations.clone(),
+            self.patch_via.clone(),
+            self.spliced.clone(),
+            self.spliced_calls.clone(),
+        );
         // Requests recorded on the way through this call no longer apply:
         // the call is replaced, and its own request is checked in their place.
         let through = |site: &Site| {
@@ -1387,7 +1584,20 @@ impl Walker<'_> {
             self.spliced.insert(key);
             self.spliced_calls.push(caller.clone());
         }
-        self.materialize(&caller.site, &caller.request, &caller.ty)
+        let result = self.splice(&caller.site, &caller.request, &caller.ty);
+        if result.is_err() {
+            (
+                self.obligations,
+                self.guards,
+                self.patches,
+                self.changed_spans,
+                self.patch_locations,
+                self.patch_via,
+                self.spliced,
+                self.spliced_calls,
+            ) = before;
+        }
+        result
     }
     fn list(
         &mut self,
@@ -1483,7 +1693,7 @@ impl Walker<'_> {
                     synthetic: false,
                     projections: vec![],
                     module: name.module,
-                    expr: f.body,
+                    expr: Arc::new(f.body),
                     scope,
                     locked: fun.locked,
                     fixed: false,
@@ -1683,7 +1893,7 @@ fn flatten(s: &Site) -> (Site, Vec<Site>) {
         }
         CExpr::BinOp(r, a, b) => (
             Site {
-                expr: Spanned::new(s.expr.span, CExpr::Var(r.clone())),
+                expr: Arc::new(Spanned::new(s.expr.span, CExpr::Var(r.clone()))),
                 ..s.clone()
             },
             vec![s.child(a), s.child(b)],

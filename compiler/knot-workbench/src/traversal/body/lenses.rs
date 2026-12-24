@@ -14,7 +14,7 @@ impl Compiler<'_, '_> {
         let root = self.multi_root(&base);
         if let Some(index) = root {
             let inputs = self.multi.as_ref().unwrap();
-            base.expr.node = CExpr::Var(Ref::TopLevel(self.symbol.clone()));
+            base.expr = Arc::new(Spanned::new(base.expr.span, CExpr::Var(Ref::TopLevel(self.symbol.clone()))));
             base.ty = Some(self.input.clone());
             let prefix = base
                 .projected(

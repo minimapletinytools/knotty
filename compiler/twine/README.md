@@ -146,6 +146,13 @@ The stats flag prints evaluator time, work/call counters and heap entries to std
 Errors show source excerpts and a bounded demand trace; control-limit failures
 include the current work/heap usage and budget options.
 
+`knot run` and `knot eval` evaluate in a result-only session
+(`Session::forward`), and `knot inspect` in a default session. A result-only
+session evaluates a closed expression inside a function once, so it counts
+fewer steps than a default session for the same program. A `--steps` budget
+that is too small for `knot inspect` can therefore be large enough for
+`knot run`, and the counts that `--stats` prints differ between the commands.
+
 Float conversion charges operand-dependent numeric work separately from its
 linear scratch allowance. Small conversions no longer cost at least 65,536 work
 units. The full SVG drawing takes about 21 million units and 1.21 million heap
@@ -169,6 +176,47 @@ untrusted uploaded programs. It stores no user evaluation results or host values
 Use `--no-cache`, `--cache-dir DIR`, or `KNOT_CACHE_DIR`. The default directory is
 `$XDG_CACHE_HOME/knot`, falling back to `$HOME/.cache/knot`. Old compiler-version
 artifacts can be deleted freely; automatic disk-cache eviction is not implemented.
+
+## `Rerun`: run successive revisions of a program
+
+`Rerun::new(Limits)` runs the revisions of one program one after another, the
+way an editor does after each edit. `run(program, entry, io)` and
+`evaluate(program, name)` return what `Session::run` and `Session::evaluate`
+return in a new session. `Rerun` keeps the session of the revision before and
+evaluates again only the affected globals:
+
+1. `knot_core::affected::Baseline::advance` compares the body of every global
+   with the revision before. The comparison ignores origins, expression IDs
+   and the IDs of locals. It skips the globals that both programs hold in the
+   same arena chunks, which is the case for the libraries and the imported
+   modules of two candidates of one edit context.
+2. A global is affected when its body changed or its body names an affected
+   global. A changed function body therefore affects every global that calls
+   the function.
+3. `advance` returns a program that keeps every unchanged body at its
+   expression IDs and appends the changed bodies. `Session::advance` takes
+   that program and makes the affected globals unevaluated. Every other
+   global keeps its thunk, evaluated or not.
+
+`Rerun` starts a new session instead when the next revision adds or removes a
+global, when a body that the two programs share names an affected global, and
+when the kept session holds more than three times the heap entries of its
+first run or too many to leave room for another run under
+`Limits::heap_entries`. A session frees nothing until it is dropped, so every
+run leaves the previous values of the affected globals in the heap.
+
+A session that kept values still holds the origins of the earlier revisions in
+its thunks, environments and memoized errors. `Rerun` therefore gives no
+access to activations, allocations or inspection. When a run that kept values
+ends in an error, `Rerun` runs the program again in a new session and returns
+that outcome; the `IoHandler` still sees every call once. `read_values`
+documents the same step for an error met while reading a value. A run that
+keeps values spends fewer steps than a new session, so it can finish where a
+new session would exhaust `Limits::steps`.
+
+`RerunReport` gives the number of globals compared, changed and affected, the
+steps of the run and the milliseconds spent before evaluation. The benchmark
+suite records them for every edit scenario; see `benchmarks/SUITE.md`.
 
 ## Text and library coverage
 

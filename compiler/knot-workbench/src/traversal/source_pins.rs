@@ -114,7 +114,7 @@ impl Walker<'_> {
                         input: None,
                         synthetic: false,
                         module: entry.clone(),
-                        expr: definition.body,
+                        expr: Arc::new(definition.body),
                         scope: 0,
                         projections: vec![],
                         locked: true,
@@ -135,7 +135,7 @@ impl Walker<'_> {
         while let Some((site, bound)) = pending.pop() {
             self.source_pins.nodes += 1;
             if self.source_pins.nodes > 4096 {
-                return unsupported("callback source dependencies exceeded 4096 nodes");
+                return out_of_budget("callback source dependencies exceeded 4096 nodes");
             }
             if site.module == entry {
                 self.source_pins
@@ -169,7 +169,7 @@ impl Walker<'_> {
                             Site {
                                 synthetic: false,
                                 module: entry.clone(),
-                                expr: f.body,
+                                expr: Arc::new(f.body),
                                 scope: 0,
                                 ..site.clone()
                             },

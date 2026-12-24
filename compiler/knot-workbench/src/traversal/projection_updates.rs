@@ -33,7 +33,7 @@ impl Updates<'_> {
         depth: usize,
     ) -> Result<String, EditError> {
         if depth > 128 {
-            return unsupported("generated input projection exceeded 128 levels");
+            return out_of_budget("generated input projection exceeded 128 levels");
         }
         let name = format!("{prefix}{depth}");
         let old = format!("{name}Old");

@@ -23,9 +23,11 @@ mod numeric;
 mod primitive;
 mod text;
 pub use machine::{
-    Activation, ActivationId, Allocation, BindingView, Child, ExtensionError, IndexedFields,
-    Inspection, InspectionBudget, Limits, ObservedDataKey, Outcome, RecordFields, ReuseLimits,
-    ReuseStats, RuntimeError, RuntimeErrorKind, Session, Stats, ThunkHandle, ValueHandle,
+    Activation, ActivationId, Allocation, BindingView, Child, Collected, ExtensionError,
+    IndexedFields,
+    Inspection, InspectionBudget, Limits, ObservedDataKey, Outcome, Provenance, RecordFields,
+    NewSession, Rerun, RerunReport, ReuseLimits, ReuseStats, RuntimeError, RuntimeErrorKind, Session, Stats,
+    ThunkHandle, ValueHandle,
     ValueReader, ValueView,
 };
 

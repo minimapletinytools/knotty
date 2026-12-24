@@ -29,7 +29,10 @@ of the syntax tree. That build is at the tag `before-fresh-start`.
 
 The cases are in [corpus/unravel](corpus/unravel/), one small program each
 with its request and what the edited source must contain;
-`tests/unravel_corpus.rs` runs them. Also `tests/splice.rs` and
+`tests/unravel_corpus.rs` runs them. A case can make several requests in
+order, separated by `-- then` lines, each on the source the request before it
+produced, and `-- refuse` can name the kind of refusal; the header format is
+described at the top of `tests/unravel_corpus.rs`. Also `tests/splice.rs` and
 `tests/lash.rs` in the engine, and the stories in groups 2, 7 and 8.
 
 - **A rule answers `Unravel`, `Splice` or `Snag`.**
@@ -139,6 +142,131 @@ with its request and what the edited source must contain;
 - A whip that names its lashers.
 - Naming the Prelude's pipeline cleat (`e |> cleat` is the unnamed cleat).
 
+### Edge cases from the 2026-12-23 audit
+
+About 300 small programs were run through the same path as
+`tests/unravel_corpus.rs`. None hung, and no published edit failed its request
+or left source that does not parse. The fixes that followed are corpus cases
+100 to 155: `unravelBinary` tries its other input, a snag during a pass pins
+the input and the pass runs again, a splice that does not materialize is a
+snag, running out of budget is `EditError::OutOfBudget`, a user-defined
+symbolic operator can be unravelled, and the pin check skips `if` and `case`
+conditions and treats every kind of function call alike.
+
+Still open:
+
+- **A runtime error outside the request.** `(y, div x y)` asked for
+  `(Just 0, Nothing)` returns the edit `y = (0)` as a success and reports no
+  error, although `div x y` now fails. The design (unravel-design.md §3,
+  "Failures that are not snags") has the engine evaluate the candidate's
+  whole output and report the runtime error as it is, together with the
+  edit, for the application to decide on. To decide: how the engine's
+  interface carries the error with the edit.
+- **Candidate, not decided: a runtime error below the output is a snag.**
+  Today a runtime error ends the unravelling immediately (unravel-design.md
+  §3, "Failures that are not snags"). The option is to treat a runtime error
+  in the candidate as a snag when it happens at a place below the output,
+  that is at a call earlier in the call stack. The engine then pins that
+  input and tries another way, as it does for any other snag. When the error
+  is at the final output there is nowhere else to unravel to, so the snag
+  reaches the top and the engine reports it as a runtime-error failure. To
+  decide: how the engine attributes a runtime error in the candidate to a
+  place in the source.
+- **Nested parentheses are not counted by the depth guard.** Parentheses are
+  not nodes, so about 980 nested levels overflow a 2 MiB stack in a release
+  build; the overflow is in the parser or the checker. A long chain such as
+  `1 + 1 + …` reaches the guard at 130 terms, long before the stack runs out
+  (about 3200 terms). A debug build overflows before the guard, at 50 to 100
+  terms. Nothing is changed for now.
+- **An operator exported by two modules, or also by the Prelude**, still can
+  not be unravelled.
+
+Decided in the engine and not written in the design. Each needs a sentence
+there, and the first two need a decision:
+
+- **A float edit must reproduce the target exactly.** `x * 49.0` asked for 1.0
+  is refused because `(1.0 / 49.0) * 49.0` is not 1.0. A simulation outside the
+  engine put this near one request in ten for `*`, `/` and `-`.
+- **A plain exact request replaces the first constructor it meets.**
+  `m = Just (a + 1)` asked for `Just 4 :: Maybe Int` writes `Just (4)` and
+  loses `a + 1`. Asked through `Maybe (Maybe Int)` it edits `a`.
+- Replacing a literal in parentheses deletes a comment inside them.
+- A replacement is always written in parentheses, constructors are written
+  qualified, and the literal's spelling is lost (`0xFF` becomes `(16)`).
+- An unravel that snags does not fall back to the function's body.
+- A module you import is read-only even when it is your own.
+- The passes decide values depth first, left to right, then once fully
+  reversed. Three branches that need the middle one decided first are refused.
+
+Not covered by the audit: inputs supplied by the host, and `IO` programs.
+
+### Candidate: better handling of `if` and `case` branches
+
+Today the engine unravels into the branch that ran, never sends a request to
+the condition, and rejects a candidate in which the condition chooses another
+branch (unravel-design.md §3, "`if` and `case`"). So `if dark then black else
+white` asked for `white` fails, although `dark = False` is the obvious edit.
+
+Ideas, none decided:
+
+- **Select another branch when its value already fits.** When unravelling
+  into the branch that ran snags, check whether another branch's current
+  value fits the request. If one does, request of the condition the value
+  that selects it: `False` of an `if` condition, the arm's constructor of a
+  `case` value. This covers toggles and enum switches, needs no edit inside
+  the other branch, and only needs unravels for `not`, `==` against a
+  literal, and constructors.
+- **Treat `if` as a function with an unravel.** The unravel receives a feed
+  for the condition and for each branch, with the branches lazy, and decides
+  where the request goes. The default unravel requests the current value of
+  the condition, which is what the branch guard checks today, and sends the
+  request to the branch that ran. Another policy is then another function
+  with its own unravel, like `map` and `growMap`.
+- **Select another branch and unravel into it.** Request the other value of
+  the condition and send the request into the other branch. This needs two
+  edits that depend on each other, and the other branch was never evaluated,
+  so its unravels have no current values to work from.
+- **Send a request to the condition for an inequality.** `x > 5` asked for
+  `False` needs a request that means "at most 5" and a materialized value for
+  it. Which value to pick is arbitrary.
+- **Carry the condition as a limit on the edit.** In `if x > 5 then x else
+  0`, unravelling into the `then` branch would know that `x` must stay above
+  5 and snag early. This needs requests that combine, which arbitrary `fits`
+  functions do not allow.
+
+### Candidate: pins that go into function bodies
+
+Wanted sooner rather than later. With `f x = x + 5`, `(base * 2, f base * 1)`
+asked for `(Just 22, Just 20)` is refused: `f base` is pinned once `base` is
+pinned, although the `5` could become `9`. Writing `(base + 5) * 1` at the
+use is accepted.
+
+The design for it is one engine unravel for function application (`$`),
+which covers top-level functions, local functions and lambdas with one
+mechanism.
+
+An experiment on 2026-12-23 opened bodies in the pin check directly
+(`all_decided`), without such an unravel. The existing tests did not change.
+On 56 new probes it fixed 15, broke 5 and changed the answer of 8. What any
+design has to handle:
+
+- **The shared function is edited before the literal at the use.**
+  `(base + 1, f base + 0)` asked for `(12, 30)` writes `+ 14` today; with
+  bodies open it rewrites `f` to `x + 19`, which changes every caller.
+- **Other calls move.** A third output `f 100` that the request leaves free
+  becomes 109. One the request holds (`f 0` at 5) is rewritten to `f (-4)`.
+- **Recursion.** `fact base + 0` goes from accepted to refused, and
+  `fact base * 1` runs out of budget.
+- **A source value the request can never reach**, such as one in a branch
+  that did not run, keeps the call unpinned for good.
+- **A body literal is one source value for every call.** The pin check has
+  to ignore which call reached it.
+- **Cost.** A chain of 15 functions that each call the next twice went from
+  121 ms to about 5 s without a memo for the pass.
+
+One option that keeps every answer that works today: unravel with calls
+pinned as now, and open bodies only when that is refused. Not built.
+
 ### The same fork, still decided by fixed policy
 
 - A reference to a top-level value always edits the definition, never the one
@@ -160,11 +288,12 @@ How it is built:
   change, as when a drag moves x and asks y to stay).
 - Within a pass, an exact request that already fits holds the source values
   under it until the pass ends, so a later request cannot break it.
-- Each pass unravels from the output and stops at the first value it changes.
-  That value, and each expression on the way whose request now fits, is
-  frozen. The program is evaluated again and the next pass starts over.
-- An input is pinned when every source value under it is frozen. A literal
-  that has not been frozen keeps its input unpinned.
+- Each pass unravels from the output and stops at the first source value it
+  changes. The pass pins that source value, and each expression on the way
+  whose request now fits. The program is evaluated again and the next pass
+  starts over.
+- An input is pinned when every source value under it is pinned. A literal
+  that has not been pinned keeps its input unpinned.
 - If the passes fail, they are tried once deciding values in the other order.
 - Branch guards from every pass are kept to the end.
 
@@ -172,15 +301,16 @@ Open:
 
 - **A value neither branch asks for.** `base * 2 + base` asked for 36 needs
   `base = 12`; left first gives 13, right first gives 16.
-- **Requests the passes drop.** Only frozen values and branch guards carry
-  from one pass to the next. A demand the first traversal placed on a value
+- **Requests the passes drop.** Only pinned source values and branch guards
+  carry from one pass to the next. A demand the first traversal placed on a value
   the request never mentioned is not carried. `(make shared).x` asked for 10
   with `make x = { x = x * 2, keep = x }` used to be refused because `keep`
   would change; it is accepted now, since `keep` is not in the output.
-- **A rule's wrong proposal can be made up for.** A rule that proposes a bad
-  value for one input is not accepted as it stands, but the passes freeze that
-  value and the rule, seeing it pinned, may reach the request through another
-  input. The result fits the request and keeps the odd value.
+- **An unravel's wrong proposal can be made up for.** An unravel that proposes
+  a bad value for one input is not accepted as it stands, but the passes pin
+  the source value at that bad value. The unravel then receives a pinned
+  input and may reach the request through another input. The result fits the
+  request and keeps the odd value.
 - **A pinned single input still runs its rule.** A rule with one input takes
   the plain value and never sees a pin. The design says the engine need not
   call it when that input is pinned; it still does, and holds the pin
@@ -189,8 +319,11 @@ Open:
   inputs, a tuple of `{ value, pinned }` records means feeds and anything else
   means plain values. A rule over plain values whose inputs are themselves
   such records would be misread.
-- Frozen is by source node. A value reached in two activations of one function
-  is one node.
+- **One pin for each call that reaches a source value.** The engine pins a
+  source value by its source node together with the call that reached it. A
+  literal in a function body that two calls reach is one node with two pins,
+  and pinning it in one call leaves it unpinned in the other. The design
+  wants one pin for each source value.
 
 ### Requests that may be missed
 

@@ -53,7 +53,11 @@ impl Walker<'_> {
     }
 
     pub(super) fn is_pinned(&self, s: &Site, depth: usize) -> bool {
-        if s.fixed || depth > 128 || self.solver_pinned(s) || self.snag_pinned(s) {
+        if depth > 128 {
+            self.too_deep.set(true);
+            return true;
+        }
+        if s.fixed || self.solver_pinned(s) || self.snag_pinned(s) {
             return true;
         }
         if !s.projections.is_empty() {
@@ -76,7 +80,20 @@ impl Walker<'_> {
             CExpr::List(es) | CExpr::Tuple(es) => es.iter().all(pinned),
             CExpr::Record(fs) => fs.iter().all(|(_, e)| pinned(e)),
             CExpr::RecordUpdate(b, fs) => pinned(b) && fs.iter().all(|(_, e)| pinned(e)),
-            CExpr::If(c, t, f) => pinned(c) && pinned(t) && pinned(f),
+            // Skip the condition, as `all_decided` does: unravelling goes
+            // into the branch that ran and sends the condition no request.
+            // The branch that did not run still counts.
+            CExpr::If(_, t, f) => pinned(t) && pinned(f),
+            CExpr::Case(value, arms) => {
+                let mut bound = std::collections::BTreeSet::new();
+                for (pattern, _) in arms {
+                    syntax::bind_names(&pattern.node, &mut bound);
+                }
+                // A pattern that binds a name passes requests on to the
+                // matched value, so skip that value only when no pattern
+                // binds a name.
+                (bound.is_empty() || pinned(value)) && arms.iter().all(|(_, body)| pinned(body))
+            }
             CExpr::Let(bs, b) => pinned(b) && bs.iter().all(|(_, e)| pinned(e)),
             // Source that cannot be edited may still read a value that can.
             CExpr::Var(r) => {
@@ -86,7 +103,7 @@ impl Walker<'_> {
                         || !self.own(&name, &f)
                         || self.is_pinned(
                             &Site {
-                                expr: f.body,
+                                expr: Arc::new(f.body),
                                 module: name.module,
                                 scope: 0,
                                 ..s.clone()
@@ -131,7 +148,7 @@ impl Walker<'_> {
                 _ => return Ok(s),
             }
         }
-        unsupported("cyclic callback capture")
+        out_of_budget("cyclic callback capture")
     }
     pub(super) fn resolve_function(
         &mut self,
@@ -227,7 +244,7 @@ impl Walker<'_> {
                                 synthetic: false,
                                 projections: vec![],
                                 module: g.module,
-                                expr: f.body,
+                                expr: Arc::new(f.body),
                                 scope: 0,
                                 locked: fun.locked,
                                 fixed: fun.fixed,
@@ -405,18 +422,18 @@ impl Walker<'_> {
             method
         ))
     }
-    pub(super) fn freeze(&mut self, s: Site) -> Result<Site, EditError> {
+    pub(super) fn fix_captures(&mut self, s: Site) -> Result<Site, EditError> {
         let mut s = self.resolve_local(s)?;
         let scope = self.scopes.len();
         let captures = self.scopes[s.scope].clone();
-        let mut frozen = BTreeMap::new();
+        let mut fixed = BTreeMap::new();
         for (name, capture) in captures {
             let mut capture = self.resolve_local(capture)?;
             capture.locked = true;
             capture.fixed = true;
-            frozen.insert(name, capture);
+            fixed.insert(name, capture);
         }
-        self.scopes.push(frozen);
+        self.scopes.push(fixed);
         s.scope = scope;
         s.locked = true;
         Ok(s)

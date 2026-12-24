@@ -62,7 +62,7 @@ impl Walker<'_> {
 
     pub(super) fn push_work(&mut self, item: Work) -> Result<(), EditError> {
         if self.pending.len() >= self.probes.limits.traversal.source_sites {
-            return unsupported("source traversal exceeded its pending-work budget");
+            return out_of_budget("source traversal exceeded its pending-work budget");
         }
         self.pending.push(item);
         Ok(())

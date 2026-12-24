@@ -1312,16 +1312,22 @@ unravelBinary forward solveLeft solveRight valid (left, right) request = case re
           if valid x && valid y && forward x y == target
              && pinAllows left (Just x) && pinAllows right (Just y)
           then Unravel (Just x, Just y) else Snag
+        viaLeft = case left.pinned of
+          Just _ -> Snag
+          Nothing -> do
+            candidate <- orSnag (solveLeft a target b)
+            finish candidate b
+        viaRight = case right.pinned of
+          Just _ -> Snag
+          Nothing -> do
+            candidate <- orSnag (solveRight b target a)
+            finish a candidate
     in if not (valid target) then Snag
        else if valid a && valid b && forward a b == target then finish a b
-       else case (left.pinned, right.pinned) of
-         (Nothing, _) -> do
-           candidate <- orSnag (solveLeft a target b)
-           finish candidate b
-         (Just _, Nothing) -> do
-           candidate <- orSnag (solveRight b target a)
-           finish a candidate
-         (Just _, Just _) -> Snag
+       else case viaLeft of
+         -- The left input is pinned or has no answer: ask the right.
+         Snag -> viaRight
+         answer -> answer
 
 isFinite :: Float -> Bool
 isFinite x = not (isNaN x || isInfinite x)
@@ -1632,6 +1638,13 @@ requestedFields request = case request of
             pure (Prepend NoRequest others)
   in walk input request
 
+-- Pin an element of a pinned list at its value, so the callback's unravel
+-- sends the request to the element of the other list.
+elementPin :: { value : List a, pinned : Maybe (List a) } -> a -> Maybe a
+elementPin list element = case list.pinned of
+  Nothing -> Nothing
+  Just _ -> Just element
+
 -- Each output element goes back through the callback to its pair of inputs.
 -- Which side changes is the callback's rule to decide.
 🧶zipWith :: (Constriction sA a, Constriction sB b) => { forward : a -> b -> c, unravel : ({ value : a, pinned : Maybe a }, { value : b, pinned : Maybe b }) -> sOut -> Unravelled (sA, sB) } -> ({ value : List a, pinned : Maybe (List a) }, { value : List b, pinned : Maybe (List b) }) -> ListConstriction sOut -> Unravelled (ListConstriction sA, ListConstriction sB)
@@ -1643,7 +1656,7 @@ requestedFields request = case request of
           _ -> Unravel (AnyRemainder, AnyRemainder)
         Prepend r more -> case (xs, ys) of
           (x : xs', y : ys') -> do
-            (a, b) <- snagOnSplice (combine.unravel ({ value = x, pinned = Nothing }, { value = y, pinned = Nothing }) r)
+            (a, b) <- snagOnSplice (combine.unravel ({ value = x, pinned = elementPin left x }, { value = y, pinned = elementPin right y }) r)
             (lefts, rights) <- walk xs' ys' more
             pure (Prepend a lefts, Prepend b rights)
           _ -> Snag

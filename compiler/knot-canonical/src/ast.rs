@@ -9,6 +9,7 @@
 use knot_syntax::ast::decl::{Exposing, Import};
 use knot_syntax::ast::pattern::PatternLiteral;
 use knot_syntax::span::Spanned;
+use std::sync::Arc;
 
 /// Where a resolved name actually comes from. Local variable *names* are kept
 /// as plain strings rather than uniquified/de-Bruijn-indexed — this stage's job
@@ -36,7 +37,10 @@ pub enum Ref {
     Unresolved(String),
 }
 
-#[derive(Debug, Clone, PartialEq)]
+/// A child expression is held in an `Arc`, so cloning a node shares its
+/// children, and `==` on two clones of one node compares their children by
+/// address before it compares them by value.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CExpr {
     IntLit(num_bigint::BigInt),
     FloatLit(knot_syntax::decimal::DecimalLiteral),
@@ -45,50 +49,50 @@ pub enum CExpr {
     Var(Ref),
     Ctor(Ref),
     Hole,
-    Lambda(Vec<Spanned<CPattern>>, Box<Spanned<CExpr>>),
-    App(Box<Spanned<CExpr>>, Box<Spanned<CExpr>>),
+    Lambda(Vec<Spanned<CPattern>>, Arc<Spanned<CExpr>>),
+    App(Arc<Spanned<CExpr>>, Arc<Spanned<CExpr>>),
     /// `l op r`, with `op` resolved like any other value name (a builtin
     /// operator, a user-defined one, or a backticked function). Kept apart
     /// from `App` because it was written infix; it means `op l r`. A bare
     /// `(op)` needs no such variant: it is just `Var`.
-    BinOp(Ref, Box<Spanned<CExpr>>, Box<Spanned<CExpr>>),
-    Negate(Box<Spanned<CExpr>>),
+    BinOp(Ref, Arc<Spanned<CExpr>>, Arc<Spanned<CExpr>>),
+    Negate(Arc<Spanned<CExpr>>),
     If(
-        Box<Spanned<CExpr>>,
-        Box<Spanned<CExpr>>,
-        Box<Spanned<CExpr>>,
+        Arc<Spanned<CExpr>>,
+        Arc<Spanned<CExpr>>,
+        Arc<Spanned<CExpr>>,
     ),
     Let(
         Vec<(Spanned<CPattern>, Spanned<CExpr>)>,
-        Box<Spanned<CExpr>>,
+        Arc<Spanned<CExpr>>,
     ),
     Case(
-        Box<Spanned<CExpr>>,
+        Arc<Spanned<CExpr>>,
         Vec<(Spanned<CPattern>, Spanned<CExpr>)>,
     ),
-    Do(Vec<CDoStmt>, Box<Spanned<CExpr>>),
+    Do(Vec<CDoStmt>, Arc<Spanned<CExpr>>),
     List(Vec<Spanned<CExpr>>),
     Tuple(Vec<Spanned<CExpr>>),
     Record(Vec<(String, Spanned<CExpr>)>),
-    RecordUpdate(Box<Spanned<CExpr>>, Vec<(String, Spanned<CExpr>)>),
-    FieldAccess(Box<Spanned<CExpr>>, String),
-    Annotated(Vec<CAnnotation>, Box<Spanned<CExpr>>),
+    RecordUpdate(Arc<Spanned<CExpr>>, Vec<(String, Spanned<CExpr>)>),
+    FieldAccess(Arc<Spanned<CExpr>>, String),
+    Annotated(Vec<CAnnotation>, Arc<Spanned<CExpr>>),
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CDoStmt {
     Let(Vec<(Spanned<CPattern>, Spanned<CExpr>)>),
     Bind(Spanned<CPattern>, Spanned<CExpr>),
     Expr(Spanned<CExpr>),
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CAnnotation {
     pub key: String,
     pub value: Spanned<CExpr>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CPattern {
     Wildcard(Option<String>),
     Var(String),

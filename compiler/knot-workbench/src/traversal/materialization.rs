@@ -49,7 +49,7 @@ pub(super) fn read(
                     continue;
                 }
                 *remaining = remaining.checked_sub(1).ok_or_else(|| {
-                    EditError::Unsupported(
+                    EditError::OutOfBudget(
                         "candidate materialization exceeded its value budget".into(),
                     )
                 })?;

@@ -4,6 +4,7 @@ use super::*;
 #[cfg(feature = "incremental")]
 mod baseline;
 mod dependencies;
+mod interface;
 mod live;
 mod pool;
 mod validation;
@@ -158,24 +159,63 @@ pub(super) fn global_source(n: &GlobalName) -> String {
     if n.module == ["Prelude"] && n.name == "[]" {
         return "[]".into();
     }
-    let q = if n.module.is_empty() {
+    if symbolic(&n.name) {
+        // Knot has no qualified spelling for an operator. The query module
+        // imports each module's operators by name: see `operator_imports`.
+        format!("({})", n.name)
+    } else if n.module.is_empty() {
         n.name.clone()
     } else {
         format!("{}.{}", n.module.join("."), n.name)
-    };
-    if n.name
-        .chars()
+    }
+}
+/// True if `name` is an operator, which is written `(name)` when it is not
+/// between its arguments.
+pub(super) fn symbolic(name: &str) -> bool {
+    name.chars()
         .next()
         .is_some_and(|c| "+-*/<>=:&|^!%.".contains(c))
-    {
-        if n.module.is_empty() || n.module == ["Prelude"] {
-            format!("({})", n.name)
-        } else {
-            format!("({q})")
+}
+/// Return the `import` lines of the query module, one for each module in
+/// `modules`, given as its name and the values it exports.
+///
+/// Each line exposes the module's operators, because `global_source` can only
+/// write an operator unqualified. An operator that two modules export, or
+/// that the Prelude exports, is left out: unqualified, it could name the
+/// wrong function.
+fn operator_imports(modules: &[(Vec<String>, Vec<String>)]) -> String {
+    let mut owners = BTreeMap::<&str, usize>::new();
+    for (_, values) in modules {
+        for name in values.iter().filter(|name| symbolic(name)) {
+            *owners.entry(name).or_default() += 1;
         }
-    } else {
-        q
     }
+    let prelude = modules
+        .iter()
+        .find(|(module, _)| module == &["Prelude"])
+        .map(|(_, values)| values.as_slice())
+        .unwrap_or_default();
+    modules
+        .iter()
+        .map(|(module, values)| {
+            let mut operators = values
+                .iter()
+                .filter(|name| {
+                    symbolic(name)
+                        && owners[name.as_str()] == 1
+                        && module != &["Prelude"]
+                        && !prelude.contains(name)
+                })
+                .map(|name| format!("({name})"))
+                .collect::<Vec<_>>();
+            operators.sort();
+            if operators.is_empty() {
+                format!("import {}\n", module.join("."))
+            } else {
+                format!("import {} exposing ({})\n", module.join("."), operators.join(", "))
+            }
+        })
+        .collect()
 }
 
 pub(super) struct ProbeContext {
@@ -187,9 +227,14 @@ pub(super) struct ProbeContext {
     base: knot_core::link::LinkedProgram,
     header: String,
     value_prefix: String,
-    checked: Mutex<VecDeque<(String, Arc<CheckedProbe>)>>,
+    /// Checked queries, most recently used last. The context of a candidate
+    /// that keeps the original's interface shares the original's.
+    checked: Arc<Mutex<VecDeque<(String, Arc<CheckedProbe>)>>>,
     monomorphic_globals: std::sync::OnceLock<BTreeMap<GlobalName, Ty>>,
     type_modules: Vec<Arc<knot_checker::program::TypedProgram>>,
+    /// The text the entry module, the last of `type_modules`, was parsed
+    /// from, including the suffix of the snapshot's `EntryExtension`.
+    entry_source: String,
 }
 struct CheckedProbe {
     program: Arc<knot_checker::program::TypedProgram>,
@@ -260,6 +305,7 @@ impl ModuleRegistry for Registry<'_> {
     }
 }
 impl ProbeContext {
+    #[cfg(test)]
     pub fn new(
         snapshot: &ProjectSnapshot,
         libraries: &knot_core::Program,
@@ -268,7 +314,11 @@ impl ProbeContext {
     }
     // Candidates belong to the same editor/library set as the baseline. Only an
     // exact checked dependency prefix can reuse its interfaces and linked code.
-    fn new_reusing(
+    //
+    // When `interface::keeps_interface` accepts `snapshot` as a revision of
+    // `previous`, a query checked against one is checked against the other,
+    // so the two contexts share `checked`.
+    pub(super) fn new_reusing(
         snapshot: &ProjectSnapshot,
         libraries: &knot_core::Program,
         previous: Option<&Self>,
@@ -282,6 +332,20 @@ impl ProbeContext {
         let (entry, dependencies) = type_modules
             .split_last()
             .ok_or_else(|| EditError::Internal("query context has no entry module".into()))?;
+        // Take the text the entry module was parsed from: it ends with the
+        // suffix of the snapshot's `EntryExtension`, which
+        // `snapshot.sources()` leaves out, and the spans of the suffix's
+        // declarations index into it.
+        let entry_source = snapshot.graph.entry().source.clone();
+        let same_interface = previous.is_some_and(|old| {
+            interface::keeps_interface(
+                interface::Revision::of(old),
+                interface::Revision {
+                    modules: &type_modules,
+                    entry_source: &entry_source,
+                },
+            )
+        });
         let previous = previous.filter(|old| {
             old.type_modules.len() == type_modules.len()
                 && old
@@ -309,18 +373,23 @@ impl ProbeContext {
                 CheckedInterface::from_program(&m.program, &raw).map_err(EditError::Check)?,
             ));
         }
+        let imported = interfaces
+            .iter()
+            .map(|i| (i.name.clone(), i.exports.values.iter().cloned().collect()))
+            .chain(
+                knot_canonical::prelude::library_modules()
+                    .iter()
+                    .map(|(_, m)| {
+                        let values = knot_checker::modules::exported_names(m)
+                            .map(|exports| exports.values.into_iter().collect())
+                            .unwrap_or_default();
+                        (m.name.clone(), values)
+                    }),
+            )
+            .collect::<Vec<(Vec<String>, Vec<String>)>>();
         let header = format!(
             "module TwineTraversalQuery exposing (..)\n{}\n",
-            interfaces
-                .iter()
-                .map(|i| i.name.clone())
-                .chain(
-                    knot_canonical::prelude::library_modules()
-                        .iter()
-                        .map(|(_, m)| m.name.clone())
-                )
-                .map(|name| format!("import {}\n", name.join(".")))
-                .collect::<String>()
+            operator_imports(&imported)
         );
         if interfaces.iter().any(|i| i.name == ["TwineTraversalQuery"]) {
             return unsupported("reserved internal query module name collision");
@@ -359,9 +428,13 @@ impl ProbeContext {
             dependency_base,
             base,
             header,
-            checked: Mutex::new(VecDeque::new()),
+            checked: match previous {
+                Some(old) if same_interface => old.checked.clone(),
+                _ => Default::default(),
+            },
             monomorphic_globals: Default::default(),
             type_modules,
+            entry_source,
         })
     }
 }
@@ -456,7 +529,7 @@ impl Probes {
         }
         self.count += 1;
         if self.count > self.limits.traversal.queries {
-            return unsupported("source traversal exceeded its checked-query budget");
+            return out_of_budget("source traversal exceeded its checked-query budget");
         }
         let references = self.referenced(&format!("{}\n{body}", self.declarations));
         let stubs = references
@@ -643,7 +716,7 @@ fn decode(
 ) -> Result<Data, EditError> {
     *nodes += 1;
     if depth > 128 || *nodes > 10000 {
-        return unsupported("request exceeds bounded materialization (128 depth / 10000 values)");
+        return out_of_budget("request exceeds bounded materialization (128 depth / 10000 values)");
     }
     let (tag, len) = match s.view(h)? {
         ValueView::Literal(l) => return Ok(Data::Literal(l.clone())),
@@ -681,6 +754,25 @@ pub(super) fn indent(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn the_query_module_imports_only_operators_that_name_one_function() {
+        let module = |name: &str, values: &[&str]| {
+            (
+                vec![name.to_string()],
+                values.iter().map(|v| v.to_string()).collect::<Vec<_>>(),
+            )
+        };
+        let imports = operator_imports(&[
+            module("Lib", &["<+>", "+++", "helper"]),
+            module("Main", &["+++", "|>|", "+", "program"]),
+            module("Prelude", &["+", "map"]),
+        ]);
+        // `+++` is in two modules and `+` is the Prelude's.
+        assert_eq!(
+            imports,
+            "import Lib exposing ((<+>))\nimport Main exposing ((|>|))\nimport Prelude\n"
+        );
+    }
     #[test]
     fn decoded_queries_share_runtime_memoization_and_the_live_code_budget() {
         let dir = std::env::temp_dir().join(format!("knot-query-unified-{}", std::process::id()));

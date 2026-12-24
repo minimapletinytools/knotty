@@ -19,7 +19,7 @@ impl Captures {
             return Ok(name.clone());
         }
         if self.pending.len() >= 10_000 {
-            return unsupported("source rendering exceeded 10000 lexical captures");
+            return out_of_budget("source rendering exceeded 10000 lexical captures");
         }
         let name = format!("{}{}", self.prefix, self.pending.len());
         self.names.insert(key, name.clone());
@@ -36,15 +36,15 @@ pub(super) fn render_captured(
     let mut names = BTreeSet::new();
     // Include binder names as well as references: a generated capture binding
     // must not become shadowed by a lambda/let in a rendered capture's body.
-    let mut pending = vec![&site.expr];
+    let mut pending: Vec<&Spanned<CExpr>> = vec![&site.expr];
     if let Some(recipe) = &site.recipe {
-        pending.push(&recipe.root.expr);
+        pending.push(&*recipe.root.expr);
     }
     pending.extend(
         scopes
             .iter()
             .flat_map(|scope| scope.values())
-            .filter_map(|s| s.recipe.as_ref().map(|r| &r.root.expr)),
+            .filter_map(|s| s.recipe.as_ref().map(|r| &*r.root.expr)),
     );
     if let Some((replacements, _)) = patches {
         pending.extend(replacements.values());
@@ -52,7 +52,7 @@ pub(super) fn render_captured(
     pending.extend(
         scopes
             .iter()
-            .flat_map(|scope| scope.values().map(|s| &s.expr)),
+            .flat_map(|scope| scope.values().map(|s| &*s.expr)),
     );
     while let Some(expr) = pending.pop() {
         match &expr.node {

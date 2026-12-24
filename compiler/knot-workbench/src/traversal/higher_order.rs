@@ -295,7 +295,7 @@ impl Walker<'_> {
         for i in &forward_only {
             self.pin_source_dependencies(call.args[*i].clone())?;
         }
-        // Freeze source dependencies, including transitive lexical/global
+        // Pin source dependencies, including transitive lexical/global
         // captures and factory code. This needs neither Eq nor decoding of a
         // function. It is deliberately stricter than value-based capture pins.
         for i in policies.keys() {
@@ -320,7 +320,7 @@ impl Walker<'_> {
                 via: None,
                 input: None,
                 synthetic: false,
-                expr: factory.body.clone(),
+                expr: Arc::new(factory.body.clone()),
                 module: checked.canonical.name.clone(),
                 scope: 0,
                 projections: vec![],
@@ -491,6 +491,14 @@ impl Walker<'_> {
             RuleAnswer::Splice => return self.materialize(site, incoming, &request_type),
             RuleAnswer::Snag => return self.snag(site),
         };
+        // A snag below an argument pins that argument for the next attempt,
+        // as in `apply_field_rule`.
+        let mut values = values;
+        for (_, arg) in &mut values {
+            if !self.snag_pinned(arg) {
+                arg.input = Some(Arc::new((input_key(arg), arg.depth())));
+            }
+        }
         if values.len() == 1 {
             return self.schedule(values.into_iter().next().unwrap().1, request, input);
         }

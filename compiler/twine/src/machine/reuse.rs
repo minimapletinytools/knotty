@@ -132,6 +132,9 @@ impl Session {
             || (old.validation.changed() && !_validate_reads)
             || self.stats.steps != 0
             || !self.values.is_empty()
+            // A graph without per-use thunks cannot serve a session that promises them.
+            || (old.provenance == Provenance::ResultOnly
+                && self.provenance == Provenance::PerUse)
             || self.tracking.is_some()
             || old.tracking.is_some()
             || self.limits.primitive_bytes != old.limits.primitive_bytes

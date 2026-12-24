@@ -278,6 +278,8 @@ fn edit_error(error: EditError) -> String {
         EditError::RuleFailed => "The existing constructor or setter cannot produce this value. Fixed defaults need an explicit setter in the source.".into(),
         EditError::ValidationFailed => "This change cannot satisfy the request while preserving the source's fixed values and shared inputs. A fixed default may need an explicit setter.".into(),
         EditError::Unsupported(reason) => reason,
+        EditError::OutOfBudget(reason) => format!("This edit is too large for the editor's limits ({reason}). The source was left unchanged."),
+        EditError::OutOfRange(reason) => format!("This value is out of range: {reason}. The source was left unchanged."),
         other => other.to_string(),
     }
 }

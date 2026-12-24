@@ -52,7 +52,10 @@ pub(super) struct Halt {
 /// what is left is unravelled without a lash.
 const MAX_CLEATS: usize = 48;
 /// Rule inputs pinned after snags for one request.
-const MAX_SNAG_PINS: usize = 16;
+pub(super) const MAX_SNAG_PINS: usize = 16;
+/// The message of the `OutOfBudget` error for a request that snags again
+/// with `MAX_SNAG_PINS` inputs pinned.
+pub(super) const TOO_MANY_PINS: &str = "more than 16 inputs were pinned after snags";
 
 /// The name written in `@cleat("name")` or `@lasher("name")`.
 pub(super) fn annotation_name(annotations: &[knot_canonical::ast::CAnnotation], key: &str) -> Option<String> {
@@ -154,8 +157,8 @@ impl Walker<'_> {
                 match self.splice_call(&caller) {
                     // The request has no value to print: the call has
                     // snagged too, one level up.
-                    Err(EditError::RuleFailed | EditError::Unsupported(_)) => {}
-                    result => return result,
+                    Err(Unmaterialized(_)) => {}
+                    Ok(result) => return result,
                 }
             }
             site = caller.site.clone();
@@ -535,14 +538,24 @@ impl SourceEditor {
                 Err(EditError::RuleFailed) => {
                     let input: Option<Input> = snag.lock().unwrap().clone();
                     match input {
-                        Some(input) if pins.len() < MAX_SNAG_PINS && pins.insert(input.clone()) => {
+                        Some(_) if pins.len() >= MAX_SNAG_PINS => {
+                            return out_of_budget(TOO_MANY_PINS);
+                        }
+                        Some(input) if pins.insert(input.clone()) => {
                             first.get_or_insert(EditError::RuleFailed);
                         }
                         _ => return Err(EditError::RuleFailed),
                     }
                 }
-                // A retry that fails some other way leaves the snag standing.
-                Err(error) => return Err(first.unwrap_or(error)),
+                // A retry that is refused some other way leaves the snag standing.
+                Err(
+                    EditError::ValidationFailed
+                    | EditError::ConflictingRequests
+                    | EditError::Unsupported(_),
+                ) if first.is_some() => return Err(EditError::RuleFailed),
+                // Out of budget, a runtime error, a candidate that does not
+                // check: reported as it is.
+                Err(error) => return Err(error),
             }
         }
     }

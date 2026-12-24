@@ -98,8 +98,11 @@ pub(super) fn render(
 impl Walker<'_> {
     pub(super) fn visit_site(&mut self) -> Result<(), EditError> {
         self.visits += 1;
+        if self.too_deep.get() {
+            return out_of_budget(TOO_DEEP);
+        }
         if self.visits > self.probes.limits.traversal.source_sites {
-            return unsupported("source traversal exceeded its site budget");
+            return out_of_budget("source traversal exceeded its site budget");
         }
         Ok(())
     }
@@ -374,7 +377,7 @@ impl Walker<'_> {
                     }
                     Site {
                         module: name.module,
-                        expr: f.body,
+                        expr: Arc::new(f.body),
                         scope: 0,
                         ..site
                     }
@@ -396,7 +399,11 @@ impl Walker<'_> {
         }
     }
     pub(super) fn projected_pin(&self, site: &Site, depth: usize) -> bool {
-        if site.fixed || depth > 128 {
+        if depth > 128 {
+            self.too_deep.set(true);
+            return true;
+        }
+        if site.fixed {
             return true;
         }
         let mut base = site.clone();
@@ -444,7 +451,7 @@ impl Walker<'_> {
                         }
                         base = Site {
                             module: name.module,
-                            expr: f.body,
+                            expr: Arc::new(f.body),
                             scope: 0,
                             ..base
                         };
@@ -524,7 +531,7 @@ impl Site {
         }
         let tail = Site {
             synthetic: true,
-            expr: Spanned::new(self.expr.span, CExpr::List(rest.to_vec())),
+            expr: Arc::new(Spanned::new(self.expr.span, CExpr::List(rest.to_vec()))),
             recipe: recipes::Recipe::field(
                 self,
                 GlobalName {

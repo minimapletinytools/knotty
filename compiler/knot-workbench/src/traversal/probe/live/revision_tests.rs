@@ -170,7 +170,7 @@ fn validation_witnesses_follow_dependencies_and_exact_request_handles() {
     probes.limits.traversal.queries = probes.count;
     assert!(matches!(
         validate_keep(&mut probes, &six),
-        Err(EditError::Unsupported(_))
+        Err(EditError::OutOfBudget(_))
     ));
 }
 
@@ -289,7 +289,20 @@ fn call_plans_keep_concrete_types_revision_identity_and_query_limits() {
     assert!(!Arc::ptr_eq(&first, &float));
     assert_eq!(float.arguments, [Ty::Named("Float".into(), vec![])]);
     probes.evaluate_lazy("Main.token", None).unwrap();
+    // A candidate that only changes a definition's body has the original's
+    // interface: its queries are checked the same way.
     let changed = snapshot(&source.replace("Token 1", "Token 2"));
+    probes
+        .install_candidate(&original, &changed, &library)
+        .unwrap();
+    let candidate = probes.call_plan(body, 1).unwrap();
+    assert!(
+        Arc::ptr_eq(&first, &candidate),
+        "a candidate with the original's interface shares its checked queries"
+    );
+    // `keeps_interface` refuses a candidate that differs outside a
+    // definition, here by a comment.
+    let changed = snapshot(&source.replace("type Token", "-- a token\ntype Token"));
     probes
         .install_candidate(&original, &changed, &library)
         .unwrap();
@@ -301,7 +314,7 @@ fn call_plans_keep_concrete_types_revision_identity_and_query_limits() {
     probes.limits.traversal.queries = probes.count;
     assert!(matches!(
         probes.call_plan(body, 1),
-        Err(EditError::Unsupported(_))
+        Err(EditError::OutOfBudget(_))
     ));
 }
 
@@ -515,7 +528,7 @@ fn failed_revision_limits_cancellation_and_abi_changes_leave_live_values_intact(
     probes.limits.traversal.candidate_revisions = 0;
     assert!(matches!(
         probes.install_candidate(&original, &next, &library),
-        Err(EditError::Unsupported(_))
+        Err(EditError::OutOfBudget(_))
     ));
     probes.limits.traversal.candidate_revisions = 2;
     let allowance = probes.limits.traversal.compiled_bytes;
@@ -593,4 +606,41 @@ fn an_oversized_helper_keeps_the_checked_route_prefix() {
         );
         assert_eq!(warm.route_hits, 1);
     }
+}
+
+#[test]
+fn a_candidate_of_a_snapshot_with_an_entry_suffix_shares_its_checked_queries() {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let path = std::env::temp_dir().join(format!(
+        "knot-suffix-{}-{}.knot",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let load = |source: &str, suffix: &str| {
+        ProjectSnapshot::load(
+            &path,
+            &[],
+            &Default::default(),
+            Some(source.into()),
+            &crate::modules::EntryExtension {
+                suffix: suffix.into(),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    let source = "module Main exposing (..)\nwidth :: Int\nwidth = 1\n";
+    let suffix = "\nhost_width :: Int\nhost_width = width\n";
+    let library = crate::libraries::Libraries::load(None).unwrap().0.core;
+    let original = ProbeContext::new(&load(source, suffix), &library).unwrap();
+    let shares = |source: &str, suffix: &str| {
+        let candidate =
+            ProbeContext::new_reusing(&load(source, suffix), &library, Some(&original)).unwrap();
+        Arc::ptr_eq(&original.checked, &candidate.checked)
+    };
+    assert!(shares(&source.replace("= 1", "= 250"), suffix));
+    // The suffix is outside every definition of the candidate's own source,
+    // so a different suffix is a different interface.
+    assert!(!shares(source, &suffix.replace("host_width", "host_size")));
+    assert!(!shares(source, ""));
 }

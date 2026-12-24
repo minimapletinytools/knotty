@@ -123,7 +123,7 @@ impl Probes {
         value: &TypedValue,
     ) -> Result<String, EditError> {
         if self.references.len() >= self.limits.traversal.retained_values {
-            return unsupported("transaction retained-value limit exceeded");
+            return out_of_budget("transaction retained-value limit exceeded");
         }
         let name = format!("{}{}_", self.context.value_prefix, self.references.len());
         self.references.insert(name.clone(), value.clone());
@@ -188,7 +188,7 @@ impl Probes {
         }
         self.count += 1;
         if self.count > self.limits.traversal.queries {
-            return unsupported("source traversal exceeded its checked-query budget");
+            return out_of_budget("source traversal exceeded its checked-query budget");
         }
         let contents = format!("{}\n{body}", self.declarations);
         let references = self.referenced(&contents);
@@ -633,7 +633,7 @@ impl Probes {
             return Ok(());
         }
         if live.revisions >= self.limits.traversal.candidate_revisions {
-            return unsupported("transaction candidate revision limit exceeded");
+            return out_of_budget("transaction candidate revision limit exceeded");
         }
         let candidate_bytes = candidate.sources().values().map(String::len).sum::<usize>();
         if live.source_bytes.saturating_add(candidate_bytes) > self.limits.traversal.compiled_bytes

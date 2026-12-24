@@ -3,7 +3,28 @@ mod admission;
 mod bindings;
 mod call_args;
 use call_args::CallArgs;
+mod closed;
 mod closure;
+#[cfg(not(any(feature = "incremental", feature = "compact-captures")))]
+mod collect;
+#[cfg(any(feature = "incremental", feature = "compact-captures"))]
+mod collect {
+    /// What `Session::collect` did.
+    #[derive(Debug, Default, Clone, Copy)]
+    pub struct Collected {
+        pub kept: usize,
+        pub freed: usize,
+    }
+    impl super::Session {
+        /// Return `None`: a session built with the `incremental` or the
+        /// `compact-captures` feature holds IDs that `collect` does not
+        /// rewrite, so it frees nothing.
+        pub fn collect(&mut self) -> Option<Collected> {
+            None
+        }
+    }
+}
+pub use collect::Collected;
 mod cost;
 #[cfg(feature = "incremental")]
 mod fork;
@@ -51,11 +72,14 @@ mod extension;
 mod memo;
 #[cfg(feature = "incremental")]
 pub use memo::CacheIndexStats;
+mod rerun;
 mod reuse;
+mod rows;
 use bindings::Bindings;
 pub use extension::ExtensionError;
 #[cfg(feature = "incremental")]
 pub use reuse::{CacheRetention, CollectionBudget, RetainedRoot};
+pub use rerun::{NewSession, Rerun, RerunReport};
 pub use reuse::{ReuseLimits, ReuseStats};
 pub(crate) mod constructors;
 pub mod dependencies;
@@ -75,6 +99,7 @@ use knot_core::{
 };
 use num_bigint::BigInt;
 pub use observed::ObservedDataKey;
+use primitive::Prim;
 pub(crate) use primitive_arguments::PrimitiveArguments;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{
@@ -198,6 +223,42 @@ impl Default for Limits {
         }
     }
 }
+/// What a session keeps about how it reached its values. The caller chooses
+/// it when it creates the session: `Session::new` and `Session::with_hosts`
+/// give `PerUse`, `Session::forward` and `Session::forward_with_hosts` give
+/// `ResultOnly`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum Provenance {
+    /// Allocate a thunk of its own for every use of an expression in every
+    /// activation. `inspect_node`, `activation_bindings`, `allocations` and
+    /// dependency tracking can then find the thunk of a source node in a given
+    /// activation, which the editor and the unravel engine rely on.
+    #[default]
+    PerUse,
+    /// Evaluate for the result alone. Values, output, errors and laziness are
+    /// the same as under `PerUse`. A closed expression inside a function is
+    /// evaluated once for the session and every activation shares its cell,
+    /// so an activation other than the first has no thunks for that
+    /// expression or the expressions inside it. The session shares no
+    /// expression that calls a host function or names a global that can call
+    /// one (`Session::host_reach`), and no argument of such a global, so a
+    /// host function behind a global runs as often as under `PerUse`. A host
+    /// function that the program reaches through a local, such as a
+    /// function-valued parameter or a `let` alias of such a global, can run
+    /// fewer times than under `PerUse`: the application cache finds a call by
+    /// the cell of its argument, and a shared cell is the same in every
+    /// activation. A closed expression that
+    /// demands itself while it is evaluated raises `Loop`, where a `PerUse`
+    /// session recurses until the step budget runs out. When both sessions
+    /// raise `Loop` and a shared cell lies on the cycle, the origins differ:
+    /// each session reports the first thunk it demands twice, which under
+    /// `ResultOnly` is the shared cell and under `PerUse` a thunk further
+    /// round the cycle, such as a global. `Stats::steps`,
+    /// `Stats::thunk_evaluations` and the other counters come out lower.
+    /// The session refuses dependency tracking, and a `PerUse` session
+    /// refuses to reuse its graph.
+    ResultOnly,
+}
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Stats {
     /// Total charged execution and maintenance work.
@@ -284,6 +345,11 @@ pub struct Stats {
     pub application_validity_misses: u64,
     pub expression_cache_hits: u64,
     pub captured_cache_hits: u64,
+    /// The number of cells allocated for row sites: calls of a function
+    /// parameter in argument position, in a session that shares rows.
+    pub row_cells: u64,
+    /// The number of uses of a row site that received an existing cell.
+    pub row_hits: u64,
     pub activations: u64,
     pub primitive_calls: u64,
     pub host_calls: u64,
@@ -318,7 +384,7 @@ type EnvId = usize;
 type ValueId = usize;
 #[derive(Debug, Clone)]
 pub(crate) enum Callable {
-    Primitive(Arc<str>),
+    Primitive(Prim),
     Host(GlobalName, usize),
     Constructor(Arc<GlobalName>, usize),
 }
@@ -430,13 +496,13 @@ enum Frame<'code> {
     SelectIndex(usize, Origin),
     Match(&'code Pattern, ThunkId),
     PrimitiveMany {
-        name: Arc<str>,
+        prim: Prim,
         args: CallArgs,
         values: Vec<ValueId>,
         origin: Origin,
     },
     Primitive {
-        name: Arc<str>,
+        prim: Prim,
         args: CallArgs,
         first: Option<ValueId>,
         origin: Origin,
@@ -479,6 +545,9 @@ pub struct Session {
     // None preserves demand-time errors for unresolved hand-built core.
     global_refs: Heap<Option<ThunkId>>,
     limits: Limits,
+    provenance: Provenance,
+    closed: closed::Cells,
+    rows: rows::Rows,
     stats: Stats,
     abandoned: bool,
     inspection: Option<inspection::Checkpoint>,
@@ -531,6 +600,32 @@ impl Session {
         }
         Ok(Self::create(program, limits, hosts))
     }
+    /// Create a `Provenance::ResultOnly` session: one for a caller that reads
+    /// the result of a run and never inspects how the session reached it.
+    /// `Provenance::ResultOnly` lists what differs from a `Session::new`
+    /// session: lower step counts, so the same `Limits::steps` allows more of
+    /// a program; a `Loop` error where a default session exhausts its budget
+    /// or reports the loop at another origin; and host functions reached
+    /// through a local, which can run fewer times.
+    pub fn forward(program: Arc<Program>, limits: Limits) -> Self {
+        let mut session = Self::new(program, limits);
+        session.provenance = Provenance::ResultOnly;
+        session
+    }
+    /// Create a `Provenance::ResultOnly` session that can call `hosts`. Link
+    /// the host references the way `with_hosts` does.
+    pub fn forward_with_hosts(
+        program: Arc<Program>,
+        limits: Limits,
+        hosts: Arc<HostRegistry>,
+    ) -> Result<Self, HostLinkError> {
+        let mut session = Self::with_hosts(program, limits, hosts)?;
+        session.provenance = Provenance::ResultOnly;
+        Ok(session)
+    }
+    pub fn provenance(&self) -> Provenance {
+        self.provenance
+    }
     fn empty(program: Arc<Program>, limits: Limits, hosts: Arc<HostRegistry>) -> Self {
         #[cfg(feature = "compact-captures")]
         program.expressions.capture_layouts();
@@ -558,6 +653,9 @@ impl Session {
             ),
             global_refs: Default::default(),
             limits,
+            provenance: Provenance::PerUse,
+            closed: Default::default(),
+            rows: Default::default(),
             stats: Stats::default(),
             abandoned: false,
             inspection: None,
@@ -600,7 +698,7 @@ impl Session {
         self.limits.heap_entries = self.limits.heap_entries.min(heap_entries);
     }
     pub fn heap_entries(&self) -> usize {
-        self.thunks.len() + self.values.len() + self.envs.len() + self.memo.len()
+        self.thunks.len() + self.values.len() + self.envs.len() + self.memo.len() + self.rows.len()
     }
     pub fn activations(&self) -> impl Iterator<Item = Activation> + '_ {
         self.envs
@@ -947,6 +1045,11 @@ impl Session {
             if let Some(thunk) = existing {
                 return thunk;
             }
+            if self.provenance == Provenance::ResultOnly && !self.envs[env].empty {
+                if let Some(cell) = self.closed_cell(expr, env) {
+                    return cell;
+                }
+            }
             // Preserve the actual lazy-cell identity, including when it was
             // imported from a previous revision. This also keeps call keys valid.
             if self.envs[env].empty {
@@ -1039,6 +1142,9 @@ impl Session {
                 Err(StepEnd::Failure(failure)) => {
                     let mut failure = *failure;
                     if let Outcome::Runtime(ref mut error) = failure {
+                        // The length of the trace that the failure arrived
+                        // with: the frames below the thunks on `stack`.
+                        let inner = error.trace.len();
                         for frame in stack.iter().rev() {
                             if let Frame::Update(t, _) = frame {
                                 if error.trace.len() < 32 {
@@ -1048,10 +1154,23 @@ impl Session {
                                 }
                             }
                         }
+                        // Store in each thunk the trace up to that thunk. A
+                        // later demand of a failed thunk appends its own
+                        // demanders above, so the stored trace must name none
+                        // of the thunks that demanded this one now.
                         let shared = Arc::new(error.clone());
-                        for frame in &stack {
+                        let mut own = inner;
+                        for frame in stack.iter().rev() {
                             if let Frame::Update(t, _) = frame {
-                                self.thunks[t.0].state = ThunkState::Done(Err(shared.clone()));
+                                own += 1;
+                                let stored = if own < shared.trace.len() {
+                                    let mut stored = error.clone();
+                                    stored.trace.truncate(own);
+                                    Arc::new(stored)
+                                } else {
+                                    shared.clone()
+                                };
+                                self.thunks[t.0].state = ThunkState::Done(Err(stored));
                             }
                         }
                     }
@@ -1323,19 +1442,18 @@ impl Session {
                         }
                     }
                     Kind::Prim(name) => {
-                        let spec = primitive::spec(name).ok_or_else(|| {
+                        let prim = Prim::from_name(name).ok_or_else(|| {
                             self.runtime(
                                 RuntimeErrorKind::Unsupported(format!("primitive {name}")),
                                 o,
                             )
                         })?;
-                        if spec.arity == 0 {
-                            self.primitive(name, &[], &[], o, stack)?
+                        if prim.arity() == 0 {
+                            self.primitive(prim, &[], &[], o, stack)?
                         } else {
-                            State::Return(self.value(Value::Partial(
-                                Callable::Primitive(Arc::from(name.as_str())),
-                                vec![],
-                            )))
+                            State::Return(
+                                self.value(Value::Partial(Callable::Primitive(prim), vec![])),
+                            )
                         }
                     }
                     Kind::Ctor(name, arity) => State::Return(self.value(if *arity == 0 {
@@ -1589,8 +1707,18 @@ impl Session {
                     if args.as_slice().is_empty() {
                         State::Return(f)
                     } else {
-                        match self.values[f].clone() {
-                            Value::Closure(param, body, env) => {
+                        // Copy out only the parts an application needs. Cloning
+                        // the whole value goes through `Value::clone` and its
+                        // drop for every call.
+                        let function = match &self.values[f] {
+                            Value::Closure(param, body, env) => Ok((*param, *body, env.clone())),
+                            Value::Partial(callable, supplied) => {
+                                Err(Some((callable.clone(), supplied.clone())))
+                            }
+                            _ => Err(None),
+                        };
+                        match function {
+                            Ok((param, body, env)) => {
                                 let first = args.take_first();
                                 if !args.as_slice().is_empty() {
                                     stack.push(Frame::Apply(args, o));
@@ -1732,10 +1860,10 @@ impl Session {
                                 }
                                 State::Eval(body, child)
                             }
-                            Value::Partial(callable, mut supplied) => {
+                            Err(Some((callable, mut supplied))) => {
                                 let arity = match &callable {
                                     Callable::Constructor(_, n) | Callable::Host(_, n) => *n,
-                                    Callable::Primitive(n) => primitive::spec(n).unwrap().arity,
+                                    Callable::Primitive(prim) => prim.arity(),
                                 };
                                 if !supplied.is_empty() {
                                     supplied.extend_from_slice(args.as_slice());
@@ -1768,19 +1896,19 @@ impl Session {
                                             });
                                             State::Force(first)
                                         }
-                                        Callable::Primitive(name) => {
-                                            if primitive::spec(&name).unwrap().strict {
+                                        Callable::Primitive(prim) => {
+                                            if prim.strict() {
                                                 let t = args.as_slice()[0];
                                                 if arity > 2 {
                                                     stack.push(Frame::PrimitiveMany {
-                                                        name,
+                                                        prim,
                                                         args,
                                                         values: Vec::with_capacity(arity),
                                                         origin: o,
                                                     });
                                                 } else {
                                                     stack.push(Frame::Primitive {
-                                                        name,
+                                                        prim,
                                                         args,
                                                         first: None,
                                                         origin: o,
@@ -1789,7 +1917,7 @@ impl Session {
                                                 State::Force(t)
                                             } else {
                                                 self.primitive(
-                                                    &name,
+                                                    prim,
                                                     args.as_slice(),
                                                     &[],
                                                     o,
@@ -1800,7 +1928,9 @@ impl Session {
                                     }
                                 }
                             }
-                            _ => return Err(self.invalid(o, "application of non-function").into()),
+                            Err(None) => {
+                                return Err(self.invalid(o, "application of non-function").into())
+                            }
                         }
                     }
                 }
@@ -1857,7 +1987,7 @@ impl Session {
                     }
                 }
                 Some(Frame::PrimitiveMany {
-                    name,
+                    prim,
                     args,
                     mut values,
                     origin,
@@ -1865,28 +1995,28 @@ impl Session {
                     values.push(v);
                     if let Some(&next) = args.as_slice().get(values.len()) {
                         stack.push(Frame::PrimitiveMany {
-                            name,
+                            prim,
                             args,
                             values,
                             origin,
                         });
                         State::Force(next)
                     } else {
-                        self.primitive(&name, args.as_slice(), &values, origin, stack)?
+                        self.primitive(prim, args.as_slice(), &values, origin, stack)?
                     }
                 }
                 Some(Frame::Primitive {
-                    name,
+                    prim,
                     args,
                     first,
                     origin,
                 }) => {
                     if let Some(left) = first {
-                        self.primitive(&name, args.as_slice(), &[left, v], origin, stack)?
+                        self.primitive(prim, args.as_slice(), &[left, v], origin, stack)?
                     } else if let [_, right] = args.as_slice() {
                         let t = *right;
                         stack.push(Frame::Primitive {
-                            name,
+                            prim,
                             args,
                             first: Some(v),
                             origin,
@@ -1894,7 +2024,7 @@ impl Session {
                         State::Force(t)
                     } else {
                         debug_assert_eq!(args.as_slice().len(), 1);
-                        self.primitive(&name, args.as_slice(), &[v], origin, stack)?
+                        self.primitive(prim, args.as_slice(), &[v], origin, stack)?
                     }
                 }
             },
@@ -2173,14 +2303,14 @@ impl Session {
     }
     fn primitive<'code>(
         &mut self,
-        name: &str,
+        prim: Prim,
         args: &[ThunkId],
         values: &[ValueId],
         origin: Origin,
         stack: &mut Vec<Frame<'code>>,
     ) -> Result<State, StepEnd> {
         self.stats.primitive_calls += 1;
-        if name == "primRationalToFloat" {
+        if prim == Prim::RationalToFloat {
             return match &self.values[values[0]] {
                 Value::DecimalRatio(_, literal, _) => {
                     self.charge_numeric(decimal_bytes(literal).saturating_mul(4), 256)?;
@@ -2199,7 +2329,7 @@ impl Session {
                 _ => Err(self.invalid(origin, "rational conversion argument").into()),
             };
         }
-        if name == "primFloatToRational" {
+        if prim == Prim::FloatToRational {
             let f =
                 primitive::float(&self.values[values[0]]).map_err(|e| self.runtime(e, origin))?;
             self.charge_bytes(256)?;
@@ -2218,9 +2348,9 @@ impl Session {
             })
             .sum();
         self.charge_bytes(bytes)?;
-        match name {
-            "primStringToList" | "primStringSplitOn" => {
-                let separator = if name == "primStringSplitOn" {
+        match prim {
+            Prim::StringToList | Prim::StringSplitOn => {
+                let separator = if prim == Prim::StringSplitOn {
                     let sep = primitive::string(&self.values[values[0]])
                         .map_err(|e| self.runtime(e, origin))?;
                     if sep.is_empty() {
@@ -2242,11 +2372,11 @@ impl Session {
                 let activation = self.thunks[args.last().unwrap().0].activation;
                 return self.text_list(source, separator, Some(0), activation, origin);
             }
-            "primStringConcat" => return self.concat_list(values[0], String::new(), origin, stack),
-            "primStringToInt" | "primStringToFloat" => {
+            Prim::StringConcat => return self.concat_list(values[0], String::new(), origin, stack),
+            Prim::StringToInt | Prim::StringToFloat => {
                 let input = primitive::string(&self.values[values[0]])
                     .map_err(|e| self.runtime(e, origin))?;
-                let parsed = if name == "primStringToInt" {
+                let parsed = if prim == Prim::StringToInt {
                     text::integer(input).map(Literal::Int)
                 } else {
                     text::float(input).map(Literal::Float)
@@ -2263,17 +2393,15 @@ impl Session {
             _ => {}
         }
         if let Some(bytes) =
-            primitive::text_output_bytes(name, &PrimitiveArguments::new(&self.values, values))
+            primitive::text_output_bytes(prim, &PrimitiveArguments::new(&self.values, values))
                 .map_err(|e| self.runtime(e, origin))?
         {
             self.charge_bytes(bytes)?;
         }
-        if name.starts_with("primInteger")
-            && matches!(
-                name,
-                "primIntegerMul" | "primIntegerQuot" | "primIntegerRem"
-            )
-        {
+        if matches!(
+            prim,
+            Prim::IntegerMul | Prim::IntegerQuot | Prim::IntegerRem
+        ) {
             // Conservative work bound before entering an indivisible BigInt operation.
             let cost = (bytes as u64).saturating_mul(bytes as u64);
             if cost > self.limits.steps.saturating_sub(self.stats.steps) {
@@ -2282,17 +2410,17 @@ impl Session {
             }
             self.stats.steps += cost;
         }
-        if name == "primIntegerToFloat" {
+        if prim == Prim::IntegerToFloat {
             self.charge_numeric(bytes, 256)?;
         }
-        if name == "primFloatShow" {
+        if prim == Prim::FloatShow {
             self.charge_bytes(1024)?;
         }
-        if name == "primFloatTruncate" {
+        if prim == Prim::FloatTruncate {
             self.charge_bytes(128)?;
         }
         let value = primitive::execute(
-            name,
+            prim,
             args,
             &PrimitiveArguments::new(&self.values, values),
             origin,

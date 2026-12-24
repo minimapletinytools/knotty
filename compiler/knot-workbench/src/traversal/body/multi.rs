@@ -46,7 +46,7 @@ impl Walker<'_> {
                 Ty::Tuple(vec![Ty::Named("Bool".into(), vec![]); count]),
             ),
         ]));
-        let callback = self.freeze(callback.clone())?;
+        let callback = self.fix_captures(callback.clone())?;
         let span = callback.expr.span;
         let mut bindings = BTreeMap::from([("bodyCallback".into(), callback.clone())]);
         let mut application = Spanned::new(span, CExpr::Var(Ref::Local("bodyCallback".into())));
@@ -55,7 +55,7 @@ impl Walker<'_> {
             bindings.insert(
                 name.clone(),
                 Site {
-                    expr: Spanned::new(span, CExpr::Var(Ref::TopLevel(symbols[i].clone()))),
+                    expr: Arc::new(Spanned::new(span, CExpr::Var(Ref::TopLevel(symbols[i].clone())))),
                     module: vec![],
                     scope: 0,
                     ty: Some(ty.clone()),
@@ -67,15 +67,15 @@ impl Walker<'_> {
             application = Spanned::new(
                 span,
                 CExpr::App(
-                    Box::new(application),
-                    Box::new(Spanned::new(span, CExpr::Var(Ref::Local(name)))),
+                    Arc::new(application),
+                    Arc::new(Spanned::new(span, CExpr::Var(Ref::Local(name)))),
                 ),
             );
         }
         let scope = self.scopes.len();
         self.scopes.push(bindings);
         let application = Site {
-            expr: application,
+            expr: Arc::new(application),
             scope,
             fixed: false,
             synthetic: true,
