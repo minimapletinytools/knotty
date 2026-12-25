@@ -4,10 +4,10 @@
 -- try: Drag the rect. The handles follow the rotation, and the numbers change in the group's own
 --   coordinates.
 -- check: edit 0.0 x 15
-module Story exposing (..)
+module Story where
 
-import KnottyDrawings exposing (..)
-import Types exposing (..)
+import KnottyDrawings
+import Types
 
 program = svg 240 160
     [ group [rect 0 0 100 50 |> set_fill tomato]

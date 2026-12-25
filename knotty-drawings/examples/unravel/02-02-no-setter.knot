@@ -5,9 +5,9 @@
 --   set_stroke_width is added right after the call to rect.
 -- check: edit 0 stroke.width 6
 -- source: [rect 40 40 160 80 |> set_stroke_width (6.0) |> set_fill tomato |> set_stroke dark_gray]
-module Story exposing (..)
+module Story where
 
-import KnottyDrawings exposing (..)
-import Types exposing (..)
+import KnottyDrawings
+import Types
 
 program = svg 240 160 [rect 40 40 160 80 |> set_fill tomato |> set_stroke dark_gray]

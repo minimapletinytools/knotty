@@ -2,18 +2,21 @@
 //! `|>`, or a user-defined `+++` (spec §4.2, §7.4).
 //!
 //! The character set leaves out the symbols that already mean something
-//! else: `.` (field access and qualified names), `@` (annotations), `\`
-//! (lambdas), `$` (Knot has no `$`, so `f $ x` stays a parse error), and
-//! brackets, commas, quotes and backticks. A few runs are reserved syntax
-//! rather than operators. `--` always starts a comment, even in the middle
-//! of a run, so a symbol stops before it.
+//! else: `@` (as-patterns and annotations), `\` (lambdas), brackets, commas,
+//! quotes and backticks. A few runs are reserved syntax rather than
+//! operators. `--` always starts a comment, even in the middle of a run, so a
+//! symbol stops before it.
+//!
+//! `peek_operator_symbol` returns a lone `.` whatever surrounds it. The
+//! expression grammar decides whether that `.` is composition or field access
+//! (`ParseState::infix_operator`).
 
 use crate::state::ParseState;
 
-pub const OPERATOR_CHARS: &[u8] = b"!#%&*+-/:<=>?^|~";
+pub const OPERATOR_CHARS: &[u8] = b"!#$%&*+-./:<=>?^|~";
 
 /// Symbol runs that are syntax, never an operator name.
-pub const RESERVED_OPERATORS: &[&str] = &["=", "|", "->", "<-", "::", "=>"];
+pub const RESERVED_OPERATORS: &[&str] = &["=", "|", "->", "<-", "::", "=>", ".."];
 
 pub fn is_operator_char(byte: u8) -> bool {
     OPERATOR_CHARS.contains(&byte)
@@ -61,7 +64,7 @@ mod tests {
 
     #[test]
     fn reserved_runs_are_not_operators() {
-        for s in ["= x", "| x", "-> x", "<- x", ":: T", "=> a"] {
+        for s in ["= x", "| x", "-> x", "<- x", ":: T", "=> a", "..)"] {
             assert_eq!(peek(s), None, "{s}");
         }
         assert_eq!(peek("|| x"), Some("||"));
@@ -76,9 +79,17 @@ mod tests {
 
     #[test]
     fn excluded_characters_end_or_prevent_a_symbol() {
-        assert_eq!(peek("$ x"), None);
-        assert_eq!(peek(". g"), None);
         assert_eq!(peek("@x"), None);
-        assert_eq!(peek("+. x"), Some("+"));
+        assert_eq!(peek("+@x"), Some("+"));
+        assert_eq!(peek("+(x)"), Some("+"));
+    }
+
+    #[test]
+    fn dot_and_dollar_are_operator_characters() {
+        assert_eq!(peek("$ x"), Some("$"));
+        assert_eq!(peek(". g"), Some("."));
+        assert_eq!(peek("+. x"), Some("+."));
+        assert_eq!(peek("<$> x"), Some("<$>"));
+        assert_eq!(peek("... x"), Some("..."));
     }
 }

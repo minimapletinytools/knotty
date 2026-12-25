@@ -1,15 +1,6 @@
 //! Instance materialization and default structural value updates.
 use super::*;
 
-pub(super) fn feed_type(value: &Ty) -> Ty {
-    Ty::Record(BTreeMap::from([
-        ("value".into(), value.clone()),
-        (
-            "pinned".into(),
-            Ty::Named("Maybe".into(), vec![value.clone()]),
-        ),
-    ]))
-}
 impl Walker<'_> {
     pub(super) fn reject_retired_materializers(&self) -> Result<(), EditError> {
         for module in &self.snapshot.graph.modules {
@@ -61,13 +52,13 @@ impl Walker<'_> {
         // Called only at writable, unpinned sites. Captures/locks are rejected
         // before policy execution; final obligations independently retain pins.
         self.probes.declarations = format!(
-            "{helpers}current :: {}\ncurrent =\n{}state :: {}\nstate = {{ value = current, pinned = Nothing }}\nrequest :: {}\nrequest = {}\n",
-            value_type.source(), indent(&source), feed_type(&value_type).source(), request_type.source(), self.probes.reference(request)?
+            "{helpers}current :: {}\ncurrent =\n{}state :: {}\nstate = {}\nrequest :: {}\nrequest = {}\n",
+            value_type.source(), indent(&source), Ty::feed(&value_type).source(), records::feed("current", "Nothing"), request_type.source(), self.probes.reference(request)?
         );
         let (proposal, _) = self.probes.evaluate_lazy_call(
             &selector,
             &[
-                ("state", feed_type(&value_type)),
+                ("state", Ty::feed(&value_type)),
                 ("request", request_type.clone()),
             ],
             &output,
@@ -86,7 +77,7 @@ impl Walker<'_> {
 /// `Unravelled`.
 pub(super) fn policy_type(value: &Ty, request: &Ty, output: Ty) -> Ty {
     Ty::Function(
-        Box::new(feed_type(value)),
+        Box::new(Ty::feed(value)),
         Box::new(Ty::Function(
             Box::new(request.clone()),
             Box::new(Ty::Named("Maybe".into(), vec![output])),
@@ -120,7 +111,7 @@ pub(super) fn written_rule_type(
 pub(super) fn rule_type(values: impl IntoIterator<Item = Ty>, request: &Ty, output: Ty) -> Ty {
     let mut states = values
         .into_iter()
-        .map(|v| feed_type(&v))
+        .map(|v| Ty::feed(&v))
         .collect::<Vec<_>>();
     let state = if states.len() == 1 {
         states.pop().unwrap()
@@ -141,9 +132,18 @@ pub(super) fn rule_type(values: impl IntoIterator<Item = Ty>, request: &Ty, outp
 // distinction when converting their input request into an exact candidate.
 fn value_policy(value: &Ty, request: &Ty) -> String {
     if let (Ty::Named(v, elements), Ty::Named(r, requests)) = (value, request) {
+        // A positional request inside `Positional` updates the list the same
+        // way. An arrangement has no value to write unless it materializes.
         if v == "List" && r == "ListConstriction" && elements.len() == 1 && requests.len() == 1 {
+            let positional = value_policy(
+                value,
+                &Ty::Named("SimpleListConstriction".into(), requests.clone()),
+            );
+            return format!("(\\input request -> case request of\n  Positional simple -> ({positional}) input simple\n  _ -> Prelude.materialize request)");
+        }
+        if v == "List" && r == "SimpleListConstriction" && elements.len() == 1 && requests.len() == 1 {
             let child = value_policy(&elements[0], &requests[0]);
-            return format!("(\\input request -> Prelude.applyListRequest (\\value constraint -> if fits constraint value then Just value else ({child}) {{ value = value, pinned = Nothing }} constraint) input.value request)");
+            return format!("(\\input request -> Prelude.applyListRequest (\\value constraint -> if fits constraint value then Just value else ({child}) {} constraint) (case input of\n  Prelude.Feed current _ -> current) request)", records::feed("value", "Nothing"));
         }
     }
     "(\\_ request -> Prelude.materialize request)".into()

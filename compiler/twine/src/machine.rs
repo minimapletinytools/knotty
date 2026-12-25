@@ -383,7 +383,6 @@ pub enum ValueView<'a> {
     Native(&'a GlobalName),
     Constructor(&'a GlobalName, usize),
     Tuple(usize),
-    Record(Vec<&'a str>),
     Function,
     Dictionary,
     Io,
@@ -424,7 +423,6 @@ pub(crate) enum Value {
     // rounding. Matching/viewing uses its lazy fields just like Ctor.
     DecimalRatio(Arc<GlobalName>, Arc<DecimalLiteral>, Vec<ThunkId>),
     Tuple(Vec<ThunkId>),
-    Record(BTreeMap<String, ThunkId>),
     Closure(LocalId, ExprId, closure::Capture),
     Partial(Callable, Vec<ThunkId>),
     Dict(BTreeMap<Field, ThunkId>),
@@ -533,7 +531,6 @@ enum Frame<'code> {
         values: Vec<Value>,
         origin: Origin,
     },
-    RecordUpdate(Vec<(&'code str, ThunkId)>, Origin),
     RatioNumerator(ThunkId, Origin),
     RatioDenominator(BigInt, Origin),
     ConcatHead(String, ThunkId, Origin),
@@ -760,7 +757,6 @@ impl Session {
                 ValueView::Constructor(n, xs.len())
             }
             Value::Tuple(xs) => ValueView::Tuple(xs.len()),
-            Value::Record(fs) => ValueView::Record(fs.keys().map(String::as_str).collect()),
             Value::Closure(..) | Value::Partial(..) => ValueView::Function,
             Value::Dict(_) => ValueView::Dictionary,
             Value::Io(..) => ValueView::Io,
@@ -1174,8 +1170,6 @@ impl Session {
                             Kind::Let(..) => "eval Let",
                             Kind::Case(..) => "eval Case",
                             Kind::Tuple(_) => "eval Tuple",
-                            Kind::Record(_) => "eval Record",
-                            Kind::RecordUpdate(..) => "eval RecordUpdate",
                             Kind::Select(_, Field::Method(..) | Field::Super(_)) => "eval Select method",
                             Kind::Select(..) => "eval Select field",
                             Kind::Dict(_) => "eval Dict",
@@ -1620,13 +1614,6 @@ impl Session {
                         let xs = xs.iter().map(|x| self.delay(*x, env)).collect();
                         State::Return(self.value(Value::Tuple(xs)))
                     }
-                    Kind::Record(fs) => {
-                        let fs = fs
-                            .iter()
-                            .map(|(n, x)| (n.clone(), self.delay(*x, env)))
-                            .collect();
-                        State::Return(self.value(Value::Record(fs)))
-                    }
                     Kind::Dict(fs) => {
                         let fs = fs
                             .iter()
@@ -1656,14 +1643,6 @@ impl Session {
                             }
                         }
                         stack.push(Frame::Select(field, o));
-                        State::Eval(*x, env)
-                    }
-                    Kind::RecordUpdate(x, fs) => {
-                        let fs = fs
-                            .iter()
-                            .map(|(n, e)| (n.as_str(), self.delay(*e, env)))
-                            .collect();
-                        stack.push(Frame::RecordUpdate(fs, o));
                         State::Eval(*x, env)
                     }
                     Kind::Unsupported(reason) => {
@@ -1706,6 +1685,10 @@ impl Session {
                         reads.finish(v, cost, store, limits, work)
                     });
                     if let Some(key) = key.filter(|_| self.admit_call_completion(cost, v)) {
+                        #[cfg_attr(
+                            not(feature = "incremental"),
+                            allow(clippy::infallible_destructuring_match)
+                        )]
                         let key = match key {
                             RememberCall::Prepared(key) => key,
                             #[cfg(feature = "incremental")]
@@ -2024,18 +2007,6 @@ impl Session {
                 Some(Frame::SelectIndex(index, o)) => {
                     State::Force(self.selected_thunk(v, &Field::Index(index), o)?)
                 }
-                Some(Frame::RecordUpdate(fs, o)) => {
-                    let Value::Record(mut fields) = self.values[v].clone() else {
-                        return Err(self.invalid(o, "record update").into());
-                    };
-                    for (n, t) in fs {
-                        let Some(field) = fields.get_mut(n) else {
-                            return Err(self.invalid(o, "unknown update field").into());
-                        };
-                        *field = t;
-                    }
-                    State::Return(self.value(Value::Record(fields)))
-                }
                 Some(Frame::Match(p, t)) => {
                     let m = matches.last_mut().expect("active match");
                     if !self.match_value(m, p, t, v) {
@@ -2158,7 +2129,6 @@ impl Session {
     ) -> Result<ThunkId, Outcome> {
         match (&self.values[value], field) {
             (Value::Dict(fields), field) => fields.get(field),
-            (Value::Record(fields), Field::Named(name)) => fields.get(name),
             (Value::Tuple(fields), Field::Index(index)) => fields.get(*index),
             _ => None,
         }
@@ -2182,15 +2152,6 @@ impl Session {
             }
             (Pattern::Tuple(ps), Value::Tuple(ts)) if ps.len() == ts.len() => {
                 m.pending.extend(ps.iter().zip(ts.iter().copied()).rev());
-                true
-            }
-            (Pattern::Record(fs), Value::Record(ts)) => {
-                for (name, id) in fs {
-                    let Some(t) = ts.get(name) else {
-                        return false;
-                    };
-                    m.bindings.insert(*id, *t);
-                }
                 true
             }
             _ => false,

@@ -1,7 +1,7 @@
-module MakersFair exposing (..)
+module MakersFair where
 
-import KnottyDrawings exposing (..)
-import Types exposing (..)
+import KnottyDrawings
+import Types
 
 -- A practical event floor plan: reusable booth components, shared design tokens,
 -- authored exhibitor data, furniture, wayfinding and a print-ready legend.
@@ -16,25 +16,25 @@ food = rgb 188 194 141
 boothHeight :: Float
 boothHeight = 75
 
-type alias Booth = { id : String, name : String, x : Float, y : Float, width : Float, category : Int }
+data Booth = Booth { id :: String, name :: String, x :: Float, y :: Float, width :: Float, category :: Int } deriving Eq
 
 exhibitors :: List Booth
 exhibitors =
-    [ { id = "A1", name = "Clay House", x = 80, y = 265, width = 140, category = 0 }
-    , { id = "A2", name = "Paper Works", x = 245, y = 265, width = 140, category = 0 }
-    , { id = "A3", name = "Thread Lab", x = 410, y = 265, width = 140, category = 0 }
-    , { id = "A4", name = "Tiny Machines", x = 575, y = 265, width = 140, category = 1 }
-    , { id = "A5", name = "Print Club", x = 740, y = 265, width = 140, category = 1 }
-    , { id = "B1", name = "Oak + Ash", x = 80, y = 405, width = 140, category = 0 }
-    , { id = "B2", name = "Studio Glass", x = 245, y = 405, width = 140, category = 0 }
-    , { id = "B3", name = "Repair Cafe", x = 410, y = 405, width = 140, category = 1 }
-    , { id = "B4", name = "Circuit Garden", x = 575, y = 405, width = 140, category = 1 }
-    , { id = "B5", name = "Local Loaves", x = 740, y = 405, width = 140, category = 2 }
-    , { id = "C1", name = "Natural Dyes", x = 80, y = 545, width = 140, category = 0 }
-    , { id = "C2", name = "Field Press", x = 245, y = 545, width = 140, category = 0 }
-    , { id = "C3", name = "Open Hardware", x = 410, y = 545, width = 140, category = 1 }
-    , { id = "C4", name = "Seed Exchange", x = 575, y = 545, width = 140, category = 2 }
-    , { id = "C5", name = "Small Batch", x = 740, y = 545, width = 140, category = 2 }
+    [ Booth { id = "A1", name = "Clay House", x = 80, y = 265, width = 140, category = 0 }
+    , Booth { id = "A2", name = "Paper Works", x = 245, y = 265, width = 140, category = 0 }
+    , Booth { id = "A3", name = "Thread Lab", x = 410, y = 265, width = 140, category = 0 }
+    , Booth { id = "A4", name = "Tiny Machines", x = 575, y = 265, width = 140, category = 1 }
+    , Booth { id = "A5", name = "Print Club", x = 740, y = 265, width = 140, category = 1 }
+    , Booth { id = "B1", name = "Oak + Ash", x = 80, y = 405, width = 140, category = 0 }
+    , Booth { id = "B2", name = "Studio Glass", x = 245, y = 405, width = 140, category = 0 }
+    , Booth { id = "B3", name = "Repair Cafe", x = 410, y = 405, width = 140, category = 1 }
+    , Booth { id = "B4", name = "Circuit Garden", x = 575, y = 405, width = 140, category = 1 }
+    , Booth { id = "B5", name = "Local Loaves", x = 740, y = 405, width = 140, category = 2 }
+    , Booth { id = "C1", name = "Natural Dyes", x = 80, y = 545, width = 140, category = 0 }
+    , Booth { id = "C2", name = "Field Press", x = 245, y = 545, width = 140, category = 0 }
+    , Booth { id = "C3", name = "Open Hardware", x = 410, y = 545, width = 140, category = 1 }
+    , Booth { id = "C4", name = "Seed Exchange", x = 575, y = 545, width = 140, category = 2 }
+    , Booth { id = "C5", name = "Small Batch", x = 740, y = 545, width = 140, category = 2 }
     ]
 
 category_color :: Int -> Color
@@ -48,15 +48,15 @@ label x y size content =
     text x y content |> set_font_family "sans-serif" |> set_font_size size |> set_fill ink
 
 booth :: Booth -> Node
-booth data =
+booth item =
     group
-        [ rounded_rect data.x data.y data.width boothHeight 5
-            |> set_fill (category_color data.category)
+        [ rounded_rect item.x item.y item.width boothHeight 5
+            |> set_fill (category_color item.category)
             |> set_stroke ink |> set_stroke_width 1
-            |> set_id ("booth-" <> data.id)
-        , label (data.x + 10) (data.y + 20) 10 data.id
-        , label (data.x + 10) (data.y + 44) 12 data.name
-        , line (data.x + 10) (data.y + 60) (data.x + data.width - 10) (data.y + 60)
+            |> set_id ("booth-" <> item.id)
+        , label (item.x + 10) (item.y + 20) 10 item.id
+        , label (item.x + 10) (item.y + 44) 12 item.name
+        , line (item.x + 10) (item.y + 60) (item.x + item.width - 10) (item.y + 60)
             |> set_stroke ink |> set_stroke_width 2
         ]
 

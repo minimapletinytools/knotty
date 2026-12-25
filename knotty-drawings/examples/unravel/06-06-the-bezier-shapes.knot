@@ -7,10 +7,10 @@
 --   range, and constants inside the callback are pinned. A scale handle reaches the shared size
 --   instead; see the Whips stories.
 -- wanted: edit 1 points [[95,50],[125,110],[65,110]]
-module Story exposing (..)
+module Story where
 
-import KnottyDrawings exposing (..)
-import Types exposing (..)
+import KnottyDrawings
+import Types
 
 random :: Int -> Float
 random seed =

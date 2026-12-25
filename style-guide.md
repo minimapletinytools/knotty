@@ -10,7 +10,7 @@ rules should be fixed, not kept for compatibility.
 
 ## Follow Haskell first
 
-- Functions and values are `camelCase`. Types, constructors, interfaces and
+- Functions and values are `camelCase`. Types, constructors, classes and
   modules are `PascalCase`.
 - Prefer the name Haskell already uses. `String` follows `Data.Text`; `Map`
   follows `Data.Map`.
@@ -18,12 +18,8 @@ rules should be fixed, not kept for compatibility.
 
 | Knot | Haskell | Why |
 | --- | --- | --- |
-| `map` | `fmap` | One name for mapping over any functor |
-| `empty` | `mempty` | Shorter, same meaning |
-| `Result e a`, `Ok`, `Err` | `Either e a`, `Right`, `Left` | Says which side is the failure |
 | `List a` | `[a]` | Types are always written as applications |
-| `\|>` and `\|>>` | `&` and `>>>` | Pipe and forward composition; there is no `.` or `$` |
-| `interface` | `class` | |
+| `\|>` and `\|>>` | `&` and `>>>` | Pipe and forward composition, beside `$` and `.` |
 
 `>>` is the monadic "then", as in Haskell.
 
@@ -35,8 +31,8 @@ does.
 | The rule is for | Its name | Examples |
 | --- | --- | --- |
 | A named function | 🧶 plus the function's name, in the same casing | `🧶not`, `🧶fst`, `🧶growMap`, `🧶set_fill` |
-| An operator or interface method on one type | 🧶 plus the method's word and the type, as GHC names its specialised functions | `🧶plusFloat`, `🧶timesFloat`, `🧶negateFloat`, `🧶appendList`, `🧶mapList` |
-| A method shared by several instances | The same, with the interface in place of the type | `🧶plusIntegral`, `🧶timesIntegral` |
+| An operator or class method on one type | 🧶 plus the method's word and the type, as GHC names its specialised functions | `🧶plusFloat`, `🧶timesFloat`, `🧶negateFloat`, `🧶appendList`, `🧶mapList` |
+| A method shared by several instances | The same, with the class in place of the type | `🧶plusIntegral`, `🧶timesIntegral` |
 | A variant that takes the callback's rule as an argument | The rule's name plus `With` | `🧶mapWith`, `🧶concatMapListWith` |
 
 - One rule may serve several functions when they are the same operation:
@@ -53,7 +49,7 @@ does.
   It never takes a feed. With one input there is nowhere else to send a
   request, so a pin tells it nothing.
 - A rule with several inputs takes a tuple of plain values, or a tuple of
-  feeds (`{ value, pinned }`) when it wants to send its request away from an
+  `Feed`s when it wants to send its request away from an
   input that is pinned. Use feeds only when the rule reads `pinned`.
 - The same holds for the `unravel` field of a callback's `Unraveller`.
 
@@ -80,8 +76,8 @@ constructors are what to do next.
 These are two different things, and the names keep them apart.
 
 - A **constriction** is a type that describes which values are acceptable. It
-  has an instance of the `Constriction` interface. Name these types
-  `...Constriction`: `ListConstriction`, `NodeConstriction`,
+  has an instance of the `Constriction` class. Name these types
+  `...Constriction`: `SimpleListConstriction`, `NodeConstriction`,
   `RectConstriction`, `FieldConstriction`.
 - A **request** is a role, not a type: a constriction value travelling
   backwards through the program as a demand. Use "request" for values:
@@ -101,15 +97,16 @@ A module that holds a library's constriction types is named `Constrictions`.
 is no current value to adjust.
 
 - Built-in types have defaults: zero, `False`, `""`, `[]`, `Nothing`.
-- Records, tuples and unit take theirs from their parts.
-- Any other type declares `instance Default`. There is no derived default, so
-  the author of a sum type picks the constructor.
+- Tuples and unit take theirs from their parts.
+- A record derives its from its fields with `deriving (Default)`.
+- Any other type declares `instance Default`. A sum type has no derived
+  default, so its author picks the constructor.
 
 ## Words to avoid
 
 | Don't write | Write | Note |
 | --- | --- | --- |
-| constraint | constriction | For the unravel idea. The type checker's own "constraint", meaning an interface requirement such as `Eq a =>`, is a different thing and keeps its name. |
+| constraint | constriction | For the unravel idea. The type checker's own "constraint", meaning a class requirement such as `Eq a =>`, is a different thing and keeps its name. |
 | `...Back`, `back` | 🧶 for a rule, `rule` for a rule passed as an argument, `...Unravel` for a module | |
 | `...Request` as a type name | `...Constriction` | "Request" is for values |
 | seed | default | For the starting value of something being created |
@@ -165,8 +162,4 @@ and their anchors for where it appears (`OnNode`, `OnNodes`).
 - **Variants of one function with a different unravel.** `growMap` is the only
   one. A scheme is needed before there are more: a prefix (`growMap`) or a
   suffix (`mapGrowing`).
-- **`Map` against `Data.Map`.** `get`, `remove`, `isEmpty` and `values` differ
-  from `lookup`, `delete`, `null` and `elems`, and the balancing internals are
-  exported.
-- **One `Feed` alias.** `{ value : a, pinned : Maybe a }` is written out in
-  full in the Prelude and aliased as `Feed` elsewhere.
+- **`Map`'s exports.** The balancing internals are exported.

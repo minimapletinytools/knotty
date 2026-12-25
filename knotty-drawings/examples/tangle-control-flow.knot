@@ -1,7 +1,7 @@
-module ControlFlow exposing (..)
+module ControlFlow where
 
-import KnottyDrawings exposing (..)
-import Types exposing (..)
+import KnottyDrawings
+import Types
 
 teal = rgb 33 137 132
 coral = rgb 226 104 77
@@ -26,7 +26,7 @@ signal level =
 signals = [signal 28, signal 88]
 signal_preview = svg 120 80 signals
 
-type Stamp = Disc Float | Tile Float Float
+data Stamp = Disc Float | Tile Float Float
 
 stamp :: Float -> Stamp -> Node
 stamp x shape =

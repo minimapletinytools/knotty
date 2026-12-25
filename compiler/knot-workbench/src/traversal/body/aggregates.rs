@@ -18,79 +18,10 @@ impl Compiler<'_, '_> {
         Ok(format!("do\n  translated <- ({expression}) {} request\n  (candidate, guard) <- {} input current translated\n  pure (candidate, \\value -> guard value && fits request ({forward} value))", self.state(forward), child.unravel))
     }
     pub(super) fn state(&self, forward: &str) -> String {
-        format!(
-            "{{ value = {forward} {}, pinned = ({}) }}",
-            self.current_value(),
-            self.input_pin(forward)
+        records::feed(
+            &format!("{forward} {}", self.current_value()),
+            &self.input_pin(forward),
         )
-    }
-    pub(super) fn product(
-        &mut self,
-        site: &Site,
-        request: &Ty,
-        forward: &str,
-    ) -> Result<String, EditError> {
-        if let Some((children, rule, input)) = self.walker.default_product_rule(site, request)? {
-            return self.unravel_apply(&rule, children, input, forward);
-        }
-        let value = site.ty.as_ref().unwrap();
-        let (policy, fields) = self.walker.product_policy(value, request)?;
-        let policy =
-            policy.map(|expression| (expression, policy_type(value, request, fields.clone())));
-        let (children, requests, binding, references) = match (&site.expr.node, value, fields) {
-            (CExpr::Tuple(expressions), Ty::Tuple(types), Ty::Tuple(requests)) => {
-                let children = expressions
-                    .iter()
-                    .zip(types)
-                    .map(|(e, t)| Site {
-                        ty: Some(t.clone()),
-                        ..site.child(e)
-                    })
-                    .collect::<Vec<_>>();
-                let names = (0..children.len())
-                    .map(|i| format!("part{i}"))
-                    .collect::<Vec<_>>();
-                (children, requests, group(&names), names)
-            }
-            (
-                CExpr::Record(_) | CExpr::RecordUpdate(_, _),
-                Ty::Record(types),
-                Ty::Record(requests),
-            ) => {
-                let children = types
-                    .iter()
-                    .map(|(name, ty)| {
-                        let mut child = match &site.expr.node {
-                            CExpr::Record(fields) => {
-                                site.child(&fields.iter().find(|(n, _)| n == name).unwrap().1)
-                            }
-                            CExpr::RecordUpdate(base, fields) => fields
-                                .iter()
-                                .find(|(n, _)| n == name)
-                                .map(|(_, e)| site.child(e))
-                                .unwrap_or_else(|| {
-                                    site.child(base).projected(
-                                        ProjectionKind::Field(name.clone()),
-                                        Some(ty.clone()),
-                                    )
-                                }),
-                            _ => unreachable!(),
-                        };
-                        child.ty = Some(ty.clone());
-                        child
-                    })
-                    .collect::<Vec<_>>();
-                let refs = types.keys().map(|n| format!("parts.{n}")).collect();
-                (
-                    children,
-                    requests.into_values().collect(),
-                    "parts".into(),
-                    refs,
-                )
-            }
-            _ => return unsupported("generated product request shape mismatch"),
-        };
-        self.fields(children, requests, &binding, references, policy, forward)
     }
     pub(super) fn constructed(
         &mut self,
@@ -112,6 +43,11 @@ impl Compiler<'_, '_> {
                     input.clone(),
                 ),
             )?;
+            return self.unravel_apply(&rule, children, input, forward);
+        }
+        if let Some((rule, input)) =
+            self.walker.select_record_rule(site, &children, request)?
+        {
             return self.unravel_apply(&rule, children, input, forward);
         }
         let value = site.ty.as_ref().unwrap();
@@ -142,53 +78,31 @@ impl Compiler<'_, '_> {
             .ok_or(EditError::RuleFailed)?;
         self.unravel_apply(&rule, children, input, forward)
     }
-    #[allow(clippy::too_many_arguments)]
-    fn fields(
+    /// Unravel a `ListConstriction` request at a list literal or `head : tail`
+    /// in generated callback code. That code keeps a list's shape: it takes a
+    /// request that converts to a positional one, and fails for one that
+    /// rearranges the list. A call is given the request as it is.
+    pub(super) fn list_request(
         &mut self,
-        children: Vec<Site>,
-        requests: Vec<Ty>,
-        binding: &str,
-        references: Vec<String>,
-        policy: Option<(String, Ty)>,
-        forward: &str,
-    ) -> Result<String, EditError> {
-        if children.len() != requests.len() || children.len() != references.len() {
-            return Err(EditError::Internal("generated field request arity".into()));
-        }
-        let proposal = if let Some((policy, ty)) = policy {
-            self.walker.pin_typed_policy_expression(&policy, &ty)?;
-            format!("({policy}) {} request", self.state(forward))
-        } else {
-            "Just request".into()
-        };
-        let mut nodes = Vec::new();
-        for (child, request) in children.into_iter().zip(requests) {
-            nodes.push(self.emit(child, &request)?);
-        }
-        let mut body = format!("do\n  {binding} <- {proposal}\n");
-        for (i, (child, request)) in nodes.iter().zip(references).enumerate() {
-            let previous = if i == 0 {
-                "current".into()
-            } else {
-                format!("candidate{}", i - 1)
-            };
-            body.push_str(&format!(
-                "  (candidate{i}, guard{i}) <- {} input {previous} ({request})\n",
-                child.unravel
-            ));
-        }
-        let candidate = if nodes.is_empty() {
-            "current".into()
-        } else {
-            format!("candidate{}", nodes.len() - 1)
-        };
-        let guards = (0..nodes.len())
-            .map(|i| format!("guard{i} value && "))
-            .collect::<String>();
-        body.push_str(&format!(
-            "  pure ({candidate}, \\value -> {guards}fits request ({forward} value))"
-        ));
-        Ok(body)
+        site: Site,
+        request: &Ty,
+        element: &Ty,
+    ) -> Result<Node, EditError> {
+        let simple = Ty::Named("SimpleListConstriction".into(), vec![element.clone()]);
+        let child = self.emit(site, &simple)?;
+        let name = format!("{}Positional", child.unravel);
+        let result = Ty::Tuple(vec![
+            self.input.clone(),
+            Ty::Function(
+                Box::new(self.input.clone()),
+                Box::new(Ty::Named("Bool".into(), vec![])),
+            ),
+        ]);
+        self.declarations.push_str(&format!("{name} :: {} -> {} -> {} -> {}\n{name} input current request = case Prelude.makeSimpleListConstrictionFromListConstriction ({} {}) request of\n  Nothing -> Nothing\n  Just simple -> {} input current simple\n", Ty::feed(&self.input).source(), self.input.source(), request.source(), optional(result).source(), child.forward, self.current_value(), child.unravel));
+        Ok(Node {
+            unravel: name,
+            ..child
+        })
     }
     pub(super) fn field(&mut self, site: Site, request: &Ty) -> Result<Node, EditError> {
         if let Some(inner) = field_requests::payload(request) {
@@ -201,7 +115,7 @@ impl Compiler<'_, '_> {
                     Box::new(Ty::Named("Bool".into(), vec![])),
                 ),
             ]);
-            self.declarations.push_str(&format!("{name} :: {} -> {} -> {} -> {}\n{name} input current request = case request of\n  NoRequest -> Just (current, \\_ -> True)\n  RequestField constraint -> {} input current constraint\n", candidates::feed_type(&self.input).source(), self.input.source(), request.source(), optional(result).source(), child.unravel));
+            self.declarations.push_str(&format!("{name} :: {} -> {} -> {} -> {}\n{name} input current request = case request of\n  NoRequest -> Just (current, \\_ -> True)\n  RequestField constraint -> {} input current constraint\n", Ty::feed(&self.input).source(), self.input.source(), request.source(), optional(result).source(), child.unravel));
             return Ok(Node {
                 unravel: name,
                 ..child
@@ -209,14 +123,4 @@ impl Compiler<'_, '_> {
         }
         self.emit(site, request)
     }
-}
-
-fn policy_type(value: &Ty, request: &Ty, fields: Ty) -> Ty {
-    Ty::Function(
-        Box::new(candidates::feed_type(value)),
-        Box::new(Ty::Function(
-            Box::new(request.clone()),
-            Box::new(optional(fields)),
-        )),
-    )
 }

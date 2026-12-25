@@ -1,7 +1,7 @@
 //! Pattern grammar: wildcards/named holes, `Int`/`String` literals (no `Float` —
 //! forbidden, unsound equality, matches Elm), constructors (including `True`/
 //! `False` as 0-arity ctors), tuples, `()`, `[]`/`:` for lists, `{ x, y }`
-//! shorthand-only record destructuring, and `as` aliases. No pattern guards —
+//! shorthand-only record destructuring, and as-patterns (`name@pattern`). No pattern guards —
 //! enforced simply by not existing as a grammar production (in the
 //! `case`-arm grammar in M4).
 
@@ -12,9 +12,8 @@ use crate::span::{Cursor, Span, Spanned};
 use crate::state::ParseState;
 
 impl<'a> ParseState<'a> {
-    /// A full pattern: `as`-aliasing and cons chains resolve here; anything
-    /// tighter (constructor application, tuples, literals, ...) is `pattern_as`
-    /// and below.
+    /// A full pattern: cons chains resolve here; anything tighter (constructor
+    /// application, tuples, literals, ...) is `pattern_app` and below.
     pub fn pattern(&mut self) -> Result<Spanned<Pattern>, ParseError> {
         self.pattern_cons()
     }
@@ -23,7 +22,7 @@ impl<'a> ParseState<'a> {
     /// expression grammar (spec §7.4). Rejects `::` here the same way the
     /// operator table does (that's the type-signature token, never cons).
     fn pattern_cons(&mut self) -> Result<Spanned<Pattern>, ParseError> {
-        let head = self.pattern_as()?;
+        let head = self.pattern_app()?;
         self.skip_trivia()?;
         if self.peek() == Some(b':') && self.peek_at(1) != Some(b':') {
             self.bump();
@@ -38,22 +37,41 @@ impl<'a> ParseState<'a> {
         }
     }
 
-    /// A constructor application (or anything tighter) with an optional trailing
-    /// `as name`. Aliasing anything wider than one atom/application needs parens
-    /// — `(x : xs) as full`, never `x : xs as full` (which would alias just
-    /// `xs`), since `as` binds at this level, one below cons.
-    fn pattern_as(&mut self) -> Result<Spanned<Pattern>, ParseError> {
-        let pat = self.pattern_app()?;
-        self.skip_trivia()?;
-        if self.peek_keyword("as") {
-            self.expect_keyword("as")?;
-            self.skip_trivia()?;
-            let name = self.lower_ident()?.node;
-            let span = Span::new(pat.span.start, self.pos.offset);
-            Ok(Spanned::new(span, Pattern::As(Box::new(pat), name)))
-        } else {
-            Ok(pat)
+    /// `name@pattern`, with the cursor on the `@` right after `name`. The
+    /// pattern is a single atom: `all@(x : xs)`, but `x@Nothing`.
+    fn pattern_as(&mut self, name: Spanned<String>) -> Result<Spanned<Pattern>, ParseError> {
+        self.bump(); // '@'
+        if self.peek().is_none_or(|b| b.is_ascii_whitespace()) {
+            return Err(ParseError::new(
+                ErrorKind::Custom(format!(
+                    "an as-pattern has no spaces around its `@`: `{}@pattern`",
+                    name.node
+                )),
+                Span::new(name.span.start, self.pos.offset),
+            )
+            .fatal());
         }
+        let pattern = self.pattern_atom()?;
+        Ok(Spanned::new(
+            Span::new(name.span.start, pattern.span.end),
+            Pattern::As(Box::new(pattern), name.node),
+        ))
+    }
+
+    /// Fails with the current spelling at `pattern as name`. Call it after a
+    /// complete pattern, where an identifier cannot follow. The error is not
+    /// fatal: a `do` statement that isn't a bind is parsed again as an
+    /// expression, where `x as` is an application.
+    pub(crate) fn reject_as_keyword(&self) -> Result<(), ParseError> {
+        if !self.peek_keyword("as") {
+            return Ok(());
+        }
+        Err(ParseError::new(
+            ErrorKind::Custom(
+                "an as-pattern is written `name@pattern`, not `pattern as name`".to_string(),
+            ),
+            Span::new(self.pos.offset, self.pos.offset + 2),
+        ))
     }
 
     /// A bare constructor greedily applied to trailing atoms (`Circle r`,
@@ -110,7 +128,13 @@ impl<'a> ParseState<'a> {
             }
             Some(b'(') => self.pattern_paren_tuple_or_unit(),
             Some(b'[') => self.pattern_nil(),
-            Some(b'{') => self.pattern_record(),
+            Some(b'{') => Err(ParseError::new(
+                ErrorKind::Custom(
+                    "a record pattern names its constructor: write `Point { x, y }`".to_string(),
+                ),
+                Span::new(start.offset, start.offset + 1),
+            )
+            .fatal()),
             Some(b'"') => {
                 let lit = self.string_literal()?;
                 Ok(Spanned::new(
@@ -130,6 +154,12 @@ impl<'a> ParseState<'a> {
             Some(b) if b.is_ascii_digit() => self.pattern_number_literal(start, false),
             Some(b) if b.is_ascii_uppercase() => {
                 let name = self.qualified_upper_start()?;
+                let checkpoint = self.clone();
+                self.skip_trivia()?;
+                if self.peek() == Some(b'{') && self.continues_layout() {
+                    return self.pattern_record(name);
+                }
+                *self = checkpoint;
                 Ok(Spanned::new(
                     name.span,
                     Pattern::Ctor(name.node, Vec::new()),
@@ -137,6 +167,9 @@ impl<'a> ParseState<'a> {
             }
             _ if self.starts_value_ident() => {
                 let name = self.lower_ident()?;
+                if self.peek() == Some(b'@') {
+                    return self.pattern_as(name);
+                }
                 Ok(Spanned::new(name.span, Pattern::Var(name.node)))
             }
             _ => Err(ParseError::new(
@@ -186,6 +219,7 @@ impl<'a> ParseState<'a> {
         }
         let first = self.pattern()?;
         self.skip_trivia()?;
+        self.reject_as_keyword()?;
         if self.peek() == Some(b',') {
             let mut elements = vec![first];
             while self.peek() == Some(b',') {
@@ -235,14 +269,10 @@ impl<'a> ParseState<'a> {
         Ok(Spanned::new(Span::new(start, end), list.node))
     }
 
-    /// `{ x, y }` — Elm's own shorthand-only record destructuring (spec
-    /// §8.1): a comma-separated list of field names, each binding to that
-    /// field's own value. No renaming (`{ x = a }`) and no nested pattern on
-    /// a field's own value -- neither is a grammar production here, matching
-    /// Elm exactly. `{}` is accepted trivially (matches any record, binds
-    /// nothing), symmetric with `()` above.
-    fn pattern_record(&mut self) -> Result<Spanned<Pattern>, ParseError> {
-        let start = self.pos;
+    /// The braces of `Point { x, y }`, with the cursor on the `{`: a
+    /// comma-separated list of field names, each binding that field's value
+    /// (spec §8.1). `Point {}` binds nothing.
+    fn pattern_record(&mut self, ctor: Spanned<String>) -> Result<Spanned<Pattern>, ParseError> {
         self.bump(); // '{'
         self.skip_trivia()?;
         let mut fields = Vec::new();
@@ -258,8 +288,8 @@ impl<'a> ParseState<'a> {
         }
         self.expect_byte(b'}')?;
         Ok(Spanned::new(
-            Span::new(start.offset, self.pos.offset),
-            Pattern::Record(fields),
+            Span::new(ctor.span.start, self.pos.offset),
+            Pattern::Record(ctor.node, fields),
         ))
     }
 }
@@ -295,7 +325,7 @@ mod tests {
 
     #[test]
     fn pattern_spans_include_their_delimiters() {
-        for source in ["[]", "[ x, y ]", "(x : _) as whole", "[x] : rest"] {
+        for source in ["[]", "[ x, y ]", "whole@(x : _)", "[x] : rest"] {
             let pattern = ParseState::new(source).pattern().unwrap();
             assert_eq!(pattern.span, Span::new(0, source.len() as u32), "{source}");
         }
@@ -443,8 +473,8 @@ mod tests {
     }
 
     #[test]
-    fn as_alias_on_parenthesized_cons() {
-        let Pattern::As(inner, name) = pat("(x : rest) as full") else {
+    fn as_pattern_on_parenthesized_cons() {
+        let Pattern::As(inner, name) = pat("full@(x : rest)") else {
             panic!("expected As")
         };
         assert_eq!(name, "full");
@@ -452,26 +482,42 @@ mod tests {
     }
 
     #[test]
-    fn as_alias_without_parens_binds_to_the_tighter_pattern_only() {
-        // "x : xs as full" -- `as` binds at the level below cons, so this aliases
-        // just `xs`, not the whole cons pattern (matching the spec's rationale for
-        // why the parenthesized form exists at all).
-        let Pattern::Cons(head, tail) = pat("x : xs as full") else {
+    fn as_pattern_takes_one_atom() {
+        let Pattern::Cons(head, tail) = pat("x : all@xs") else {
             panic!("expected top-level Cons")
         };
         assert_eq!(head.node, Pattern::Var("x".to_string()));
-        let Pattern::As(aliased, name) = tail.node else {
-            panic!("expected As on the tail")
-        };
-        assert_eq!(name, "full");
-        assert_eq!(aliased.node, Pattern::Var("xs".to_string()));
+        assert!(matches!(tail.node, Pattern::As(_, ref n) if n == "all"));
+        assert!(matches!(pat("Pair a@(Just _) b@Nothing"), Pattern::Ctor(_, args) if args.len() == 2));
+        assert!(matches!(pat("a@b@(x, _)"), Pattern::As(..)));
+        let mut s = ParseState::new("m@Just x");
+        assert!(matches!(s.pattern().unwrap().node, Pattern::As(..)));
+        assert!(!s.is_eof());
+    }
+
+    #[test]
+    fn as_pattern_rejects_spaces_and_the_as_keyword() {
+        assert!(ParseState::new("x@ (Just y)").pattern().unwrap_err().fatal);
+        for src in ["x @(Just y)", "(x : _) as all"] {
+            let mut s = ParseState::new(src);
+            assert!(s.pattern().is_err() || !s.is_eof(), "{src}");
+        }
+        let error = ParseState::new("((x : _) as all)").pattern().unwrap_err();
+        assert!(format!("{:?}", error.kind).contains("name@pattern"));
+    }
+
+    #[test]
+    fn as_is_an_ordinary_variable() {
+        assert_eq!(pat("as"), Pattern::Var("as".to_string()));
+        assert!(matches!(pat("Pair as b"), Pattern::Ctor(_, args) if args.len() == 2));
     }
 
     #[test]
     fn record_shorthand_pattern() {
-        let Pattern::Record(fields) = pat("{ x, y }") else {
+        let Pattern::Record(ctor, fields) = pat("Point { x, y }") else {
             panic!("expected Record")
         };
+        assert_eq!(ctor, "Point");
         assert_eq!(
             fields.iter().map(|f| f.node.clone()).collect::<Vec<_>>(),
             vec!["x".to_string(), "y".to_string()]
@@ -479,25 +525,33 @@ mod tests {
     }
 
     #[test]
-    fn record_shorthand_pattern_single_field() {
-        let Pattern::Record(fields) = pat("{ x }") else {
-            panic!("expected Record")
-        };
-        assert_eq!(fields.len(), 1);
-        assert_eq!(fields[0].node, "x");
-    }
-
-    #[test]
     fn empty_record_pattern() {
-        assert_eq!(pat("{}"), Pattern::Record(Vec::new()));
+        assert_eq!(pat("Point {}"), Pattern::Record("Point".to_string(), Vec::new()));
     }
 
     #[test]
-    fn record_pattern_as_alias() {
-        let Pattern::As(inner, name) = pat("{ x, y } as full") else {
+    fn record_as_pattern() {
+        let Pattern::As(inner, name) = pat("full@(Point { x, y })") else {
             panic!("expected As")
         };
         assert_eq!(name, "full");
-        assert!(matches!(inner.node, Pattern::Record(_)));
+        assert!(matches!(inner.node, Pattern::Record(..)));
+    }
+
+    #[test]
+    fn record_pattern_is_a_constructor_argument() {
+        let Pattern::Ctor(name, args) = pat("Just Point { x }") else {
+            panic!("expected Ctor")
+        };
+        assert_eq!(name, "Just");
+        assert!(matches!(args[0].node, Pattern::Record(..)));
+    }
+
+    #[test]
+    fn record_pattern_needs_its_constructor_and_plain_names() {
+        for src in ["{ x, y }", "Point { x = a }", "Point { .. }"] {
+            let mut s = ParseState::new(src);
+            assert!(s.pattern().is_err(), "{src}");
+        }
     }
 }

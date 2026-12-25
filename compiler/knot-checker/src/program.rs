@@ -154,6 +154,22 @@ pub struct TypedInstance {
     /// declaration order. These use this instance's context parameters.
     /// Explicit instances have no generated field evidence.
     pub derived_fields: Vec<Vec<DictExpr>>,
+    /// Set for a `Constriction` instance between two records that leaves
+    /// out `fits` (spec §10.7).
+    pub fieldwise: Option<Fieldwise>,
+}
+
+/// What the generated methods of a fieldwise `Constriction` instance need.
+#[derive(Debug)]
+pub struct Fieldwise {
+    /// The request record's constructor and field count.
+    pub request: (GlobalName, usize),
+    /// The value record's constructor.
+    pub value: GlobalName,
+    /// One entry per field of the value record, in declaration order: the
+    /// position of the same field in the request record, and the
+    /// `Constriction` dictionary for the two field types.
+    pub fields: Vec<(usize, DictExpr)>,
 }
 
 #[derive(Debug)]
@@ -176,6 +192,8 @@ pub struct TypedProgram {
     /// exports remain in their CheckedInterface, not this consumer's type arena.
     pub schemes: SchemeEnv,
     pub instances_table: std::sync::Arc<InstanceTable>,
+    /// Every record this module can see.
+    pub records: crate::record::RecordTable,
     pub definitions: Vec<Definition>,
     pub instances: Vec<TypedInstance>,
     pub defaults: Vec<DefaultMethod>,
@@ -357,7 +375,7 @@ impl Exporter<'_> {
                 scope.insert(name.clone(), id);
                 ids.push(id);
             }
-            TPattern::Record(fields) => {
+            TPattern::Record(_, fields) => {
                 for (name, ty) in fields {
                     let id = self.binding(name, pattern.span, Scheme::monomorphic(*ty), None);
                     scope.insert(name.clone(), id);
@@ -377,6 +395,32 @@ impl Exporter<'_> {
         }
         self.pattern_bindings.insert(pattern.id, ids.clone());
         ids
+    }
+
+    /// Field evidence for a fieldwise `Constriction` instance on `target`.
+    fn fieldwise(
+        &mut self,
+        records: &crate::record::RecordTable,
+        target: TypeVarId,
+        active: &[DictionaryParameter],
+        span: Span,
+    ) -> Option<Fieldwise> {
+        let Some(Structure::Predicate(args)) = self.sub.head_normal(target) else {
+            return None;
+        };
+        let (request, request_types) = records.fields_of(self.sub, args[0])?;
+        let (value, value_types) = records.fields_of(self.sub, args[1])?;
+        let mut fields = Vec::with_capacity(value_types.len());
+        for (name, value_type) in value.field_names().zip(value_types) {
+            let index = request.index(name)?;
+            let pair = crate::predicate::pack(self.sub, vec![request_types[index], value_type]);
+            fields.push((index, self.proof("Constriction", pair, active, span)?));
+        }
+        Some(Fieldwise {
+            request: (global(self.module, &request.ctor)?, request_types.len()),
+            value: global(self.module, &value.ctor)?,
+            fields,
+        })
     }
 
     fn proof(
@@ -620,6 +664,10 @@ impl Exporter<'_> {
                 self.expr(l, scope, active);
                 self.expr(rr, scope, active);
             }
+            TExpr::Section(_, r, x, key) => {
+                self.reference(site, r, *key, scope, active, expr.span);
+                self.expr(x, scope, active);
+            }
             TExpr::Negate(x, key) => {
                 self.reference(
                     site,
@@ -680,7 +728,7 @@ impl Exporter<'_> {
                     self.expr(item, scope, active);
                 }
             }
-            TExpr::Record(fields) => {
+            TExpr::Record(_, fields) => {
                 for (_, value) in fields {
                     self.expr(value, scope, active);
                 }
@@ -725,6 +773,7 @@ pub(crate) fn export(
         mut sub,
         env,
         table,
+        records,
         output,
         solved,
         mut report,
@@ -812,6 +861,16 @@ pub(crate) fn export(
                 .map(|e| (iface.clone(), e))
             })
             .collect();
+        let fieldwise = if crate::interface::fieldwise::applies(inst) {
+            ex.fieldwise(
+                &records,
+                retained.target,
+                &context,
+                module.decls[declaration].span,
+            )
+        } else {
+            None
+        };
         let methods = retained
             .methods
             .into_iter()
@@ -828,12 +887,13 @@ pub(crate) fn export(
             methods,
             derived: false,
             derived_fields: Vec::new(),
+            fieldwise,
         });
     }
     // Deriving has no source method bodies, but does have finalized context
     // parameters and superclass proofs, just like declared dictionaries.
     for (declaration, d) in module.decls.iter().enumerate() {
-        let CDecl::TypeDecl(name, params, variants, deriving) = &d.node else {
+        let CDecl::TypeDecl(name, params, variants, deriving, _) = &d.node else {
             continue;
         };
         for interface in deriving {
@@ -890,6 +950,7 @@ pub(crate) fn export(
                 methods: Vec::new(),
                 derived: true,
                 derived_fields,
+                fieldwise: None,
             });
         }
     }
@@ -927,6 +988,7 @@ pub(crate) fn export(
         substitution: sub,
         schemes: env,
         instances_table: table,
+        records,
         definitions,
         instances,
         defaults,

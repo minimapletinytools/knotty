@@ -4,10 +4,10 @@
 -- try: Drag the handle outward. The dashed box is what the drag asks for. The dot grows by less,
 --   because part of its radius does not depend on the scale.
 -- check: whip 0 0 2
-module Story exposing (..)
+module Story where
 
-import KnottyDrawings exposing (..)
-import Types exposing (..)
+import KnottyDrawings
+import Types
 
 @whip(OnNodes dots (ScaleHandle "Dot scale"))
 scale :: Float

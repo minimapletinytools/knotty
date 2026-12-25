@@ -199,16 +199,17 @@ mod tests {
     fn builtin_values_have_their_declared_types() {
         assert_eq!(type_of("f = compare\n", "f"), "Ord a => a -> a -> Ordering");
         assert_eq!(
-            type_of("f = map\n", "f"),
+            type_of("f = fmap\n", "f"),
             "Functor c => (a -> b) -> c a -> c b"
         );
+        assert_eq!(type_of("f = map\n", "f"), "(a -> b) -> List a -> List b");
         assert_eq!(
             type_of("f = traverse\n", "f"),
             "(Applicative b, Traversable d) => (a -> b c) -> d a -> b (d c)"
         );
         assert_eq!(type_of("f = Just\n", "f"), "a -> Maybe a");
         assert_eq!(
-            type_of("f = Map.get\n", "f"),
+            type_of("f = Map.lookup\n", "f"),
             "Ord a => a -> Map.Map a b -> Maybe b"
         );
     }
@@ -220,6 +221,14 @@ mod tests {
         assert_eq!(type_of("f x xs = x : xs\n", "f"), "a -> List a -> List a");
         assert_eq!(type_of("f = (<>)\n", "f"), "Semigroup a => a -> a -> a");
         assert_eq!(type_of("f x = -x\n", "f"), "Num a => a -> a");
+        assert_eq!(type_of("f = (- 2)\n", "f"), "Int");
+        assert_eq!(type_of("f x = (x -)\n", "f"), "Num a => a -> a -> a");
+        assert_eq!(type_of("f = (<> \"!\")\n", "f"), "String -> String");
+        assert_eq!(type_of("f = (\"!\" :)\n", "f"), "List String -> List String");
+        assert_eq!(type_of("f x = (!! x)\n", "f"), "Int -> List a -> a");
+        assert_eq!(type_of("f x = (`elem` [x])\n", "f"), "Eq a => a -> a -> Bool");
+        assert_eq!(type_of("f g h = g . h\n", "f"), "(a -> b) -> (c -> a) -> c -> b");
+        assert_eq!(type_of("f g x = g $ x\n", "f"), "(a -> b) -> a -> b");
         assert_eq!(type_of("f g x = x |> g\n", "f"), "(a -> b) -> a -> b");
     }
 
@@ -227,8 +236,9 @@ mod tests {
     fn builtin_instances_resolve() {
         assert_eq!(type_of("f = compare LT GT == EQ\n", "f"), "Bool");
         assert_eq!(type_of("f = \"a\" <> \"b\"\n", "f"), "String");
-        assert_eq!(type_of("f = [1] <> empty\n", "f"), "List Int");
+        assert_eq!(type_of("f = [1] <> mempty\n", "f"), "List Int");
         assert_eq!(type_of("f = show (Just [1.5])\n", "f"), "String");
+        assert_eq!(type_of("f = map\n", "f"), "(a -> b) -> List a -> List b");
         assert_eq!(
             type_of("f = traverse (\\x -> Just x) [1]\n", "f"),
             "Maybe (List Int)"
@@ -241,7 +251,7 @@ mod tests {
         // `1.5` is `Fractional a`, `mod` needs `Integral a`, and no default
         // fits both: ambiguous, as in Haskell.
         rejects("f = mod 1.5 2.0\n", "AmbiguousConstraint");
-        rejects("f = map (\\x -> x) 5\n", "NoInstance");
+        rejects("f = fmap (\\x -> x) 5\n", "NoInstance");
         rejects("f = \"a\" + \"b\"\n", "NoInstance");
     }
 
@@ -249,10 +259,10 @@ mod tests {
     fn do_notation_works_over_two_parameter_types() {
         assert_eq!(
             type_of(
-                "f :: Result String Int\nf = do\n  x <- Ok 1\n  y <- Ok 2\n  pure (x + y)\n",
+                "f :: Either String Int\nf = do\n  x <- Right 1\n  y <- Right 2\n  pure (x + y)\n",
                 "f"
             ),
-            "Result String Int"
+            "Either String Int"
         );
     }
 }

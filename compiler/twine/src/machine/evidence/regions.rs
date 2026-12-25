@@ -112,17 +112,6 @@ impl Regions {
                             child(*expr)?;
                         }
                     }
-                    Kind::Record(fields) => {
-                        for (_, expr) in fields {
-                            child(*expr)?;
-                        }
-                    }
-                    Kind::RecordUpdate(value, fields) => {
-                        child(*value)?;
-                        for (_, expr) in fields {
-                            child(*expr)?;
-                        }
-                    }
                     Kind::Dict(fields) => {
                         for (_, expr) in fields {
                             child(*expr)?;
@@ -275,7 +264,7 @@ mod tests {
         }
     }
     fn program(kinds: Vec<Kind>) -> Program {
-        let parsed = knot_syntax::parse("module Test exposing (..)\nx = ()\n").unwrap();
+        let parsed = knot_syntax::parse("module Test where\nx = ()\n").unwrap();
         let canonical = knot_canonical::canonicalize_module(&parsed, None).unwrap();
         let checked = knot_checker::check::check_program(&canonical).unwrap();
         let source = knot_core::lower(&[checked]);

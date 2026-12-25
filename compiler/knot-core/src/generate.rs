@@ -2,33 +2,31 @@
 //! from the checker; neither this module nor Twine selects nominal instances.
 use crate::{lower::Lower, *};
 use knot_canonical::ast::CDecl;
-use knot_checker::program::TypedInstance;
+use knot_checker::program::{Fieldwise, TypedInstance};
 
 #[derive(Clone)]
 enum Product {
     Constructor(GlobalName, usize),
     Tuple(usize),
-    Record(Vec<String>),
+    /// A record's constructor and its field names in declaration order.
+    Record(GlobalName, Vec<String>),
     Unit,
 }
 impl Product {
     fn arity(&self) -> usize {
         match self {
             Self::Constructor(_, n) | Self::Tuple(n) => *n,
-            Self::Record(names) => names.len(),
+            Self::Record(_, names) => names.len(),
             Self::Unit => 0,
         }
     }
     fn pattern(&self, fields: &[LocalId]) -> Pattern {
         match self {
-            Self::Constructor(name, _) => Pattern::Ctor(
+            Self::Constructor(name, _) | Self::Record(name, _) => Pattern::Ctor(
                 name.clone(),
                 fields.iter().copied().map(Pattern::Bind).collect(),
             ),
             Self::Tuple(_) => Pattern::Tuple(fields.iter().copied().map(Pattern::Bind).collect()),
-            Self::Record(names) => {
-                Pattern::Record(names.iter().cloned().zip(fields.iter().copied()).collect())
-            }
             Self::Unit => Pattern::Lit(Literal::Unit),
         }
     }
@@ -73,14 +71,11 @@ impl Lower<'_> {
     }
     fn product_value(&mut self, product: &Product, fields: Vec<ExprId>, o: Origin) -> ExprId {
         match product {
-            Product::Constructor(name, n) => {
-                let ctor = self.add(o, Kind::Ctor(name.clone(), *n));
+            Product::Constructor(name, _) | Product::Record(name, _) => {
+                let ctor = self.add(o, Kind::Ctor(name.clone(), fields.len()));
                 self.app(o, ctor, fields)
             }
             Product::Tuple(_) => self.add(o, Kind::Tuple(fields)),
-            Product::Record(names) => {
-                self.add(o, Kind::Record(names.iter().cloned().zip(fields).collect()))
-            }
             Product::Unit => self.add(o, Kind::Lit(Literal::Unit)),
         }
     }
@@ -127,16 +122,18 @@ impl Lower<'_> {
         let (opening, closing, separator, child_precedence) = match product {
             Product::Constructor(name, _) => (name.name.as_str(), "", " ", 11),
             Product::Tuple(_) => ("(", ")", ",", 0),
-            Product::Record(names) if names.is_empty() => return self.text("{}", o),
-            Product::Record(_) => ("{", " }", ", ", 0),
+            Product::Record(name, names) if names.is_empty() => {
+                return self.text(name.name.as_str(), o)
+            }
+            Product::Record(name, _) => (name.name.as_str(), "}", ", ", 0),
             Product::Unit => return self.text("()", o),
         };
         let mut parts = vec![self.text(opening, o)];
         for (i, (dict, field)) in dicts.iter().zip(fields).enumerate() {
             match product {
                 Product::Constructor(..) => parts.push(self.text(" ", o)),
-                Product::Record(names) => parts.push(self.text(
-                    format!("{}{} = ", if i == 0 { " " } else { separator }, names[i]),
+                Product::Record(_, names) => parts.push(self.text(
+                    format!("{}{} = ", if i == 0 { " {" } else { separator }, names[i]),
                     o,
                 )),
                 _ if i > 0 => parts.push(self.text(separator, o)),
@@ -150,7 +147,7 @@ impl Lower<'_> {
             parts.push(self.text(closing, o));
         }
         let text = self.concat(parts, o);
-        if matches!(product, Product::Constructor(_, n) if *n > 0) {
+        if matches!(product, Product::Constructor(..) | Product::Record(..)) && product.arity() > 0 {
             // Share the body when adding parentheses, and do not evaluate its
             // fields merely to decide whether parentheses are required.
             let shared = self.fresh();
@@ -177,6 +174,70 @@ impl Lower<'_> {
             text
         }
     }
+    /// `\request -> case request of <from inputs> -> ..`, materializing
+    /// `sources` one after another with `dicts` into a `to`, or `Nothing`
+    /// at the first one that has no value.
+    fn materialize_fields(
+        &mut self,
+        from: &Product,
+        inputs: &[LocalId],
+        sources: &[LocalId],
+        to: &Product,
+        dicts: &[ExprId],
+        o: Origin,
+    ) -> ExprId {
+        let request = self.fresh();
+        let outputs = self.fresh_fields(to);
+        let fields = outputs.iter().map(|id| self.local_expr(*id, o)).collect();
+        let value = self.product_value(to, fields, o);
+        let just = self.add(o, Kind::Ctor(prelude("Just"), 1));
+        let mut body = self.app(o, just, vec![value]);
+        for ((dict, input), output) in dicts.iter().zip(sources).zip(&outputs).rev() {
+            let input = self.local_expr(*input, o);
+            let candidate = self.method(*dict, "Constriction", "materialize", vec![input], o);
+            let nothing = self.tag("Nothing", o);
+            body = self.add(
+                o,
+                Kind::Case(
+                    candidate,
+                    vec![
+                        (
+                            Pattern::Ctor(prelude("Just"), vec![Pattern::Bind(*output)]),
+                            body,
+                        ),
+                        (Pattern::Ctor(prelude("Nothing"), vec![]), nothing),
+                    ],
+                ),
+            );
+        }
+        let value = self.local_expr(request, o);
+        let body = self.add(o, Kind::Case(value, vec![(from.pattern(inputs), body)]));
+        self.lambdas(o, vec![request], body)
+    }
+    /// `fits` or `materialize` between two records, field by field in the
+    /// value record's declaration order.
+    pub(crate) fn fieldwise_method(&mut self, fieldwise: &Fieldwise, name: &str, o: Origin) -> ExprId {
+        let request = Product::Constructor(fieldwise.request.0.clone(), fieldwise.request.1);
+        let value = Product::Constructor(fieldwise.value.clone(), fieldwise.fields.len());
+        let inputs = self.fresh_fields(&request);
+        let sources: Vec<_> = fieldwise.fields.iter().map(|(i, _)| inputs[*i]).collect();
+        let dicts: Vec<_> = fieldwise
+            .fields
+            .iter()
+            .map(|(_, d)| self.dictionary(d, o))
+            .collect();
+        if name == "materialize" {
+            return self.materialize_fields(&request, &inputs, &sources, &value, &dicts, o);
+        }
+        let (x, y) = (self.fresh(), self.fresh());
+        let actual = self.fresh_fields(&value);
+        let fits = self.compare_fields("Constriction", &dicts, &sources, &actual, o);
+        let scrutinee = self.local_expr(y, o);
+        let inner = self.add(o, Kind::Case(scrutinee, vec![(value.pattern(&actual), fits)]));
+        let scrutinee = self.local_expr(x, o);
+        let body = self.add(o, Kind::Case(scrutinee, vec![(request.pattern(&inputs), inner)]));
+        self.lambdas(o, vec![x, y], body)
+    }
     /// Build required methods; the recursive dictionary installs defaults and
     /// superclasses separately. Products are in constructor declaration order.
     fn generated_method(
@@ -188,34 +249,8 @@ impl Lower<'_> {
     ) -> ExprId {
         if name == "materialize" {
             let product = &products[0];
-            let request = self.fresh();
             let inputs = self.fresh_fields(product);
-            let outputs = self.fresh_fields(product);
-            let fields = outputs.iter().map(|id| self.local_expr(*id, o)).collect();
-            let value = self.product_value(product, fields, o);
-            let just = self.add(o, Kind::Ctor(prelude("Just"), 1));
-            let mut body = self.app(o, just, vec![value]);
-            for ((dict, input), output) in dictionaries[0].iter().zip(&inputs).zip(&outputs).rev() {
-                let input = self.local_expr(*input, o);
-                let candidate = self.method(*dict, "Constriction", "materialize", vec![input], o);
-                let nothing = self.tag("Nothing", o);
-                body = self.add(
-                    o,
-                    Kind::Case(
-                        candidate,
-                        vec![
-                            (
-                                Pattern::Ctor(prelude("Just"), vec![Pattern::Bind(*output)]),
-                                body,
-                            ),
-                            (Pattern::Ctor(prelude("Nothing"), vec![]), nothing),
-                        ],
-                    ),
-                );
-            }
-            let value = self.local_expr(request, o);
-            let body = self.add(o, Kind::Case(value, vec![(product.pattern(&inputs), body)]));
-            return self.lambdas(o, vec![request], body);
+            return self.materialize_fields(product, &inputs, &inputs, product, &dictionaries[0], o);
         }
         if name == "default" {
             let fields = dictionaries[0]
@@ -224,10 +259,10 @@ impl Lower<'_> {
                 .collect();
             return self.product_value(&products[0], fields, o);
         }
-        if name == "empty" {
+        if name == "mempty" {
             let fields = dictionaries[0]
                 .iter()
-                .map(|d| self.method(*d, "Monoid", "empty", vec![], o))
+                .map(|d| self.method(*d, "Monoid", "mempty", vec![], o))
                 .collect();
             return self.product_value(&products[0], fields, o);
         }
@@ -307,20 +342,22 @@ impl Lower<'_> {
         name: &str,
         o: Origin,
     ) -> ExprId {
-        let CDecl::TypeDecl(_, _, variants, _) = &self.p.canonical.decls[instance.declaration].node
+        let CDecl::TypeDecl(_, _, variants, _, record) =
+            &self.p.canonical.decls[instance.declaration].node
         else {
             unreachable!()
         };
         let products: Vec<_> = variants
             .iter()
             .map(|(name, fields)| {
-                Product::Constructor(
-                    GlobalName {
-                        module: self.p.canonical.name.clone(),
-                        name: name.clone(),
-                    },
-                    fields.len(),
-                )
+                let name = GlobalName {
+                    module: self.p.canonical.name.clone(),
+                    name: name.clone(),
+                };
+                match record {
+                    Some(names) => Product::Record(name, names.clone()),
+                    None => Product::Constructor(name, fields.len()),
+                }
             })
             .collect();
         let dictionaries = instance
@@ -343,7 +380,6 @@ impl Lower<'_> {
         if !self.out.globals.contains_key(&key) {
             let product = match shape {
                 StructuralShape::Tuple(n) => Product::Tuple(*n),
-                StructuralShape::Record(names) => Product::Record(names.clone()),
                 StructuralShape::Unit => Product::Unit,
             };
             let params = self.fresh_fields(&product);

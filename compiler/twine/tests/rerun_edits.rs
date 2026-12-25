@@ -22,7 +22,7 @@ fn name(name: &str) -> GlobalName {
     }
 }
 fn build(source: &str) -> Arc<Program> {
-    let source = format!("module Test exposing (..)\n{source}");
+    let source = format!("module Test where\n{source}");
     let ast = knot_syntax::parse(&source).unwrap_or_else(|e| panic!("{e:?}\n{source}"));
     let canonical = knot_canonical::canonicalize_module(&ast, None)
         .unwrap_or_else(|e| panic!("{e:?}\n{source}"));
@@ -73,7 +73,7 @@ fn an_edited_instance_method_reaches_its_users_and_the_default_methods() {
     let src = |tag: &str, eq: &str, over: &str, wrap: &str| {
         format!(
             "
-type Colour = Red | Green
+data Colour = Red | Green
 instance Show Colour where
   show c = case c of
     Red -> \"{tag}\"
@@ -81,7 +81,7 @@ instance Show Colour where
 instance Eq Colour where
   (==) a b = {eq}
 {over}
-type Wrap = Wrap Int
+data Wrap = Wrap Int
 instance Show Wrap where
   show w = case w of
     Wrap n -> {wrap}
@@ -326,8 +326,8 @@ fn reordered_constructors_change_the_derived_order() {
     let src = |ty: &str, alias: &str, mk: &str, op: &str, label: &str| {
         format!(
             "
-type T = {ty} deriving (Eq, Ord, Show)
-type alias R = {{ {alias} }}
+data T = {ty} deriving (Eq, Ord, Show)
+data R = R {{ {alias} }}
 mk :: Int -> R
 mk n = {mk}
 infixl 6 (+++)
@@ -350,31 +350,31 @@ tip = putStrLn (show (map (\\t -> compare t (B 1)) ts) <> show (map describe ts)
         )
     };
     let v = vec![
-        src("A | B Int | C", "x : Int", "{ x = n }", "a + b", "!"),
-        src("C | B Int | A", "x : Int", "{ x = n }", "a + b", "!"),
+        src("A | B Int | C", "x :: Int", "R { x = n }", "a + b", "!"),
+        src("C | B Int | A", "x :: Int", "R { x = n }", "a + b", "!"),
         src(
             "C | B Int | A",
-            "x : Int, y : Int",
-            "{ x = n, y = 2 }",
+            "x :: Int, y :: Int",
+            "R { x = n, y = 2 }",
             "a + b",
             "!",
         ),
         src(
             "C | B Int | A",
-            "x : Int, y : Int",
-            "{ x = n, y = 2 }",
+            "x :: Int, y :: Int",
+            "R { x = n, y = 2 }",
             "a * b + 1",
             "!",
         ),
         src(
             "C | B Int | A",
-            "x : Int, y : Int",
-            "{ x = n, y = 2 }",
+            "x :: Int, y :: Int",
+            "R { x = n, y = 2 }",
             "a * b + 1",
             "\\\"q\\\"\\n",
         ),
-        src("A | B Int | C", "x : Int", "{ x = n +++ n }", "a + b", "!"),
-        src("A | C | B Int", "x : Int", "{ x = n +++ n }", "a + b", ""),
+        src("A | B Int | C", "x :: Int", "R { x = n +++ n }", "a + b", "!"),
+        src("A | C | B Int", "x :: Int", "R { x = n +++ n }", "a + b", ""),
     ];
     revisions(&v);
 }

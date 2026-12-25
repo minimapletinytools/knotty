@@ -59,7 +59,6 @@ pub(super) enum Frame {
     /// `root` is the cell of the scrutinee.
     Match { node: NodeId, env: Env, arm: u16, root: CellId },
     Select { node: NodeId },
-    RecordUpdate { node: NodeId, env: Env },
     /// The value is a field of the `Ratio` in `block`, which
     /// `primRationalToFloat` converts.
     Ratio { block: Block, node: NodeId },
@@ -434,7 +433,7 @@ impl Session {
                 arith1(prim, a)
             }
             Node::Select { base, site, .. } if nesting > 0 => {
-                let V::Record(layout, block) = self.quick_to(base, env, nesting - 1)? else {
+                let V::Dict(layout, block) = self.quick_to(base, env, nesting - 1)? else {
                     return None;
                 };
                 let (seen, index) = self.machine.sites[site as usize];
@@ -556,18 +555,11 @@ impl Session {
                 let block = self.delay_block(args, len, env);
                 Ok(Ctl::Ret(V::Tuple(block)))
             }
-            Node::Record { layout, args } => {
+            Node::Dict { layout, args } => {
                 let len = self.code.layouts[layout as usize].fields.len() as u32;
                 let block = self.delay_block(args, len, env);
-                Ok(Ctl::Ret(V::Record(layout, block)))
+                Ok(Ctl::Ret(V::Dict(layout, block)))
             }
-            Node::RecordUpdate { base, .. } => match self.quick(base, env) {
-                Some(base) => self.record_update(base, node, env),
-                None => {
-                    self.machine.stack.push(Frame::RecordUpdate { node, env });
-                    Ok(Ctl::Eval(base, env))
-                }
-            },
             Node::Let {
                 bindings,
                 len,
@@ -703,7 +695,6 @@ impl Session {
                 root,
             } => self.matching(node, env, arm, None, root),
             Frame::Select { node } => self.select(value, node),
-            Frame::RecordUpdate { node, env } => self.record_update(value, node, env),
             Frame::Ratio { block, node } => self.ratio_to_float(block, node),
             Frame::ConcatHead { tail, node } => {
                 self.concat_piece(value, node)?;
@@ -978,21 +969,6 @@ impl Session {
                 (args, len, self.heap.decimals[decimal as usize].fields)
             }
             (Pat::Tuple { args, len }, V::Tuple(fields)) => (args, len, fields),
-            (Pat::Record { fields, len }, V::Record(layout, block)) => {
-                let layout = &self.code.layouts[layout as usize];
-                if layout.dictionary {
-                    return Ok(Matched::No);
-                }
-                for index in fields..fields + len {
-                    let (field, slot) = self.code.pat_fields[index as usize];
-                    let Some(at) = layout.find(field) else {
-                        return Ok(Matched::No);
-                    };
-                    let cell = self.heap.field(block, at);
-                    self.heap.set_slot(env, slot, cell);
-                }
-                return Ok(Matched::Yes);
-            }
             _ => return Ok(Matched::No),
         };
         if self.heap.len(fields) != len {
@@ -1013,7 +989,7 @@ impl Session {
     /// the value of its base.
     fn select(&mut self, base: V, node: NodeId) -> Step {
         let found = match (self.code.nodes[node as usize], base) {
-            (Node::Select { field, site, .. }, V::Record(layout, block)) => {
+            (Node::Select { field, site, .. }, V::Dict(layout, block)) => {
                 let (seen, index) = self.machine.sites[site as usize];
                 if seen == layout + 1 {
                     Some(self.heap.field(block, index))
@@ -1024,7 +1000,7 @@ impl Session {
                     })
                 }
             }
-            (Node::SelectCell { field, cache, .. }, V::Record(layout, block)) => {
+            (Node::SelectCell { field, cache, .. }, V::Dict(layout, block)) => {
                 self.code.layouts[layout as usize].find(field).map(|index| {
                     let cell = self.heap.field(block, index);
                     self.machine.caches[cache as usize] = cell;
@@ -1035,7 +1011,7 @@ impl Session {
                 (index < self.heap.len(block)).then(|| self.heap.field(block, index))
             }
             // A dictionary can hold a field of any kind.
-            (Node::SelectIndex { index, .. }, V::Record(layout, block)) => {
+            (Node::SelectIndex { index, .. }, V::Dict(layout, block)) => {
                 let layout = &self.code.layouts[layout as usize];
                 layout
                     .fields
@@ -1043,7 +1019,6 @@ impl Session {
                     .position(|field| {
                         self.code.fields[*field as usize] == Field::Index(index as usize)
                     })
-                    .filter(|_| layout.dictionary)
                     .map(|at| self.heap.field(block, at as u32))
             }
             _ => None,
@@ -1062,33 +1037,6 @@ impl Session {
             }
         }
     }
-    /// Continue the `RecordUpdate` node `node` with the value of its base.
-    fn record_update(&mut self, base: V, node: NodeId, env: Env) -> Step {
-        let Node::RecordUpdate { updates, len, .. } = self.code.nodes[node as usize] else {
-            unreachable!("the frame of a `RecordUpdate` node")
-        };
-        let V::Record(layout, block) = base else {
-            return Err(self.invalid("record update", node));
-        };
-        if self.code.layouts[layout as usize].dictionary {
-            return Err(self.invalid("record update", node));
-        }
-        let fields = self.heap.len(block);
-        let updated = self.heap.block(fields);
-        for index in 0..fields {
-            self.heap.words[(updated + 1 + index) as usize] = self.heap.field(block, index);
-        }
-        for index in updates..updates + len {
-            let (field, value) = self.code.updates[index as usize];
-            let Some(at) = self.code.layouts[layout as usize].find(field) else {
-                return Err(self.invalid("unknown update field", node));
-            };
-            let cell = self.delay(value, env);
-            self.heap.words[(updated + 1 + at) as usize] = cell;
-        }
-        Ok(Ctl::Ret(V::Record(layout, updated)))
-    }
-
     /// Convert the `Ratio` whose fields are `block` to a `Float`, forcing
     /// the numerator and then the denominator first.
     pub(super) fn ratio_to_float(&mut self, block: Block, node: NodeId) -> Step {

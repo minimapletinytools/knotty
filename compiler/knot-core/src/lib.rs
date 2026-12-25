@@ -66,7 +66,6 @@ pub fn prelude(name: &str) -> GlobalName {
 }
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Field {
-    Named(String),
     Index(usize),
     Method(String, String),
     Super(String),
@@ -87,7 +86,6 @@ pub enum Pattern {
     Lit(Literal),
     Ctor(GlobalName, Vec<Pattern>),
     Tuple(Vec<Pattern>),
-    Record(Vec<(String, LocalId)>),
 }
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq)]
 pub enum Kind {
@@ -105,8 +103,6 @@ pub enum Kind {
     Let(Vec<(LocalId, ExprId)>, ExprId),
     Case(ExprId, Vec<(Pattern, ExprId)>),
     Tuple(Vec<ExprId>),
-    Record(Vec<(String, ExprId)>),
-    RecordUpdate(ExprId, Vec<(String, ExprId)>),
     Select(ExprId, Field),
     Dict(Vec<(Field, ExprId)>),
     /// Explicit boundary of the first runtime slice; never silently approximated.

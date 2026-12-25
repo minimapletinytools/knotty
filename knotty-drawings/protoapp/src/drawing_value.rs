@@ -1,13 +1,42 @@
 //! App-specific adapter from the checked Types.Container boundary to Scene's
 //! native JSON contract. No intermediate Knot Scene.Json graph or receipt cache.
 use crate::render_profile::Layer;
-use knot_core::Literal;
+use knot_core::{GlobalName, Literal};
 use serde_json::{json, Map, Value};
 use std::time::Instant;
 use twine::{ThunkHandle, ValueHandle, ValueReader, ValueView};
 
-type Record = ValueHandle;
+/// A record of `Types.knot`: its value and the names of its fields in declaration order.
+struct Record {
+    value: ValueHandle,
+    names: &'static [&'static str],
+}
 type Result<T> = std::result::Result<T, String>;
+
+/// Return the field names of a record constructor in `Types.knot`, in declaration order.
+fn record_fields(constructor: &GlobalName) -> Option<&'static [&'static str]> {
+    if constructor.module != ["Types"] {
+        return None;
+    }
+    Some(match constructor.name.as_str() {
+        "Fill" => &["paint", "opacity", "rule"],
+        "Stroke" => &["paint", "width", "opacity", "cap", "join", "miterLimit", "dashes", "dashOffset"],
+        "Font" => &["family", "size", "anchor", "baseline"],
+        "Common" => &["id", "transform", "opacity", "visible"],
+        "Point" => &["x", "y"],
+        "Rect" => &["x", "y", "width", "height", "rx", "ry", "fill", "stroke"],
+        "Circle" => &["cx", "cy", "r", "fill", "stroke"],
+        "Ellipse" => &["cx", "cy", "rx", "ry", "fill", "stroke"],
+        "Line" => &["x1", "y1", "x2", "y2", "stroke"],
+        "Polyline" => &["points", "closed", "fill", "stroke"],
+        "Path" => &["commands", "fill", "stroke"],
+        "Text" => &["x", "y", "content", "font", "fill", "stroke"],
+        "ViewBox" => &["minX", "minY", "width", "height"],
+        "Viewport" => &["width", "height", "viewBox"],
+        "Container" => &["kind", "common", "children"],
+        _ => return None,
+    })
+}
 
 pub fn source_root_key(reader: ValueReader<'_>, root: ValueHandle) -> Result<String> {
     let mut decoder = Decoder {
@@ -21,7 +50,7 @@ pub fn source_root_key(reader: ValueReader<'_>, root: ValueHandle) -> Result<Str
     let (name, fields) = decoder.constructor(kind, "Types")?;
     match (name.as_str(), fields.len()) {
         ("Group", 0) => Ok("0".into()),
-        ("Viewport", 1) => Ok(String::new()),
+        ("ViewportContainer", 1) => Ok(String::new()),
         _ => Err("expected drawing ContainerKind".into()),
     }
 }
@@ -166,25 +195,32 @@ impl Decoder<'_, '_> {
         Ok(fields.iter().collect())
     }
     fn record(&self, value: ValueHandle) -> Result<Record> {
-        let fields = self
-            .reader
-            .record_fields(value)
-            .map_err(|e| format!("{e:?}"))?
-            .ok_or("expected drawing record")?;
-        // Types' records have at most eight fields. Reject an incompatible
-        // library schema before allocating unbounded adapter metadata.
-        if fields.len() > 16 {
-            return Err("unexpected drawing record size".into());
+        let ValueView::Constructor(name, count) =
+            self.reader.view(value).map_err(|e| format!("{e:?}"))?
+        else {
+            return Err("expected drawing record".into());
+        };
+        let names = record_fields(name)
+            .ok_or_else(|| format!("unexpected drawing record {}", name.name))?;
+        // Reject an incompatible library schema before reading fields by position.
+        if names.len() != count {
+            return Err(format!("unexpected size of drawing record {}", name.name));
         }
-        Ok(value)
+        Ok(Record { value, names })
     }
     fn field(&mut self, record: &Record, name: &str) -> Result<ValueHandle> {
+        let missing = || format!("missing drawing field {name}");
+        let index = record
+            .names
+            .iter()
+            .position(|field| *field == name)
+            .ok_or_else(missing)?;
         let handle = self
             .reader
-            .record_fields(*record)
+            .indexed_fields(record.value)
             .map_err(|e| format!("{e:?}"))?
-            .and_then(|fields| fields.get(name))
-            .ok_or_else(|| format!("missing drawing field {name}"))?;
+            .and_then(|fields| fields.iter().nth(index))
+            .ok_or_else(missing)?;
         self.force(handle)
     }
     fn constructor(&self, value: ValueHandle, module: &str) -> Result<(String, Vec<ThunkHandle>)> {
@@ -461,18 +497,18 @@ impl Decoder<'_, '_> {
         let value = self.force(*handle)?;
         let r = self.record(value)?;
         let (mut kind, numbers): (&str, &[&str]) = match name.as_str() {
-            "Rect" => ("rect", &["x", "y", "width", "height", "rx", "ry"]),
-            "Circle" => ("circle", &["cx", "cy", "r"]),
-            "Ellipse" => ("ellipse", &["cx", "cy", "rx", "ry"]),
-            "Line" => ("line", &["x1", "y1", "x2", "y2"]),
-            "Polyline" => ("polyline", &[]),
-            "Path" => ("path", &[]),
-            "Text" => ("text", &["x", "y"]),
+            "RectShape" => ("rect", &["x", "y", "width", "height", "rx", "ry"]),
+            "CircleShape" => ("circle", &["cx", "cy", "r"]),
+            "EllipseShape" => ("ellipse", &["cx", "cy", "rx", "ry"]),
+            "LineShape" => ("line", &["x1", "y1", "x2", "y2"]),
+            "PolylineShape" => ("polyline", &[]),
+            "PathShape" => ("path", &[]),
+            "TextShape" => ("text", &["x", "y"]),
             _ => return Err("unexpected drawing Shape".into()),
         };
         self.numbers(&r, numbers, "", props)?;
         match name.as_str() {
-            "Polyline" => {
+            "PolylineShape" => {
                 let closed = self.field(&r, "closed")?;
                 let closed = self.boolean(closed)?;
                 if closed {
@@ -485,14 +521,14 @@ impl Decoder<'_, '_> {
                     self.list(points, |d, v, _| d.numeric_record(v, &["x", "y"]))?,
                 );
             }
-            "Path" => {
+            "PathShape" => {
                 let commands = self.field(&r, "commands")?;
                 props.insert(
                     "commands".into(),
                     self.list(commands, |d, v, _| d.command(v, false))?,
                 );
             }
-            "Text" => {
+            "TextShape" => {
                 let content = self.field(&r, "content")?;
                 props.insert("content".into(), self.text(content)?);
                 let font = self.field(&r, "font")?;
@@ -528,7 +564,7 @@ impl Decoder<'_, '_> {
             }
             _ => {}
         }
-        if name != "Line" {
+        if name != "LineShape" {
             let fill = self.field(&r, "fill")?;
             self.style(fill, false, props)?;
         }
@@ -548,11 +584,11 @@ impl Decoder<'_, '_> {
             ("ShapeNode", [common, _]) => self.force(*common)?,
             ("ContainerNode", [container]) => {
                 let container = self.force(*container)?;
-                self.field(&container, "common")?
+                self.field(&self.record(container)?, "common")?
             }
             _ => return Err("expected a drawing Node anchor".into()),
         };
-        let id = self.field(&common, "id")?;
+        let id = self.field(&self.record(common)?, "id")?;
         let id = self.optional(id, Decoder::text)?;
         let candidates = AnchorCandidate::children(displayed, &id);
         self.match_children(root, &candidates, target, keys)
@@ -568,7 +604,7 @@ impl Decoder<'_, '_> {
         if candidates.is_empty() {
             return Ok(());
         }
-        let mut list = self.field(&container, "children")?;
+        let mut list = self.field(&self.record(container)?, "children")?;
         let mut index = 0;
         let mut candidates = candidates.iter().peekable();
         while let Some(candidate) = candidates.peek() {
@@ -667,7 +703,7 @@ impl Decoder<'_, '_> {
         let mut props = Map::new();
         let kind = match (name.as_str(), fields.as_slice()) {
             ("Group", []) => "group",
-            ("Viewport", [handle]) => {
+            ("ViewportContainer", [handle]) => {
                 let viewport = self.force(*handle)?;
                 let viewport = self.record(viewport)?;
                 self.numbers(&viewport, &["width", "height"], "", &mut props)?;

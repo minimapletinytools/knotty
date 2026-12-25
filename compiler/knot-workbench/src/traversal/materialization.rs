@@ -12,7 +12,7 @@ enum Shape {
     Literal(knot_core::Literal),
     Constructor(GlobalName),
     Tuple,
-    Record(Vec<String>),
+    Record(Arc<records::RecordShape>),
 }
 struct Node {
     shape: Shape,
@@ -28,6 +28,7 @@ pub(super) fn read(
     session: &mut Session,
     root: ValueHandle,
     module: &CModule,
+    records: &records::RecordIndex,
     remaining: &mut usize,
     bytes: usize,
 ) -> Result<Materialized, EditError> {
@@ -65,10 +66,6 @@ pub(super) fn read(
                         .saturating_add(n.module.iter().map(String::len).sum::<usize>())
                         .saturating_add(count.saturating_mul(std::mem::size_of::<usize>())),
                     ValueView::Tuple(count) => count.saturating_mul(std::mem::size_of::<usize>()),
-                    ValueView::Record(fields) => fields
-                        .iter()
-                        .map(|f| f.len().saturating_add(std::mem::size_of::<usize>()))
-                        .sum(),
                     _ => 16,
                 };
                 retained = retained.saturating_add(64).saturating_add(storage);
@@ -77,12 +74,14 @@ pub(super) fn read(
                 }
                 let (shape, count) = match view {
                     ValueView::Literal(l) => (Shape::Literal(l.clone()), 0),
-                    ValueView::Constructor(n, count) => (Shape::Constructor(n.clone()), count),
-                    ValueView::Tuple(count) => (Shape::Tuple, count),
-                    ValueView::Record(fields) => (
-                        Shape::Record(fields.iter().map(|s| s.to_string()).collect()),
-                        fields.len(),
+                    ValueView::Constructor(n, count) => (
+                        match records.of_ctor(n) {
+                            Some(shape) => Shape::Record(shape.clone()),
+                            None => Shape::Constructor(n.clone()),
+                        },
+                        count,
                     ),
+                    ValueView::Tuple(count) => (Shape::Tuple, count),
                     _ => {
                         return unsupported(
                             "functions, native values and IO have no source materializer",
@@ -126,21 +125,11 @@ pub(super) fn constructor(name: &GlobalName, module: &CModule) -> Result<String,
     if name.module == module.name {
         return Ok(name.name.clone());
     }
-    let import = module
-        .imports
-        .iter()
-        .find(|i| i.module == name.module)
+    knot_canonical::env::Env::for_module(&module.imports, None)
+        .qualified_spelling(&module.imports, &name.module, &name.name)
         .ok_or_else(|| {
             EditError::Unsupported(format!("no imported constructor recipe for {name:?}"))
-        })?;
-    Ok(format!(
-        "{}.{}",
-        import
-            .alias
-            .clone()
-            .unwrap_or_else(|| name.module.join(".")),
-        name.name
-    ))
+        })
 }
 fn append(out: &mut String, text: &str, limit: usize) -> Result<(), EditError> {
     if out.len().saturating_add(text.len()) > limit {
@@ -177,9 +166,11 @@ fn node_source(
             }
             append(&mut out, ")", bytes)?;
         }
-        Shape::Record(fields) => {
-            append(&mut out, "{ ", bytes)?;
-            for (i, (field, id)) in fields.iter().zip(&node.children).enumerate() {
+        // Braces bind tighter than application, so this needs no parentheses.
+        Shape::Record(shape) => {
+            append(&mut out, &constructor(&shape.ctor, module)?, bytes)?;
+            append(&mut out, " { ", bytes)?;
+            for (i, (field, id)) in shape.fields.iter().zip(&node.children).enumerate() {
                 if i > 0 {
                     append(&mut out, ", ", bytes)?;
                 }

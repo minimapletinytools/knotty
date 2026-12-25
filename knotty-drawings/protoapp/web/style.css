@@ -115,6 +115,9 @@ button, select, input { font: inherit; color: inherit; }
   font-weight: 600;
 }
 
+.panel-head { display: flex; align-items: center; justify-content: space-between; padding-right: 8px; }
+.panel-head .text-button:disabled { opacity: 0.45; cursor: default; }
+
 /* Layers tree ---------------------------------------------------------------- */
 
 .tree, .tree ul { list-style: none; margin: 0; padding: 0; }

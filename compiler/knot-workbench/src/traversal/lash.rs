@@ -250,41 +250,31 @@ fn arity(ty: &knot_canonical::ast::CType) -> usize {
 /// Every `@lasher` function the entry module can name, with the spelling to
 /// use there.
 fn lashers(snapshot: &ProjectSnapshot) -> Vec<Lasher> {
-    use knot_syntax::ast::decl::{ExposedItem, Exposing};
     let entry = &snapshot.graph.entry().program.canonical;
+    let registry = snapshot.graph.registry();
+    let mut names = knot_canonical::env::Env::for_module(&entry.imports, Some(&registry));
+    for decl in &entry.decls {
+        if let CDecl::Fn(f) = &decl.node {
+            names.declare_top_level_value(&f.name);
+        }
+    }
     let mut found = Vec::new();
     for module in &snapshot.graph.modules {
         let canonical = &module.program.canonical;
-        let prefix = if canonical.name == entry.name {
-            Some(String::new())
-        } else {
-            entry
-                .imports
-                .iter()
-                .find(|import| import.module == canonical.name)
-                .map(|import| {
-                    import
-                        .alias
-                        .clone()
-                        .unwrap_or_else(|| canonical.name.join("."))
-                        + "."
-                })
-        };
-        // Not imported by the entry module: its names cannot be written there.
-        let Some(prefix) = prefix else { continue };
-        let exposed = |name: &str| {
-            canonical.name == entry.name
-                || entry
-                    .imports
-                    .iter()
-                    .filter(|import| import.module == canonical.name)
-                    .any(|import| match &import.exposing {
-                        Some(Exposing::All) => true,
-                        Some(Exposing::Some(items)) => items
-                            .iter()
-                            .any(|item| matches!(item, ExposedItem::Value(v) if v == name)),
-                        None => false,
-                    })
+        // The spelling of one of the module's functions in the entry module.
+        let spelling = |name: &str| {
+            let target = if canonical.name == entry.name {
+                Ref::TopLevel(name.to_string())
+            } else {
+                Ref::Imported {
+                    module: canonical.name.clone(),
+                    name: name.to_string(),
+                }
+            };
+            if names.resolve_value(name).is_ok_and(|r| r == target) {
+                return Some(name.to_string());
+            }
+            names.qualified_spelling(&entry.imports, &canonical.name, name)
         };
         for decl in &canonical.decls {
             let CDecl::Fn(f) = &decl.node else { continue };
@@ -296,14 +286,12 @@ fn lashers(snapshot: &ProjectSnapshot) -> Vec<Lasher> {
             if arity == 0 {
                 continue;
             }
+            // Skip a function that the entry module's imports don't bring in.
+            let Some(reference) = spelling(&f.name) else { continue };
             let wraps = last_argument(&signature.node.ty) == Some(result(&signature.node.ty));
             found.push(Lasher {
                 name: annotation_name(&f.annotations, "lasher").unwrap_or_else(|| f.name.clone()),
-                reference: if exposed(&f.name) {
-                    f.name.clone()
-                } else {
-                    format!("{prefix}{}", f.name)
-                },
+                reference,
                 leading: arity - usize::from(wraps),
                 wraps,
             });

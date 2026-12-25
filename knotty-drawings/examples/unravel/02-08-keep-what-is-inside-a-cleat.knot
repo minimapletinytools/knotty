@@ -9,10 +9,10 @@
 -- check: edit 0 fill.paint [20,160,90]
 -- source: paint = tomato
 -- source: [@cleat (rect 20 40 90 80 |> set_fill paint) |> set_fill (Types.Rgb (20) (160) (90)), @cleat
-module Story exposing (..)
+module Story where
 
-import KnottyDrawings exposing (..)
-import Types exposing (..)
+import KnottyDrawings
+import Types
 
 paint :: Color
 paint = tomato

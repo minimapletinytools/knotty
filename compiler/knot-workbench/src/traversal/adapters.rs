@@ -48,15 +48,9 @@ impl Walker<'_> {
         else {
             return unsupported("request adapter needs an input state");
         };
-        let Ty::Record(fields) = &*state else {
-            return unsupported("request adapter needs a value/pinned state");
+        let Some(value) = state.fed() else {
+            return unsupported("request adapter needs a Feed");
         };
-        let Some(value) = fields.get("value") else {
-            return unsupported("request adapter needs a value field");
-        };
-        if *state != candidates::feed_type(value) {
-            return unsupported("request adapter state types must match");
-        }
         let Ty::Function(request, result) = *rest else {
             return unsupported("request adapter needs a request");
         };

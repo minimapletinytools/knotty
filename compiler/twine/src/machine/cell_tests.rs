@@ -9,7 +9,7 @@ fn name(n: &str) -> GlobalName {
     }
 }
 fn program(source: &str) -> Program {
-    let parsed = knot_syntax::parse(&format!("module Test exposing (..)\n{source}")).unwrap();
+    let parsed = knot_syntax::parse(&format!("module Test where\n{source}")).unwrap();
     let canonical = knot_canonical::canonicalize_module(&parsed, None).unwrap();
     knot_core::lower(&[
         check_library_program("Prelude").unwrap(),
@@ -62,7 +62,7 @@ const SOURCE: &str = "scope unused = unused\ncost :: Int -> Int\ncost n = if n =
 fn expensive_calls_keep_identity_when_cheap_factories_are_not_retained() {
     for record in [false, true] {
         let factory = if record {
-            "make offset = { run = \\n -> let loop k = if k == 0 then offset else 1 + loop (k - 1) in loop n }"
+            "data Maker = Maker { run :: Int -> Int }\nmake :: Int -> Maker\nmake offset = Maker { run = \\n -> let loop k = if k == 0 then offset else 1 + loop (k - 1) in loop n }"
         } else {
             "make offset n = let loop k = if k == 0 then offset else 1 + loop (k - 1) in loop n"
         };
@@ -102,7 +102,7 @@ fn expensive_calls_keep_identity_when_cheap_factories_are_not_retained() {
 #[cfg(feature = "incremental")]
 #[test]
 fn same_execution_inputs_do_not_hide_different_unused_inspection_bindings() {
-    let p = program("make :: Int -> Int -> Int -> { value : Int }\nmake unused kept x = { value = kept + x }\none :: Int\none = 1\ntwo :: Int\ntwo = 2\nkept :: Int\nkept = 7\ninput :: Int\ninput = 3\nf = make one kept\ng = make two kept\nfirst = f input\nsecond = g input\n");
+    let p = program("data Boxed = Boxed { value :: Int }\nmake :: Int -> Int -> Int -> Boxed\nmake unused kept x = Boxed { value = kept + x }\none :: Int\none = 1\ntwo :: Int\ntwo = 2\nkept :: Int\nkept = 7\ninput :: Int\ninput = 3\nf = make one kept\ng = make two kept\nfirst = f input\nsecond = g input\n");
     let mut s = Session::new(Arc::new(p), Limits::default());
     let f = s.evaluate(&name("f")).unwrap();
     let g = s.evaluate(&name("g")).unwrap();
@@ -136,7 +136,7 @@ fn same_execution_inputs_do_not_hide_different_unused_inspection_bindings() {
 #[cfg(feature = "incremental")]
 #[test]
 fn expensive_call_support_survives_an_edit_without_the_cheap_record_result() {
-    let common = "make offset = { run = \\n -> let loop k = if k == 0 then offset else 1 + loop (k - 1) in loop n }\noffset :: Int\noffset = 7\ninput :: Int\ninput = 200\n";
+    let common = "data Maker = Maker { run :: Int -> Int }\nmake :: Int -> Maker\nmake offset = Maker { run = \\n -> let loop k = if k == 0 then offset else 1 + loop (k - 1) in loop n }\noffset :: Int\noffset = 7\ninput :: Int\ninput = 200\n";
     let old_program = program(&format!("{common}before = (make offset).run input\n"));
     let mut old = Session::new(Arc::new(old_program), Limits::default());
     old.limits.cache_minimum_work = 64;

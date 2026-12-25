@@ -15,6 +15,7 @@
 //! through to its target.
 
 use knot_canonical::ast::{CDoStmt, CExpr, CPattern, Ref};
+use knot_syntax::ast::expr::SectionSide;
 use knot_syntax::span::{Span, Spanned};
 
 use crate::ast::{TDoStmt, TExpr, Typed, TypedExpr};
@@ -276,60 +277,59 @@ pub fn constrain_expr(
                 TExpr::Tuple(typed_elems),
             )
         }
-        // A record literal is always closed -- exactly these fields, spec
-        // §7.2 -- unlike `FieldAccess`/`RecordUpdate` below, which only ever
-        // need an *open* row (the value being accessed/updated might have
-        // more fields than the expression cares about).
-        CExpr::Record(fields) => {
+        // The constructor is looked up like any other and its field types
+        // are matched to the named fields when the constraint is solved.
+        CExpr::Record(ctor, fields) => {
             let typed_fields: Vec<(String, TypedExpr)> = fields
                 .iter()
                 .map(|(name, e)| (name.clone(), constrain_expr(sub, scope, e, constraints)))
                 .collect();
-            let field_tys = typed_fields
-                .iter()
-                .map(|(n, e)| (n.clone(), e.ty))
-                .collect();
-            wrap(
-                sub.fresh_bound(Structure::Record(field_tys, None)),
-                TExpr::Record(typed_fields),
-            )
+            let ctor_ty = sub.fresh_unbound();
+            let ty = sub.fresh_unbound();
+            constraints.push(Constraint::Lookup {
+                span,
+                reference: ctor.clone(),
+                expected: ctor_ty,
+            });
+            constraints.push(Constraint::RecordFields {
+                span,
+                ctor: ctor.clone(),
+                ctor_ty,
+                fields: typed_fields
+                    .iter()
+                    .map(|(n, e)| (n.clone(), e.ty))
+                    .collect(),
+                result: ty,
+                complete: true,
+            });
+            wrap(ty, TExpr::Record(ctor.clone(), typed_fields))
         }
+        // An update keeps the type of its base.
         CExpr::RecordUpdate(base, updates) => {
             let typed_base = constrain_expr(sub, scope, base, constraints);
             let typed_updates: Vec<(String, TypedExpr)> = updates
                 .iter()
                 .map(|(name, e)| (name.clone(), constrain_expr(sub, scope, e, constraints)))
                 .collect();
-            // `base` only needs to have *at least* the updated fields, at
-            // their new types -- the row-polymorphism machinery in
-            // `unify::unify_record` figures out the rest, whatever it is.
-            let update_tys = typed_updates
-                .iter()
-                .map(|(n, e)| (n.clone(), e.ty))
-                .collect();
-            let rest = sub.fresh_unbound();
-            let required = sub.fresh_bound(Structure::Record(update_tys, Some(rest)));
-            constraints.push(Constraint::Equal {
-                span,
-                expected: typed_base.ty,
-                actual: required,
-            });
-            // The result has exactly `base`'s own shape -- an update can't
-            // add or remove fields, only change values.
+            for (field, value) in &typed_updates {
+                constraints.push(Constraint::Field {
+                    span: value.span,
+                    record: typed_base.ty,
+                    field: field.clone(),
+                    result: value.ty,
+                });
+            }
             let ty = typed_base.ty;
             wrap(ty, TExpr::RecordUpdate(Box::new(typed_base), typed_updates))
         }
         CExpr::FieldAccess(base, field) => {
             let typed_base = constrain_expr(sub, scope, base, constraints);
             let field_ty = sub.fresh_unbound();
-            let rest = sub.fresh_unbound();
-            let mut required_fields = std::collections::BTreeMap::new();
-            required_fields.insert(field.clone(), field_ty);
-            let required = sub.fresh_bound(Structure::Record(required_fields, Some(rest)));
-            constraints.push(Constraint::Equal {
+            constraints.push(Constraint::Field {
                 span,
-                expected: typed_base.ty,
-                actual: required,
+                record: typed_base.ty,
+                field: field.clone(),
+                result: field_ty,
             });
             wrap(
                 field_ty,
@@ -355,6 +355,22 @@ pub fn constrain_expr(
             wrap(
                 ty,
                 TExpr::BinOp(op.clone(), Box::new(typed_l), Box::new(typed_r), op_ty),
+            )
+        }
+        CExpr::Section(side, op, e) => {
+            let typed_e = constrain_expr(sub, scope, e, constraints);
+            let op_ty = constrain_name_ref(sub, scope, op, span, constraints);
+            let ty = match side {
+                SectionSide::Left => apply(sub, op_ty, &[typed_e.ty], span, constraints),
+                SectionSide::Right => {
+                    let left = sub.fresh_unbound();
+                    let result = apply(sub, op_ty, &[left, typed_e.ty], span, constraints);
+                    sub.fresh_bound(Structure::Fn(left, result))
+                }
+            };
+            wrap(
+                ty,
+                TExpr::Section(*side, op.clone(), Box::new(typed_e), op_ty),
             )
         }
         CExpr::Negate(e) => {
@@ -525,17 +541,39 @@ mod tests {
 
     #[test]
     fn records() {
+        let point = "data Point = Point { x :: Int, y :: Bool }\n";
+        let type_of = |body: &str| type_of(&format!("{point}{body}"));
+        let rejected = |body: &str| rejected(&format!("{point}{body}"));
+        assert_eq!(type_of("it = Point { y = True, x = 1 }\n"), "Point");
+        assert_eq!(type_of("it = Point 1 True\n"), "Point");
+        assert_eq!(type_of("it :: Point -> Int\nit r = r.x\n"), "Point -> Int");
+        assert_eq!(type_of("it = \\(Point { x }) -> x\n"), "Point -> Int");
         assert_eq!(
-            type_of("it = { x = 1, y = True }\n"),
-            "{ x : Int, y : Bool }"
+            type_of("it :: Point -> Point\nit r = r { x = 1 }\n"),
+            "Point -> Point"
         );
-        assert_eq!(type_of("it r = r.x\n"), "{ b | x : a } -> a");
+        assert_eq!(type_of("it = Point { x = 1, y = True }.y\n"), "Bool");
+        assert_eq!(type_of("it = (Point 1 True) { x = 2 }.x\n"), "Int");
+        rejected("it = Point { x = 1, y = True }.z\n");
+        rejected("it = Point { x = True, y = True }\n");
+        rejected("it :: Point -> Point\nit r = r { x = True }\n");
+    }
+
+    #[test]
+    fn a_field_needs_a_known_record_type() {
+        let point = "data Point = Point { x :: Int, y :: Bool }\n";
+        let type_of = |body: &str| type_of(&format!("{point}{body}"));
+        rejected(&format!("{point}it r = r.x\n"));
+        rejected(&format!("{point}it r = r {{ x = 1 }}\n"));
+        // Known by the end of the binding group, from a later use.
         assert_eq!(
-            type_of("it r = { r | x = 1 }\n"),
-            "Num a => { b | x : a } -> { b | x : a }"
+            type_of("it = map (\\p -> p.x) [Point 1 True]\n"),
+            "List Int"
         );
-        assert_eq!(type_of("it = { x = 1, y = 2 }.y\n"), "Int");
-        rejected("it = { x = 1 }.y\n");
+        assert_eq!(
+            type_of("bump :: Point -> Point\nbump p = p { x = p.x + 1 }\nit p = (bump p).x + p.x\n"),
+            "Point -> Int"
+        );
     }
 
     #[test]

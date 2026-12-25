@@ -63,8 +63,8 @@ pub struct InstanceDecl {
     pub methods: Vec<FnDef>,
 }
 
-/// `interface Eq a => Ord a where ...`: one of the closed set of
-/// interfaces. Only a library module (the prelude) may declare one. Each
+/// `class Eq a => Ord a where ...`: one of the closed set of classes, which
+/// the compiler's own code calls interfaces. Only a library module (the prelude) may declare one. Each
 /// method has a signature; a method may also have a default body, used by
 /// any instance that doesn't define it (spec §10.2).
 #[derive(Debug, Clone, PartialEq)]
@@ -72,7 +72,7 @@ pub struct InterfaceDecl {
     pub name: String,
     /// The interface's own type variables (`a` in `Eq a`, `s t` in `Constriction s t`).
     pub vars: Vec<String>,
-    /// `Eq a =>` for `interface Eq a => Ord a`.
+    /// `Eq a =>` for `class Eq a => Ord a`.
     pub superclasses: Vec<Constraint>,
     pub methods: Vec<(String, Spanned<TypeSignature>)>,
     /// Default bodies. Each `signature` is `None`: it's the method's.
@@ -84,11 +84,16 @@ pub enum Decl {
     Fn(FnDef),
     TypeAlias(String, Vec<String>, Type),
     /// ADT: name, type params, variants (each a constructor name + its
-    /// argument types), and derived interfaces (`deriving (Eq, Ord, Show)`,
-    /// empty if no `deriving` clause at all) — `type alias` has no
-    /// equivalent, since a closed/open record or tuple alias already gets
-    /// automatic structural `Eq`/`Ord`/`Show` a different way (spec §10.4).
-    TypeDecl(String, Vec<String>, Vec<(String, Vec<Type>)>, Vec<String>),
+    /// argument types), derived interfaces (`deriving (Eq, Ord, Show)`,
+    /// empty if no `deriving` clause at all), and the field names of a
+    /// record's single constructor, in declaration order (spec §5.4).
+    TypeDecl(
+        String,
+        Vec<String>,
+        Vec<(String, Vec<Type>)>,
+        Vec<String>,
+        Option<Vec<String>>,
+    ),
     Instance(InstanceDecl),
     Fixity(FixityDecl),
     Interface(InterfaceDecl),
@@ -98,10 +103,14 @@ pub enum Decl {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub enum Exposing {
+pub enum Exports {
+    /// `module M where`: every local name.
     All,
+    /// `module M (a, T(..)) where`
     Some(Vec<ExposedItem>),
 }
+
+/// One entry of a module's export list or of an import's list.
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ExposedItem {
@@ -115,14 +124,28 @@ pub enum ExposedItem {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Import {
     pub module: Vec<String>,
+    /// `import qualified M`: bring in `M.name` but not `name`.
+    pub qualified: bool,
+    /// `import M as X`: the qualifier is `X` instead of `M`.
     pub alias: Option<String>,
-    pub exposing: Option<Exposing>,
+    pub names: ImportNames,
+}
+
+/// Which of a module's exports an import brings in. The choice covers both the
+/// unqualified and the qualified names.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ImportNames {
+    All,
+    /// `import M (a, T(..))`
+    Only(Vec<ExposedItem>),
+    /// `import M hiding (a)`
+    Hiding(Vec<ExposedItem>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Module {
     pub name: Vec<String>,
-    pub exposing: Exposing,
+    pub exports: Exports,
     pub imports: Vec<Import>,
     pub decls: Vec<Spanned<Decl>>,
 }

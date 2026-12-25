@@ -7,10 +7,10 @@
 -- check: edit 0 r 45
 -- source: rings = 3
 -- source: (fromIntegral rings * (15.0))
-module Story exposing (..)
+module Story where
 
-import KnottyDrawings exposing (..)
-import Types exposing (..)
+import KnottyDrawings
+import Types
 
 rings :: Int
 rings = 3

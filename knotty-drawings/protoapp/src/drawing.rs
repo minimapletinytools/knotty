@@ -1447,7 +1447,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("knot-render-phases-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("Drawing.knot");
-        let source = "module Drawing exposing (..)\nimport KnottyDrawings exposing (..)\nradius :: Float\nradius = 12\nprogram = svg 200 100 [circle 20 30 radius, circle 60 30 radius]\n";
+        let source = "module Drawing where\nimport KnottyDrawings\nradius :: Float\nradius = 12\nprogram = svg 200 100 [circle 20 30 radius, circle 60 30 radius]\n";
         for renderer in [SvgRenderer::Knot, SvgRenderer::Scene, SvgRenderer::Direct] {
             for mode in [
                 ProfileMode::Phases,
@@ -1539,7 +1539,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("Drawing.knot");
         let source = |width| {
-            format!("module Drawing exposing (..)\nimport KnottyDrawings exposing (..)\nwidth :: Float\nwidth = {width}\nfixed = circle 50 50 10 |> set_fill blue\nprogram = svg 200 100 [rect 10 20 width 30, fixed]\n")
+            format!("module Drawing where\nimport KnottyDrawings\nwidth :: Float\nwidth = {width}\nfixed = circle 50 50 10 |> set_fill blue\nprogram = svg 200 100 [rect 10 20 width 30, fixed]\n")
         };
         std::fs::write(&path, source(40)).unwrap();
         let mut drawing =
@@ -1567,7 +1567,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("Drawing.knot");
         let source = |width| {
-            format!("module Drawing exposing (..)\nimport KnottyDrawings exposing (..)\nprogram = svg 200 100 [rect 10 20 {width} 30 |> set_fill blue]\n")
+            format!("module Drawing where\nimport KnottyDrawings\nprogram = svg 200 100 [rect 10 20 {width} 30 |> set_fill blue]\n")
         };
         for renderer in [SvgRenderer::Scene, SvgRenderer::Direct] {
             std::fs::write(&path, source(40)).unwrap();
@@ -1621,11 +1621,11 @@ mod tests {
         for (program, root) in [
             ("svg 200 100 [circle 20 30 10]", ""),
             (
-                "{ kind = Group, common = defaultCommon, children = [circle 20 30 10] }",
+                "Container { kind = Group, common = defaultCommon, children = [circle 20 30 10] }",
                 "0",
             ),
         ] {
-            std::fs::write(&path, format!("module Drawing exposing (..)\nimport KnottyDrawings exposing (..)\nimport Types exposing (..)\nprogram = {program}\n")).unwrap();
+            std::fs::write(&path, format!("module Drawing where\nimport KnottyDrawings\nimport Types\nprogram = {program}\n")).unwrap();
             let drawing = Drawing::new(path.clone(), &dir, None).unwrap();
             assert_eq!(drawing.error(), None);
             let rendered = drawing.last_good().unwrap();
@@ -1642,7 +1642,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("knot-direct-failure-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("Drawing.knot");
-        let source = "module Drawing exposing (..)\nimport KnottyDrawings exposing (..)\nprogram = svg 200 100 [circle 50 50 10]\n";
+        let source = "module Drawing where\nimport KnottyDrawings\nprogram = svg 200 100 [circle 50 50 10]\n";
         std::fs::write(&path, source).unwrap();
         let mut drawing =
             Drawing::with_renderer(path.clone(), &library(), None, SvgRenderer::Direct).unwrap();
@@ -1655,7 +1655,7 @@ mod tests {
             "circle 50 50 (error \"lazy radius failed\")",
         );
         let nonfinite = source.replace("circle 50 50 10", "circle 50 50 (0 / 0)");
-        let nested = source.replace("program =", "import Types exposing (Node)\nnest :: Int -> Node\nnest n = if n == 0 then circle 50 50 10 else group [nest (n - 1)]\nprogram =")
+        let nested = source.replace("program =", "import Types (Node)\nnest :: Int -> Node\nnest n = if n == 0 then circle 50 50 10 else group [nest (n - 1)]\nprogram =")
             .replace("[circle 50 50 10]", "[nest 130]");
         for (candidate, expected) in [
             (lazy_error, "lazy radius failed"),
@@ -1686,21 +1686,21 @@ mod tests {
         // A valid SVG can be produced before a later lazy scene field fails.
         std::fs::write(
             dir.join("Scene.knot"),
-            r#"module Scene exposing (..)
-import Types exposing (..)
-type Json = JsonNull | JsonArray (List Json)
+            r#"module Scene where
+import Types
+data Json = JsonNull | JsonArray (List Json)
 source_root_key :: Container -> String
 source_root_key _ = ""
 render_keyed :: Container -> String
 render_keyed _ = "<svg/>"
 scene_value :: Container -> Json
 scene_value document = JsonArray [JsonNull, case document.kind of
-    Viewport viewport -> if viewport.width == 0 then error "scene payload failed" else JsonNull
+    ViewportContainer viewport -> if viewport.width == 0 then error "scene payload failed" else JsonNull
     Group -> JsonNull]
 "#,
         )
         .unwrap();
-        let source = "module Drawing exposing (..)\nimport KnottyDrawings exposing (..)\nprogram = svg 10 20 []\n";
+        let source = "module Drawing where\nimport KnottyDrawings\nprogram = svg 10 20 []\n";
         std::fs::write(&path, source).unwrap();
         let mut drawing =
             Drawing::with_renderer(path.clone(), &dir, None, SvgRenderer::Knot).unwrap();
@@ -1767,7 +1767,7 @@ scene_value document = JsonArray [JsonNull, case document.kind of
         let dir = std::env::temp_dir().join(format!("knot-render-reuse-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("Drawing.knot");
-        let source = "module Drawing exposing (..)\nimport KnottyDrawings exposing (..)\ncost :: Int -> Float\ncost n = if n == 0 then 20 else 1 + cost (n - 1)\nradius :: Float\nradius = cost 1000\nprogram = svg 800 600 [rect 10 10 40 20, circle 100 100 radius]\n";
+        let source = "module Drawing where\nimport KnottyDrawings\ncost :: Int -> Float\ncost n = if n == 0 then 20 else 1 + cost (n - 1)\nradius :: Float\nradius = cost 1000\nprogram = svg 800 600 [rect 10 10 40 20, circle 100 100 radius]\n";
         std::fs::write(&path, source).unwrap();
         let mut drawing = Drawing::new(path.clone(), &library(), None).unwrap();
         let revision = drawing.last_good().unwrap().snapshot.id().to_owned();
@@ -1794,7 +1794,7 @@ scene_value document = JsonArray [JsonNull, case document.kind of
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("Drawing.knot");
         let source = |radius| {
-            format!("module Drawing exposing (..)\nimport KnottyDrawings exposing (..)\nradius :: Float\nradius = {radius}\nprogram = svg 300 200 [circle 50 50 radius, rect 100 30 40 20]\n")
+            format!("module Drawing where\nimport KnottyDrawings\nradius :: Float\nradius = {radius}\nprogram = svg 300 200 [circle 50 50 radius, rect 100 30 40 20]\n")
         };
         std::fs::write(&path, source(10)).unwrap();
         let mut drawing = Drawing::new(path.clone(), &library(), None).unwrap();
@@ -1845,7 +1845,7 @@ scene_value document = JsonArray [JsonNull, case document.kind of
             .collect::<Vec<_>>()
             .join(", ");
         let source = |width| {
-            format!("module Drawing exposing (..)\nimport KnottyDrawings exposing (..)\nwidth :: Float\nwidth = {width}\nprogram = svg 500 400 [{shapes}]\n")
+            format!("module Drawing where\nimport KnottyDrawings\nwidth :: Float\nwidth = {width}\nprogram = svg 500 400 [{shapes}]\n")
         };
         std::fs::write(&path, source(10)).unwrap();
         let mut drawing =
@@ -1891,8 +1891,8 @@ scene_value document = JsonArray [JsonNull, case document.kind of
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("Drawing.knot");
         let dependency = dir.join("Size.knot");
-        let source = "module Drawing exposing (radius)\r\nimport KnottyDrawings exposing (..)\r\nimport Size\r\nradius :: Float\r\nradius = 10\r\nprogram = if radius == 0 then error \"cannot render\" else svg Size.width 100 [circle 20 30 radius]\r\n";
-        let size = "module Size exposing (..)\nwidth :: Float\nwidth = 100\n";
+        let source = "module Drawing (radius) where\r\nimport KnottyDrawings\r\nimport qualified Size\r\nradius :: Float\r\nradius = 10\r\nprogram = if radius == 0 then error \"cannot render\" else svg Size.width 100 [circle 20 30 radius]\r\n";
+        let size = "module Size where\nwidth :: Float\nwidth = 100\n";
         std::fs::write(&path, source).unwrap();
         std::fs::write(&dependency, size).unwrap();
         let mut drawing = Drawing::new(path.clone(), &library(), None).unwrap();
@@ -1957,11 +1957,11 @@ mod snapshot_tests {
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("Main.knot");
         let dep = dir.join("Size.knot");
-        let source = "module Main exposing\r\n  (..)\r\nimport KnottyDrawings exposing (..)\r\nimport Size\r\nprogram = svg Size.width 300 []\r\n";
+        let source = "module Main where\r\nimport KnottyDrawings\r\nimport qualified Size\r\nprogram = svg Size.width 300 []\r\n";
         std::fs::write(&file, source).unwrap();
         std::fs::write(
             &dep,
-            "module Size exposing (..)\nwidth :: Float\nwidth = 400\n",
+            "module Size where\nwidth :: Float\nwidth = 400\n",
         )
         .unwrap();
         let library = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
@@ -1981,7 +1981,7 @@ mod snapshot_tests {
         let id = drawing.last_good().unwrap().snapshot.id().to_string();
         std::fs::write(
             &dep,
-            "module Size exposing (..)\nwidth :: Float\nwidth = 500\n",
+            "module Size where\nwidth :: Float\nwidth = 500\n",
         )
         .unwrap();
         assert!(drawing.check_snapshot(&id).is_err());
@@ -1994,7 +1994,7 @@ mod snapshot_tests {
         std::fs::write(&file, source).unwrap();
         drawing.refresh();
         assert_eq!(drawing.error(), None);
-        let group = "module Main exposing (..)\nimport Types exposing (..)\nprogram = { kind = Group, common = defaultCommon, children = [] }\n";
+        let group = "module Main where\nimport Types\nprogram = Container { kind = Group, common = defaultCommon, children = [] }\n";
         std::fs::write(&file, group).unwrap();
         drawing.refresh();
         assert_eq!(drawing.error(), None);

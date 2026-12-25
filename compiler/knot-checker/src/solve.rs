@@ -21,6 +21,16 @@
 //!   interface on it is numeric or `Eq`/`Ord`/`Show` and at least one is
 //!   numeric, an `AmbiguousConstraint` error otherwise.
 //!
+//! **Record fields.** `e.field` and `e { field = v }` need the record type
+//! of `e`, and there is no constraint a scheme could carry for it. A
+//! `Constraint::Field` is solved at once if the type is already known.
+//! Otherwise it waits in `pending_fields` and is retried when the enclosing
+//! binding group has been solved, before the group is generalized. A field
+//! whose record type is then still an unknown of this group is an
+//! `UnknownRecordType` error. One whose record type belongs to an outer
+//! scope keeps waiting for that scope, and its result type moves out to
+//! that scope with it so that it is not generalized here.
+//!
 //! **The monomorphism restriction.** A group with no function-typed member
 //! (`x = 5`) doesn't generalize its constrained variables; they stay at the
 //! outer level, so a later use (`y = x + 1.0`) can still decide them, and
@@ -35,6 +45,7 @@ use crate::constrain::{Constraint, LetMember};
 use crate::error::{TypeError, TypeErrorKind, UnifyError};
 use crate::interface::instance::{reduce, reduce_error_kind, InstanceTable, Residual};
 use crate::print::Printer;
+use crate::record::RecordTable;
 use crate::ty::{Scheme, Structure};
 use crate::unify::{structure_children, unify};
 use crate::var::{Substitution, TypeVarId};
@@ -106,12 +117,15 @@ pub fn solve_module(
     sub: &mut Substitution,
     env: &mut SchemeEnv,
     table: &InstanceTable,
+    records: &RecordTable,
     constraint: &Constraint,
 ) -> SolveResult {
     let mut solver = Solver {
         sub,
         env,
         table,
+        records,
+        pending_fields: Vec::new(),
         local_env: HashMap::new(),
         given: HashMap::new(),
         pending: Vec::new(),
@@ -121,6 +135,7 @@ pub fn solve_module(
     };
     solver.sub.set_level(0);
     solver.solve(constraint);
+    solver.close_fields(None);
     solver.close_module();
     solver.report_holes();
     SolveResult {
@@ -131,10 +146,20 @@ pub fn solve_module(
     }
 }
 
+/// A `Constraint::Field` whose record type is not known yet.
+struct PendingField {
+    span: Span,
+    record: TypeVarId,
+    field: String,
+    result: TypeVarId,
+}
+
 struct Solver<'a> {
     sub: &'a mut Substitution,
     env: &'a mut SchemeEnv,
     table: &'a InstanceTable,
+    records: &'a RecordTable,
+    pending_fields: Vec<PendingField>,
     local_env: HashMap<TypeVarId, Scheme>,
     given: HashMap<TypeVarId, HashSet<String>>,
     pending: Vec<PendingInstance>,
@@ -253,6 +278,30 @@ impl Solver<'_> {
                     }
                 }
                 Constraint::Hole { span, ty } => self.holes.push((*span, *ty)),
+                Constraint::Field {
+                    span,
+                    record,
+                    field,
+                    result,
+                } => {
+                    let pending = PendingField {
+                        span: *span,
+                        record: *record,
+                        field: field.clone(),
+                        result: *result,
+                    };
+                    if !self.solve_field(&pending) {
+                        self.pending_fields.push(pending);
+                    }
+                }
+                Constraint::RecordFields {
+                    span,
+                    ctor,
+                    ctor_ty,
+                    fields,
+                    result,
+                    complete,
+                } => self.solve_record_fields(*span, ctor, *ctor_ty, fields, *result, *complete),
                 Constraint::Let {
                     level,
                     top_level,
@@ -271,6 +320,7 @@ impl Solver<'_> {
                     }
                     self.sub.set_level(level + 1);
                     self.solve(header_con);
+                    self.close_fields(Some(*level));
                     self.sub.set_level(*level);
 
                     let schemes = self.close_group(*level, members, pattern_tys, *generalize);
@@ -290,11 +340,130 @@ impl Solver<'_> {
                     }
                     self.sub.set_level(level + 1);
                     self.solve(body);
+                    self.close_fields(Some(*level));
                     self.sub.set_level(*level);
                     self.close_group(*level, &[], &[], true);
                 }
             }
             break;
+        }
+    }
+
+    /// The argument types and result type of a constructor's type.
+    fn constructor_parts(&mut self, mut ty: TypeVarId) -> (Vec<TypeVarId>, TypeVarId) {
+        let mut args = Vec::new();
+        while let Some(Structure::Fn(arg, rest)) = self.sub.head_normal(ty) {
+            args.push(arg);
+            ty = rest;
+        }
+        (args, ty)
+    }
+
+    /// Solves a field constraint if the record's type is known. Returns
+    /// false if it has to wait.
+    fn solve_field(&mut self, f: &PendingField) -> bool {
+        if self.sub.head_normal(f.record).is_none() && !self.sub.is_rigid(f.record) {
+            return false;
+        }
+        match self.records.field_of(self.sub, f.record, &f.field) {
+            Some(ty) => self.unify_or_report(f.span, f.result, ty),
+            None => {
+                let ty = Printer::new().ty(self.sub, f.record);
+                self.error(
+                    f.span,
+                    TypeErrorKind::NoField {
+                        ty,
+                        field: f.field.clone(),
+                    },
+                );
+            }
+        }
+        true
+    }
+
+    /// Retries the waiting field constraints until none makes progress, then
+    /// settles the ones a group at `level` owns. `None` closes the module.
+    fn close_fields(&mut self, level: Option<u32>) {
+        loop {
+            let waiting = std::mem::take(&mut self.pending_fields);
+            let before = waiting.len();
+            for f in waiting {
+                if !self.solve_field(&f) {
+                    self.pending_fields.push(f);
+                }
+            }
+            if self.pending_fields.len() == before {
+                break;
+            }
+        }
+        for f in std::mem::take(&mut self.pending_fields) {
+            match level {
+                Some(level) if !self.is_inner(f.record, level) => {
+                    for v in free_vars(self.sub, f.result) {
+                        self.sub.lower_level(v, level);
+                    }
+                    self.pending_fields.push(f);
+                }
+                _ => self.error(
+                    f.span,
+                    TypeErrorKind::UnknownRecordType {
+                        field: f.field.clone(),
+                    },
+                ),
+            }
+        }
+    }
+
+    fn solve_record_fields(
+        &mut self,
+        span: Span,
+        ctor: &Ref,
+        ctor_ty: TypeVarId,
+        fields: &[(String, TypeVarId)],
+        result: TypeVarId,
+        complete: bool,
+    ) {
+        let name = crate::print::ref_name(ctor);
+        let Some(info) = self.records.of_ctor(ctor).cloned() else {
+            // Name resolution reports an unresolved constructor itself.
+            if !matches!(ctor, Ref::Unresolved(_)) {
+                self.error(span, TypeErrorKind::NotARecordConstructor(name));
+            }
+            return;
+        };
+        let (args, record) = self.constructor_parts(ctor_ty);
+        if args.len() != info.fields.len() {
+            return;
+        }
+        self.unify_or_report(span, result, record);
+        for (field, ty) in fields {
+            match info.index(field) {
+                Some(index) => self.unify_or_report(span, args[index], *ty),
+                None => {
+                    let ty = Printer::new().ty(self.sub, record);
+                    self.error(
+                        span,
+                        TypeErrorKind::NoField {
+                            ty,
+                            field: field.clone(),
+                        },
+                    );
+                }
+            }
+        }
+        let missing: Vec<String> = info
+            .field_names()
+            .filter(|declared| !fields.iter().any(|(given, _)| given == declared))
+            .map(str::to_string)
+            .collect();
+        if complete && !missing.is_empty() {
+            self.error(
+                span,
+                TypeErrorKind::MissingFields {
+                    ctor: name,
+                    fields: missing,
+                },
+            );
         }
     }
 
@@ -711,13 +880,6 @@ fn copy_structure(
                 .iter()
                 .map(|e| copy_structure(sub, *e, mapping))
                 .collect(),
-        ),
-        Structure::Record(fields, ext) => Structure::Record(
-            fields
-                .iter()
-                .map(|(k, v)| (k.clone(), copy_structure(sub, *v, mapping)))
-                .collect(),
-            ext.map(|e| copy_structure(sub, e, mapping)),
         ),
         Structure::Unit => Structure::Unit,
         Structure::VarApp(f, args) => {

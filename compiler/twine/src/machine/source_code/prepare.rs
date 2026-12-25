@@ -234,11 +234,6 @@ pub(super) fn rewrite(
                             pending.push(child);
                         }
                         Pattern::Ctor(_, fields) | Pattern::Tuple(fields) => pending.extend(fields),
-                        Pattern::Record(fields) => {
-                            for (_, id) in fields {
-                                local(id)?;
-                            }
-                        }
                         _ => {}
                     }
                 }
@@ -249,18 +244,7 @@ pub(super) fn rewrite(
                 expression(field)?;
             }
         }
-        Kind::Record(fields) => {
-            for (_, field) in fields {
-                expression(field)?;
-            }
-        }
         Kind::Dict(fields) => {
-            for (_, field) in fields {
-                expression(field)?;
-            }
-        }
-        Kind::RecordUpdate(base, fields) => {
-            expression(base)?;
             for (_, field) in fields {
                 expression(field)?;
             }

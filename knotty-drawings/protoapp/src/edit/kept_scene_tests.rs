@@ -431,7 +431,7 @@ fn a_revision_that_fails_falls_back_and_the_next_one_keeps_values_again() {
 }
 fn a_revision_that_fails(scenes: Scenes) {
     let source = |radius: &str| {
-        format!("module Drawing exposing (..)\nimport KnottyDrawings exposing (..)\nradius :: Float\nradius = {radius}\nprogram = svg 200 100 [circle 20 30 radius, rect 1 2 3 4]\n")
+        format!("module Drawing where\nimport KnottyDrawings\nradius :: Float\nradius = {radius}\nprogram = svg 200 100 [circle 20 30 radius, rect 1 2 3 4]\n")
     };
     let mut pair = Pair::new(&source("12"), scenes);
     let save = |pair: &mut Pair, radius: &str| {

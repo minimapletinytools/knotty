@@ -15,7 +15,7 @@ use knot_checker::{
     ty::Structure,
     var::{Substitution, TypeVarId},
 };
-use knot_syntax::ast::decl::{Exposing, Fixity};
+use knot_syntax::ast::decl::{Exports, Fixity};
 use live::{route, Live};
 use std::{
     collections::{HashMap, VecDeque},
@@ -28,18 +28,27 @@ pub enum Data {
     Literal(knot_core::Literal),
     Constructor(GlobalName, Vec<Data>),
     Tuple(Vec<Data>),
-    Record(BTreeMap<String, Data>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Ty {
     Named(String, Vec<Ty>),
     Tuple(Vec<Ty>),
-    Record(BTreeMap<String, Ty>),
     Function(Box<Ty>, Box<Ty>),
     Unit,
 }
 impl Ty {
+    /// `Feed value`: an input's current value and its pin.
+    pub fn feed(value: &Ty) -> Self {
+        Self::Named("Feed".into(), vec![value.clone()])
+    }
+    /// The type of the input a `Feed` is for.
+    pub fn fed(&self) -> Option<&Ty> {
+        match self {
+            Self::Named(name, args) if name == "Feed" => args.first(),
+            _ => None,
+        }
+    }
     pub fn read(sub: &mut Substitution, id: TypeVarId) -> Result<Self, EditError> {
         Ok(match sub.head_normal(id) {
             Some(Structure::App(r, args)) => Self::Named(
@@ -56,20 +65,6 @@ impl Ty {
                     .map(|t| Self::read(sub, t))
                     .collect::<Result<_, _>>()?,
             ),
-            Some(Structure::Record(mut fs, mut extension)) => {
-                while let Some(row) = extension {
-                    let Some(Structure::Record(more, rest)) = sub.head_normal(row) else {
-                        return unsupported("reverse traversal requires closed record types");
-                    };
-                    fs.extend(more);
-                    extension = rest;
-                }
-                Self::Record(
-                    fs.into_iter()
-                        .map(|(n, t)| Ok((n, Self::read(sub, t)?)))
-                        .collect::<Result<_, EditError>>()?,
-                )
-            }
             Some(Structure::Fn(a, b)) => {
                 Self::Function(Box::new(Self::read(sub, a)?), Box::new(Self::read(sub, b)?))
             }
@@ -89,13 +84,6 @@ impl Ty {
             Self::Tuple(ts) => format!(
                 "({})",
                 ts.iter().map(Self::source).collect::<Vec<_>>().join(", ")
-            ),
-            Self::Record(fs) => format!(
-                "{{ {} }}",
-                fs.iter()
-                    .map(|(n, t)| format!("{n} : {}", t.source()))
-                    .collect::<Vec<_>>()
-                    .join(", ")
             ),
             Self::Function(a, b) => format!("({} -> {})", a.source(), b.source()),
             Self::Unit => "()".into(),
@@ -144,13 +132,6 @@ impl Data {
                     .collect::<Result<Vec<_>, _>>()?
                     .join(", ")
             ),
-            Self::Record(fs) => format!(
-                "{{ {} }}",
-                fs.iter()
-                    .map(|(n, v)| Ok(format!("{n} = {}", v.source()?)))
-                    .collect::<Result<Vec<_>, EditError>>()?
-                    .join(", ")
-            ),
             _ => return Err(EditError::NonFinite),
         })
     }
@@ -172,17 +153,17 @@ pub(super) fn global_source(n: &GlobalName) -> String {
 /// True if `name` is an operator, which is written `(name)` when it is not
 /// between its arguments.
 pub(super) fn symbolic(name: &str) -> bool {
-    name.chars()
+    name.bytes()
         .next()
-        .is_some_and(|c| "+-*/<>=:&|^!%.".contains(c))
+        .is_some_and(knot_syntax::lex::operator::is_operator_char)
 }
 /// Return the `import` lines of the query module, one for each module in
 /// `modules`, given as its name and the values it exports.
 ///
-/// Each line exposes the module's operators, because `global_source` can only
-/// write an operator unqualified. An operator that two modules export, or
-/// that the Prelude exports, is left out: unqualified, it could name the
-/// wrong function.
+/// Every module is imported qualified. A second line brings in the module's
+/// operators, because `global_source` can only write an operator unqualified.
+/// An operator that two modules export, or that the Prelude exports, is left
+/// out: unqualified, it would be ambiguous.
 fn operator_imports(modules: &[(Vec<String>, Vec<String>)]) -> String {
     let mut owners = BTreeMap::<&str, usize>::new();
     for (_, values) in modules {
@@ -209,10 +190,12 @@ fn operator_imports(modules: &[(Vec<String>, Vec<String>)]) -> String {
                 .map(|name| format!("({name})"))
                 .collect::<Vec<_>>();
             operators.sort();
+            let module = module.join(".");
+            let qualified = format!("import qualified {module}\n");
             if operators.is_empty() {
-                format!("import {}\n", module.join("."))
+                qualified
             } else {
-                format!("import {} exposing ({})\n", module.join("."), operators.join(", "))
+                format!("{qualified}import {module} ({})\n", operators.join(", "))
             }
         })
         .collect()
@@ -235,6 +218,7 @@ pub(super) struct ProbeContext {
     /// The text the entry module, the last of `type_modules`, was parsed
     /// from, including the suffix of the snapshot's `EntryExtension`.
     entry_source: String,
+    records: Arc<records::RecordIndex>,
 }
 struct CheckedProbe {
     program: Arc<knot_checker::program::TypedProgram>,
@@ -365,14 +349,14 @@ impl ProbeContext {
                 continue;
             }
             // A module that exports everything already exposes the full probe scope.
-            if m.exposes_all {
+            if m.exports_all {
                 interfaces.push(m.interface.clone());
                 continue;
             }
             let mut raw =
                 knot_syntax::parse(&m.source).map_err(|e| EditError::Parse(e.render(&m.source)))?;
             // Private bindings are visible only to internal, fully checked probes.
-            raw.exposing = Exposing::All;
+            raw.exports = Exports::All;
             interfaces.push(Arc::new(
                 CheckedInterface::from_program(&m.program, &raw).map_err(EditError::Check)?,
             ));
@@ -392,7 +376,7 @@ impl ProbeContext {
             )
             .collect::<Vec<(Vec<String>, Vec<String>)>>();
         let header = format!(
-            "module TwineTraversalQuery exposing (..)\n{}\n",
+            "module TwineTraversalQuery where\n{}\n",
             operator_imports(&imported)
         );
         if interfaces.iter().any(|i| i.name == ["TwineTraversalQuery"]) {
@@ -437,6 +421,9 @@ impl ProbeContext {
                 _ => Default::default(),
             },
             monomorphic_globals: Default::default(),
+            records: Arc::new(records::RecordIndex::new(
+                type_modules.iter().map(Arc::as_ref),
+            )),
             type_modules,
             entry_source,
         })
@@ -486,6 +473,9 @@ impl Probes {
         )?);
         let _ = checked.frame.set(plan.clone());
         Ok(plan)
+    }
+    pub(super) fn records(&self) -> &Arc<records::RecordIndex> {
+        &self.context.records
     }
     pub fn from_context(context: Arc<ProbeContext>, limits: EditLimits) -> Self {
         Self {
@@ -756,14 +746,6 @@ fn decode(
         ValueView::Literal(l) => return Ok(Data::Literal(l.clone())),
         ValueView::Constructor(n, len) => (Data::Constructor(n.clone(), vec![]), len),
         ValueView::Tuple(len) => (Data::Tuple(vec![]), len),
-        ValueView::Record(fs) => (
-            Data::Record(
-                fs.iter()
-                    .map(|f| (f.to_string(), Data::Tuple(vec![])))
-                    .collect(),
-            ),
-            fs.len(),
-        ),
         _ => return unsupported("functions, native values and IO have no source materializer"),
     };
     let mut values = vec![];
@@ -777,9 +759,81 @@ fn decode(
     Ok(match tag {
         Data::Constructor(n, _) => Data::Constructor(n, values),
         Data::Tuple(_) => Data::Tuple(values),
-        Data::Record(fs) => Data::Record(fs.into_keys().zip(values).collect()),
         _ => unreachable!(),
     })
+}
+/// The most values of one request that `holds_rearrangement` reads.
+const ARRANGEMENT_SEARCH_VALUES: usize = 100_000;
+
+/// True if the request at `root` holds a `Prelude.Arranged` that can move,
+/// delete or insert an element. With `below_root`, the constructor of `root`
+/// itself does not count.
+///
+/// An arrangement whose entries are `From 0`, `From 1`, ... in order keeps
+/// every element it names in place, so it does not count: it can only delete
+/// elements after the named ones, and then no list fits it. Functions are
+/// skipped. The search keeps its own stack, so a long positional request does
+/// not run into a depth limit.
+fn holds_rearrangement(
+    s: &mut twine::Session,
+    root: ValueHandle,
+    below_root: bool,
+) -> Result<bool, EditError> {
+    let prelude = |name: &GlobalName, wanted: &str| name.module == ["Prelude"] && name.name == wanted;
+    let mut pending = vec![(root, below_root)];
+    let mut read = 0usize;
+    while let Some((value, skip)) = pending.pop() {
+        read += 1;
+        if read > ARRANGEMENT_SEARCH_VALUES {
+            return out_of_budget("request is too large to search for a list arrangement");
+        }
+        let (arranged, fields) = match s.view(value)? {
+            ValueView::Constructor(name, fields) => (!skip && prelude(name, "Arranged"), fields),
+            ValueView::Tuple(fields) => (false, fields),
+            _ => continue,
+        };
+        let mut children = Vec::with_capacity(fields);
+        for child in s.children(value, 0, fields)? {
+            children.push(s.force(child.handle)?);
+        }
+        if !arranged {
+            pending.extend(children.into_iter().map(|child| (child, false)));
+            continue;
+        }
+        // Walk the entries of `Arranged entries tail`.
+        let Some(mut entries) = children.first().copied() else {
+            return Err(EditError::Internal("arrangement without entries".into()));
+        };
+        let mut expected = 0i64;
+        loop {
+            read += 1;
+            if read > ARRANGEMENT_SEARCH_VALUES {
+                return out_of_budget("request is too large to search for a list arrangement");
+            }
+            // The end of the entries: every one was in order.
+            if !matches!(s.view(entries)?, ValueView::Constructor(_, 2)) {
+                break;
+            }
+            let cell = s.children(entries, 0, 2)?;
+            let [entry, rest] = cell.as_slice() else {
+                break;
+            };
+            let (entry, rest) = (s.force(entry.handle)?, rest.handle);
+            let from = matches!(s.view(entry)?, ValueView::Constructor(name, 2) if prelude(name, "From"));
+            if !from {
+                return Ok(true);
+            }
+            let parts = s.children(entry, 0, 2)?;
+            let index = s.force(parts[0].handle)?;
+            if !matches!(s.view(index)?, ValueView::Literal(knot_core::Literal::Int(n)) if *n == expected) {
+                return Ok(true);
+            }
+            expected += 1;
+            pending.push((s.force(parts[1].handle)?, false));
+            entries = s.force(rest)?;
+        }
+    }
+    Ok(false)
 }
 pub(super) fn indent(s: &str) -> String {
     s.lines().map(|l| format!("  {l}\n")).collect()
@@ -804,7 +858,7 @@ mod tests {
         // `+++` is in two modules and `+` is the Prelude's.
         assert_eq!(
             imports,
-            "import Lib exposing ((<+>))\nimport Main exposing ((|>|))\nimport Prelude\n"
+            "import qualified Lib\nimport Lib ((<+>))\nimport qualified Main\nimport Main ((|>|))\nimport qualified Prelude\n"
         );
     }
     #[test]
@@ -812,7 +866,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("knot-query-unified-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("Main.knot");
-        std::fs::write(&path, "module Main exposing (..)\ncost :: Int -> Int\ncost n = if n == 0 then 0 else 1 + cost (n - 1)\n").unwrap();
+        std::fs::write(&path, "module Main where\ncost :: Int -> Int\ncost n = if n == 0 then 0 else 1 + cost (n - 1)\n").unwrap();
         let snapshot =
             ProjectSnapshot::load(&path, &[], &Default::default(), None, &Default::default())
                 .unwrap();
@@ -857,7 +911,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("knot-material-budget-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("Main.knot");
-        std::fs::write(&path, "module Main exposing (entry)\nentry = cost 1\ncost :: Int -> Int\ncost n = if n == 0 then 0 else 1 + cost (n - 1)\n").unwrap();
+        std::fs::write(&path, "module Main (entry) where\nentry = cost 1\ncost :: Int -> Int\ncost n = if n == 0 then 0 else 1 + cost (n - 1)\n").unwrap();
         let snapshot =
             ProjectSnapshot::load(&path, &[], &Default::default(), None, &Default::default())
                 .unwrap();
@@ -915,7 +969,7 @@ mod tests {
         let path = dir.join("Main.knot");
         std::fs::write(
             &path,
-            "module Main exposing (..)\nprogram :: Int\nprogram = 1\n",
+            "module Main where\nprogram :: Int\nprogram = 1\n",
         )
         .unwrap();
         let snapshot =
@@ -1000,7 +1054,7 @@ mod tests {
         let path = dir.join("Main.knot");
         std::fs::write(
             &path,
-            "module Main exposing (..)\nprogram :: Int\nprogram = 1\n",
+            "module Main where\nprogram :: Int\nprogram = 1\n",
         )
         .unwrap();
         let snapshot =

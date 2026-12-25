@@ -7,7 +7,7 @@
 //! subsumes `Eq a`) and sorted by variable, then interface name, so the
 //! output for a given type is deterministic.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 use knot_canonical::ast::Ref;
 
@@ -98,25 +98,6 @@ impl Printer {
                 let parts: Vec<String> = elems.iter().map(|e| self.prec(sub, *e, 0)).collect();
                 format!("({})", parts.join(", "))
             }
-            Structure::Record(fields, ext) => {
-                let (fields, tail) = flatten_record(sub, fields, ext);
-                let body: Vec<String> = fields
-                    .iter()
-                    .map(|(n, t)| format!("{n} : {}", self.prec(sub, *t, 0)))
-                    .collect();
-                match tail {
-                    None if body.is_empty() => "{}".to_string(),
-                    None => format!("{{ {} }}", body.join(", ")),
-                    Some(r) => {
-                        let r = self.var_name(sub, r);
-                        if body.is_empty() {
-                            format!("{{ {r} | }}")
-                        } else {
-                            format!("{{ {r} | {} }}", body.join(", "))
-                        }
-                    }
-                }
-            }
         }
     }
 
@@ -170,24 +151,6 @@ fn generated_name(n: usize) -> String {
     } else {
         format!("{letter}{}", n / 26)
     }
-}
-
-/// Follows a record's extension chain, merging any fields bound into it.
-fn flatten_record(
-    sub: &mut Substitution,
-    mut fields: BTreeMap<String, TypeVarId>,
-    mut ext: Option<TypeVarId>,
-) -> (BTreeMap<String, TypeVarId>, Option<TypeVarId>) {
-    while let Some(e) = ext {
-        match sub.resolve_structure(e) {
-            Some(Structure::Record(more, next)) => {
-                fields.extend(more);
-                ext = next;
-            }
-            _ => return (fields, Some(sub.find(e))),
-        }
-    }
-    (fields, None)
 }
 
 /// Drops any constraint implied by a superclass of another constraint on the

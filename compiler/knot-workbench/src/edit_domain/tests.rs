@@ -48,7 +48,7 @@ fn patch(source: &str, before: &str, replacement: &str) -> LiteralPatch {
         replacement: replacement.into(),
     }
 }
-const SOURCE: &str = "module Main exposing (..)\nwidth :: Int\nwidth = 10\nheight :: Int\nheight = 20\nprogram = width * 2\n";
+const SOURCE: &str = "module Main where\nwidth :: Int\nwidth = 10\nheight :: Int\nheight = 20\nprogram = width * 2\n";
 
 #[test]
 fn narrowing_enforces_permissions_during_actual_unravel_and_binds_exact_transition() {
@@ -108,11 +108,11 @@ fn readonly_reference_can_materialize_but_dependency_or_extension_changes_reject
     let p = Project::new();
     std::fs::write(
         p.0.join("Paint.knot"),
-        "module Paint exposing (..)\ntomato :: Int\ntomato = 10\n",
+        "module Paint where\ntomato :: Int\ntomato = 10\n",
     )
     .unwrap();
     let source =
-        "module Main exposing (..)\nimport Paint\nprogram :: Int\nprogram = Paint.tomato\n";
+        "module Main where\nimport qualified Paint\nprogram :: Int\nprogram = Paint.tomato\n";
     let extension = EntryExtension {
         imports: vec![],
         suffix: "\nexported = program\n".into(),
@@ -141,7 +141,7 @@ fn readonly_reference_can_materialize_but_dependency_or_extension_changes_reject
     ));
     std::fs::write(
         p.0.join("Paint.knot"),
-        "module Paint exposing (..)\ntomato :: Int\ntomato = 11\n",
+        "module Paint where\ntomato :: Int\ntomato = 11\n",
     )
     .unwrap();
     let changed_library = p.changed(&original, &changed);
@@ -183,7 +183,7 @@ fn byte_confinement_cannot_authorize_declaration_or_precedence_escape() {
 #[test]
 fn utf8_stale_overlapping_and_out_of_expression_patches_never_get_authority() {
     let p = Project::new();
-    let source = "module Main exposing (..)\nprogram = \"é\"\n";
+    let source = "module Main where\nprogram = \"é\"\n";
     let original = p.snapshot(source, &Default::default());
     let domain = EditDomain::entry(&original, 4096).unwrap();
     let good = patch(source, "\"é\"", "\"🍅\"");

@@ -2,7 +2,7 @@
 //! touched by a query; it never copies the session's entire heap.
 use super::*;
 mod fields;
-pub use fields::{IndexedFields, RecordFields};
+pub use fields::IndexedFields;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ThunkHandle {
@@ -201,12 +201,6 @@ impl Session {
                     .map(|(i, t)| child(Field::Index(i), *t))
                     .collect()
             }
-            Value::Record(fields) => fields
-                .iter()
-                .skip(offset)
-                .take(count)
-                .map(|(n, t)| child(Field::Named(n.clone()), *t))
-                .collect(),
             _ => vec![],
         })
     }

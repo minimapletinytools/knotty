@@ -27,9 +27,31 @@ use knot_syntax::span::Spanned;
 
 use crate::ast::{CAnnotation, CDoStmt, CExpr};
 use crate::env::Env;
-use crate::error::CanonError;
+use crate::error::{CanonError, CanonErrorKind};
 use crate::resolve::pattern::{resolve_pattern, resolve_pattern_group, resolve_pattern_shared};
 use crate::resolve::{unresolved_to_ref, NameKind};
+
+/// The new value of field `path[0]` for an update of `base` at `path`:
+/// `value` itself, or for `a.b = v` the update `base.a { b = v }`.
+fn nested_update(
+    base: &Arc<Spanned<CExpr>>,
+    path: &[String],
+    value: Spanned<CExpr>,
+    entry: knot_syntax::span::Span,
+) -> Spanned<CExpr> {
+    if path.len() == 1 {
+        return value;
+    }
+    let inner = Arc::new(Spanned::new(
+        base.span,
+        CExpr::FieldAccess(base.clone(), path[0].clone()),
+    ));
+    let value = nested_update(&inner, &path[1..], value, entry);
+    Spanned::new(
+        entry,
+        CExpr::RecordUpdate(inner, vec![(path[1].clone(), value)]),
+    )
+}
 
 pub fn resolve_expr(
     env: &mut Env,
@@ -77,6 +99,9 @@ pub fn resolve_expr(
                 Err(kind) => unresolved_to_ref(kind, name, NameKind::Value, span, errors),
             };
             CExpr::Var(r)
+        }
+        Expr::Section(side, op, operand) => {
+            crate::resolve::operator::resolve_section(env, *side, op, operand, errors)
         }
         Expr::Negate(inner) => CExpr::Negate(Arc::new(resolve_expr(env, inner, errors))),
         Expr::If(c, t, e) => CExpr::If(
@@ -130,19 +155,86 @@ pub fn resolve_expr(
         Expr::Tuple(items) => {
             CExpr::Tuple(items.iter().map(|e| resolve_expr(env, e, errors)).collect())
         }
-        Expr::Record(fields) => CExpr::Record(
-            fields
-                .iter()
-                .map(|(name, value)| (name.clone(), resolve_expr(env, value, errors)))
-                .collect(),
-        ),
-        Expr::RecordUpdate(base, fields) => CExpr::RecordUpdate(
-            Arc::new(resolve_expr(env, base, errors)),
-            fields
-                .iter()
-                .map(|(name, value)| (name.clone(), resolve_expr(env, value, errors)))
-                .collect(),
-        ),
+        Expr::Record(ctor, fields) => {
+            let name = &ctor.node;
+            let (r, info) = match env.resolve_ctor(name) {
+                Ok(ok) => ok,
+                Err(kind) => (
+                    unresolved_to_ref(kind, name, NameKind::Ctor, ctor.span, errors),
+                    None,
+                ),
+            };
+            let mut seen: Vec<&String> = Vec::new();
+            for (field, value) in fields {
+                if seen.contains(&field) {
+                    errors.push(CanonError::new(
+                        CanonErrorKind::DuplicateField(field.clone()),
+                        value.span,
+                    ));
+                }
+                seen.push(field);
+            }
+            match info.as_ref().map(|info| &info.fields) {
+                Some(Some(declared)) => {
+                    for (field, value) in fields {
+                        if !declared.contains(field) {
+                            errors.push(CanonError::new(
+                                CanonErrorKind::UnknownField {
+                                    ctor: name.clone(),
+                                    field: field.clone(),
+                                },
+                                value.span,
+                            ));
+                        }
+                    }
+                    let missing: Vec<String> = declared
+                        .iter()
+                        .filter(|d| !seen.contains(d))
+                        .cloned()
+                        .collect();
+                    if !missing.is_empty() {
+                        errors.push(CanonError::new(
+                            CanonErrorKind::MissingFields {
+                                ctor: name.clone(),
+                                fields: missing,
+                            },
+                            span,
+                        ));
+                    }
+                }
+                Some(None) => errors.push(CanonError::new(
+                    CanonErrorKind::NotARecordConstructor(name.clone()),
+                    span,
+                )),
+                None => {}
+            }
+            CExpr::Record(
+                r,
+                fields
+                    .iter()
+                    .map(|(name, value)| (name.clone(), resolve_expr(env, value, errors)))
+                    .collect(),
+            )
+        }
+        Expr::RecordUpdate(base, fields) => {
+            let base = Arc::new(resolve_expr(env, base, errors));
+            let mut updates: Vec<(String, Spanned<CExpr>)> = Vec::new();
+            for (path, value) in fields {
+                let value = resolve_expr(env, value, errors);
+                let entry = knot_syntax::span::Span::new(path.span.start, value.span.end);
+                if updates.iter().any(|(name, _)| *name == path.node[0]) {
+                    errors.push(CanonError::new(
+                        CanonErrorKind::DuplicateField(path.node[0].clone()),
+                        entry,
+                    ));
+                }
+                updates.push((
+                    path.node[0].clone(),
+                    nested_update(&base, &path.node, value, entry),
+                ));
+            }
+            CExpr::RecordUpdate(base, updates)
+        }
         Expr::FieldAccess(base, field) => {
             CExpr::FieldAccess(Arc::new(resolve_expr(env, base, errors)), field.clone())
         }

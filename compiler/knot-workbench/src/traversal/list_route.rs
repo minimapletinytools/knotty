@@ -47,7 +47,7 @@ impl Walker<'_> {
             return Ok(false);
         };
         if list != "List"
-            || constraint != "ListConstriction"
+            || constraint != "SimpleListConstriction"
             || field_requests::payload(head).is_some()
         {
             return Ok(false);

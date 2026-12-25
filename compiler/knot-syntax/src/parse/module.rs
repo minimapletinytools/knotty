@@ -1,9 +1,9 @@
-//! Module header, imports, and `exposing`. Wraps `parse_decls` (decl.rs) with
+//! Module header, export list and imports. Wraps `parse_decls` (decl.rs) with
 //! the pieces that only a full module needs; the bare declaration list is kept
 //! reusable on its own since most of the test corpus is fragments below the
 //! module level (see decl.rs's doc comment).
 
-use crate::ast::decl::{ExposedItem, Exposing, Import, Module};
+use crate::ast::decl::{ExposedItem, Exports, Import, ImportNames, Module};
 use crate::error::{ErrorKind, ParseError};
 use crate::span::Span;
 use crate::state::ParseState;
@@ -15,7 +15,7 @@ impl<'a> ParseState<'a> {
     /// recovery.
     pub fn parse_module(&mut self) -> Result<Module, ParseError> {
         self.skip_trivia()?;
-        let (name, exposing) = self.module_header()?;
+        let (name, exports) = self.module_header()?;
         self.skip_trivia()?;
         let mut imports = Vec::new();
         loop {
@@ -40,48 +40,88 @@ impl<'a> ParseState<'a> {
         }
         Ok(Module {
             name,
-            exposing,
+            exports,
             imports,
             decls,
         })
     }
 
-    fn module_header(&mut self) -> Result<(Vec<String>, Exposing), ParseError> {
+    fn module_header(&mut self) -> Result<(Vec<String>, Exports), ParseError> {
         self.expect_keyword("module")?;
         self.skip_trivia()?;
         let name = self.dotted_upper_path()?;
         self.skip_trivia()?;
-        self.expect_keyword("exposing")?;
-        self.skip_trivia()?;
-        let exposing = self.exposing_list()?;
-        Ok((name, exposing))
+        self.reject_exposing("a module header is `module M (names) where`, or `module M where` to export everything")?;
+        let exports = if self.peek() == Some(b'(') {
+            Exports::Some(self.name_list()?)
+        } else {
+            Exports::All
+        };
+        self.expect_keyword("where")?;
+        Ok((name, exports))
     }
 
+    /// `import [qualified] M [as X] [(names) | hiding (names)]`. The import ends
+    /// at the first token that is not indented past the `import` keyword.
     fn import_decl(&mut self) -> Result<Import, ParseError> {
-        self.expect_keyword("import")?;
-        self.skip_trivia()?;
-        let module = self.dotted_upper_path()?;
-        self.skip_trivia()?;
-        let alias = if self.peek_keyword("as") {
-            self.expect_keyword("as")?;
-            self.skip_trivia()?;
-            Some(self.upper_ident_segment()?.node)
-        } else {
-            None
-        };
-        self.skip_trivia()?;
-        let exposing = if self.peek_keyword("exposing") {
-            self.expect_keyword("exposing")?;
-            self.skip_trivia()?;
-            Some(self.exposing_list()?)
-        } else {
-            None
-        };
-        Ok(Import {
-            module,
-            alias,
-            exposing,
+        self.with_indent(|state| {
+            state.expect_keyword("import")?;
+            let qualified = state.import_word("qualified")?;
+            state.skip_trivia()?;
+            let module = state.dotted_upper_path()?;
+            let alias = if state.import_word("as")? {
+                state.skip_trivia()?;
+                Some(state.upper_ident_segment()?.node)
+            } else {
+                None
+            };
+            let names = if state.import_word("hiding")? {
+                state.skip_trivia()?;
+                ImportNames::Hiding(state.name_list()?)
+            } else {
+                let end = state.clone();
+                state.skip_trivia()?;
+                if state.continues_layout() {
+                    state.reject_exposing("an import list follows the module name: `import M (names)`; `import M` brings in everything")?;
+                }
+                if state.continues_layout() && state.peek() == Some(b'(') {
+                    ImportNames::Only(state.name_list()?)
+                } else {
+                    *state = end;
+                    ImportNames::All
+                }
+            };
+            Ok(Import {
+                module,
+                qualified,
+                alias,
+                names,
+            })
         })
+    }
+
+    /// Consumes `word` if it is the import's next token. These words are
+    /// ordinary identifiers everywhere else.
+    fn import_word(&mut self, word: &'static str) -> Result<bool, ParseError> {
+        let checkpoint = self.clone();
+        self.skip_trivia()?;
+        if self.continues_layout() && self.peek_keyword(word) {
+            self.expect_keyword(word)?;
+            Ok(true)
+        } else {
+            *self = checkpoint;
+            Ok(false)
+        }
+    }
+
+    fn reject_exposing(&self, message: &str) -> Result<(), ParseError> {
+        if !self.peek_keyword("exposing") {
+            return Ok(());
+        }
+        Err(ParseError::new(
+            ErrorKind::Custom(message.to_string()),
+            Span::new(self.pos.offset, self.pos.offset + "exposing".len() as u32),
+        ))
     }
 
     /// A dot-separated all-uppercase path (`Geometry`, `Geometry.Shapes`). Not
@@ -98,28 +138,27 @@ impl<'a> ParseState<'a> {
         Ok(segments)
     }
 
-    fn exposing_list(&mut self) -> Result<Exposing, ParseError> {
+    /// The parenthesized names of an export list, an import list or a `hiding`
+    /// list. It may be empty.
+    fn name_list(&mut self) -> Result<Vec<ExposedItem>, ParseError> {
         self.expect_byte(b'(')?;
         self.skip_trivia()?;
-        if self.peek() == Some(b'.') && self.peek_at(1) == Some(b'.') {
-            self.expect_dotdot()?;
-            self.skip_trivia()?;
-            self.expect_byte(b')')?;
-            return Ok(Exposing::All);
-        }
-        let mut items = vec![self.exposed_item()?];
-        self.skip_trivia()?;
-        while self.peek() == Some(b',') {
-            self.bump();
-            self.skip_trivia()?;
+        let mut items = Vec::new();
+        if self.peek() != Some(b')') {
             items.push(self.exposed_item()?);
             self.skip_trivia()?;
+            while self.peek() == Some(b',') {
+                self.bump();
+                self.skip_trivia()?;
+                items.push(self.exposed_item()?);
+                self.skip_trivia()?;
+            }
         }
         self.expect_byte(b')')?;
-        Ok(Exposing::Some(items))
+        Ok(items)
     }
 
-    /// `distance`, `(+++)`, `Point`, or `Shape(..)`. An operator is exposed
+    /// `distance`, `(+++)`, `Point`, or `Shape(..)`. An operator is listed
     /// by its parenthesized name, like Haskell's `module M ((+++)) where`.
     fn exposed_item(&mut self) -> Result<ExposedItem, ParseError> {
         self.skip_trivia()?;
@@ -145,111 +184,115 @@ impl<'a> ParseState<'a> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn module_header_explicit_exposing() {
-        let mut s = ParseState::new("module Geometry exposing (Point, distance, Shape(..))");
-        let m = s.parse_module().unwrap();
-        assert_eq!(m.name, vec!["Geometry".to_string()]);
-        let Exposing::Some(items) = m.exposing else {
-            panic!("expected Some")
-        };
-        assert_eq!(
-            items,
-            vec![
-                ExposedItem::TypeOnly("Point".to_string()),
-                ExposedItem::Value("distance".to_string()),
-                ExposedItem::TypeWithVariants("Shape".to_string()),
-            ]
-        );
+    fn module(src: &str) -> Module {
+        ParseState::new(src)
+            .parse_module()
+            .unwrap_or_else(|e| panic!("{src}: {}", e.render(src)))
+    }
+
+    /// The single import of a module that holds only that import.
+    fn import(src: &str) -> Import {
+        let m = module(&format!("module Example where\n\n{src}\n\nx = 1"));
+        assert_eq!((m.imports.len(), m.decls.len()), (1, 1), "{src}");
+        m.imports.into_iter().next().unwrap()
+    }
+
+    fn value(name: &str) -> ExposedItem {
+        ExposedItem::Value(name.to_string())
+    }
+
+    fn message(src: &str) -> String {
+        ParseState::new(src).parse_module().unwrap_err().render(src)
     }
 
     #[test]
-    fn operators_can_be_exposed_and_imported() {
-        let src = "module Vec exposing ((|+|), scale)\n\nimport Map exposing ((<+>), get)\n\nx = 1";
-        let m = ParseState::new(src).parse_module().unwrap();
+    fn export_lists_name_values_types_and_operators() {
+        let m = module("module Geometry (Point, distance, Shape(..), (|+|)) where");
+        assert_eq!(m.name, vec!["Geometry".to_string()]);
         assert_eq!(
-            m.exposing,
-            Exposing::Some(vec![
-                ExposedItem::Value("|+|".to_string()),
-                ExposedItem::Value("scale".to_string()),
+            m.exports,
+            Exports::Some(vec![
+                ExposedItem::TypeOnly("Point".to_string()),
+                value("distance"),
+                ExposedItem::TypeWithVariants("Shape".to_string()),
+                value("|+|"),
             ])
         );
-        assert_eq!(
-            m.imports[0].exposing,
-            Some(Exposing::Some(vec![
-                ExposedItem::Value("<+>".to_string()),
-                ExposedItem::Value("get".to_string()),
-            ]))
-        );
+        assert_eq!(module("module M () where").exports, Exports::Some(vec![]));
     }
 
     #[test]
-    fn module_header_wildcard_exposing() {
-        let src = "module Geometry exposing (..)\n\ntype alias Point = { x : Float, y : Float }";
-        let m = ParseState::new(src).parse_module().unwrap();
-        assert_eq!(m.exposing, Exposing::All);
+    fn a_header_without_a_list_exports_everything() {
+        let m = module("module Geometry.Shapes where\n\ndata Point = Point { x :: Float, y :: Float }");
+        assert_eq!(m.name, vec!["Geometry".to_string(), "Shapes".to_string()]);
+        assert_eq!(m.exports, Exports::All);
         assert_eq!(m.decls.len(), 1);
     }
 
     #[test]
-    fn dotted_module_name() {
-        let src = "module Geometry.Shapes exposing (..)\n\nx = 1";
-        let m = ParseState::new(src).parse_module().unwrap();
-        assert_eq!(m.name, vec!["Geometry".to_string(), "Shapes".to_string()]);
+    fn plain_qualified_and_renamed_imports() {
+        for (src, qualified, alias) in [
+            ("import Map", false, None),
+            ("import qualified Map", true, None),
+            ("import qualified Map as M", true, Some("M")),
+            ("import Map as M", false, Some("M")),
+        ] {
+            let i = import(src);
+            assert_eq!(i.module, vec!["Map".to_string()]);
+            assert_eq!((i.qualified, i.alias.as_deref()), (qualified, alias), "{src}");
+            assert_eq!(i.names, ImportNames::All);
+        }
     }
 
     #[test]
-    fn import_qualified() {
-        let src = "module Example exposing (..)\n\nimport List\n\ndouble xs = List.map xs xs";
-        let m = ParseState::new(src).parse_module().unwrap();
-        assert_eq!(m.imports.len(), 1);
-        assert_eq!(m.imports[0].module, vec!["List".to_string()]);
-        assert!(m.imports[0].alias.is_none());
-        assert!(m.imports[0].exposing.is_none());
+    fn import_and_hiding_lists() {
+        let items = vec![
+            value("a"),
+            value("b"),
+            ExposedItem::TypeWithVariants("T".to_string()),
+            value("+++"),
+        ];
+        assert_eq!(
+            import("import M (a, b, T(..), (+++))").names,
+            ImportNames::Only(items.clone())
+        );
+        assert_eq!(
+            import("import M hiding\n  (a, b, T(..), (+++))").names,
+            ImportNames::Hiding(items)
+        );
+        assert_eq!(import("import M ()").names, ImportNames::Only(vec![]));
+        let i = import("import qualified M as N hiding (a)");
+        assert!(i.qualified && i.alias.as_deref() == Some("N"));
+        assert_eq!(i.names, ImportNames::Hiding(vec![value("a")]));
     }
 
     #[test]
-    fn import_aliased() {
-        let src = "module Example exposing (..)\n\nimport Map as M\n\nx = 1";
-        let m = ParseState::new(src).parse_module().unwrap();
-        assert_eq!(m.imports[0].alias, Some("M".to_string()));
+    fn an_import_ends_before_the_next_declaration() {
+        let m = module(
+            "module M where\nimport A\nimport B as C\n(+++) a b = a\nas = 1\nhiding = 2\nexposing = 3",
+        );
+        assert_eq!((m.imports.len(), m.decls.len()), (2, 4));
+        let m = module("module M where\nimport A\nqualified = 1");
+        assert_eq!((m.imports.len(), m.decls.len()), (1, 1));
     }
 
     #[test]
-    fn import_exposing_some() {
-        let src =
-            "module Example exposing (..)\n\nimport String exposing (length, concat)\n\nx = 1";
-        let m = ParseState::new(src).parse_module().unwrap();
-        let Some(Exposing::Some(items)) = &m.imports[0].exposing else {
-            panic!("expected Some(Some)")
-        };
-        assert_eq!(items.len(), 2);
-    }
-
-    #[test]
-    fn import_exposing_wildcard() {
-        let src = "module Example exposing (..)\n\nimport String exposing (..)\n\nx = 1";
-        let m = ParseState::new(src).parse_module().unwrap();
-        assert_eq!(m.imports[0].exposing, Some(Exposing::All));
-    }
-
-    #[test]
-    fn multiple_imports() {
-        let src = "module Example exposing (..)\n\nimport List\nimport Map as M\n\nx = 1";
-        let m = ParseState::new(src).parse_module().unwrap();
-        assert_eq!(m.imports.len(), 2);
+    fn exposing_names_its_replacement() {
+        assert!(message("module M exposing (..)\nx = 1").contains("module M where"));
+        assert!(message("module M where\nimport N exposing (a)\nx = 1").contains("import M (names)"));
+        assert!(ParseState::new("module M (..) where").parse_module().is_err());
+        assert!(ParseState::new("module M (a)\nx = 1").parse_module().is_err());
     }
 
     #[test]
     fn full_module_with_multiple_declarations() {
-        let src = "module Geometry exposing (Point, distance)\n\nimport List\n\ntype alias Point = { x : Float, y : Float }\n\ndistance :: Point -> Point -> Float\ndistance a b = 0.0";
-        let m = ParseState::new(src).parse_module().unwrap();
-        assert_eq!(m.decls.len(), 2);
+        let src = "module Geometry (Point, distance) where\n\nimport qualified List\n\ndata Point = Point { x :: Float, y :: Float }\n\ndistance :: Point -> Point -> Float\ndistance a b = 0.0";
+        assert_eq!(module(src).decls.len(), 2);
     }
 
     #[test]
     fn trailing_content_after_last_declaration_is_rejected() {
-        let src = "module Example exposing (..)\n\nx = 1\n@@@";
+        let src = "module Example where\n\nx = 1\n@@@";
         assert!(ParseState::new(src).parse_module().is_err());
     }
 }

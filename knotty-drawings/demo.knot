@@ -1,7 +1,7 @@
-module Demo exposing (..)
+module Demo where
 
-import KnottyDrawings exposing (..)
-import Types exposing (..)
+import KnottyDrawings
+import Types
 
 program :: Container
 program =

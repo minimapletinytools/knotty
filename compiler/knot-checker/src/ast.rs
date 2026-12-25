@@ -17,6 +17,7 @@
 //! its annotations unelaborated; annotation checking is outside v0.
 
 use knot_canonical::ast::{CAnnotation, Ref};
+use knot_syntax::ast::expr::SectionSide;
 use knot_syntax::ast::pattern::PatternLiteral;
 use knot_syntax::span::Span;
 
@@ -61,6 +62,8 @@ pub enum TExpr {
     /// itself, looked up by its resolved name like any `Var` — the key
     /// into `solve::ObligationMap` for its instantiated obligations.
     BinOp(Ref, Box<TypedExpr>, Box<TypedExpr>, TypeVarId),
+    /// `(e op)` or `(op e)`. The `TypeVarId` is the operator's, as in `BinOp`.
+    Section(SectionSide, Ref, Box<TypedExpr>, TypeVarId),
     /// Unary minus, typed as an application of `negate`; same key.
     Negate(Box<TypedExpr>, TypeVarId),
     If(Box<TypedExpr>, Box<TypedExpr>, Box<TypedExpr>),
@@ -69,8 +72,13 @@ pub enum TExpr {
     Do(Vec<TDoStmt>, Box<TypedExpr>),
     List(Vec<TypedExpr>),
     Tuple(Vec<TypedExpr>),
-    Record(Vec<(String, TypedExpr)>),
+    /// `Point { x = 1.0, y = 2.0 }`: the constructor and its fields in
+    /// source order.
+    Record(Ref, Vec<(String, TypedExpr)>),
+    /// `r { x = 1.0 }`. The node has the type of `r`, which is a record
+    /// type in a checked program.
     RecordUpdate(Box<TypedExpr>, Vec<(String, TypedExpr)>),
+    /// `r.x`. The type of `r` is a record type in a checked program.
     FieldAccess(Box<TypedExpr>, String),
     /// Deliberately unelaborated — see module docs.
     Annotated(Vec<CAnnotation>, Box<TypedExpr>),
@@ -93,11 +101,8 @@ pub enum TPattern {
     Tuple(Vec<TypedPattern>),
     Cons(Box<TypedPattern>, Box<TypedPattern>),
     Nil,
-    /// `{ x, y }` — each field's own fresh type variable, open-row
-    /// constrained exactly like `TExpr::FieldAccess`/`RecordUpdate` already
-    /// are (see `constrain::pattern`'s own `CPattern::Record` case). No
-    /// obligations possible — purely structural, same as `Tuple`.
-    Record(Vec<(String, TypeVarId)>),
+    /// `Point { x, y }`: the constructor and each named field's type.
+    Record(Ref, Vec<(String, TypeVarId)>),
     As(Box<TypedPattern>, String),
     Unit,
 }

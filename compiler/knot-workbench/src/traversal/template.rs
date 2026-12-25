@@ -4,7 +4,7 @@
 use knot_syntax::{
     ast::{
         decl::{Decl, Module},
-        expr::{DoStmt, Expr},
+        expr::{DoStmt, Expr, SectionSide},
     },
     Span, Spanned,
 };
@@ -54,13 +54,15 @@ fn collect(e: &Spanned<Expr>, out: &mut Vec<(Span, &'static str)>, shape: &mut S
         Expr::OpChain(..) => 'o',
         Expr::OpRef(_) => 'r',
         Expr::Negate(_) => 'n',
+        Expr::Section(SectionSide::Left, ..) => 'y',
+        Expr::Section(SectionSide::Right, ..) => 'w',
         Expr::If(..) => 'b',
         Expr::Let(..) => 'e',
         Expr::Case(..) => 'k',
         Expr::Do(..) => 'd',
         Expr::List(_) => 'j',
         Expr::Tuple(_) => 't',
-        Expr::Record(_) => 'q',
+        Expr::Record(..) => 'q',
         Expr::RecordUpdate(..) => 'p',
         Expr::FieldAccess(..) => 'x',
         Expr::Annotated(..) => 'z',
@@ -88,7 +90,10 @@ fn collect(e: &Spanned<Expr>, out: &mut Vec<(Span, &'static str)>, shape: &mut S
             shape.push_str(&ps.len().to_string());
             collect(b, out, shape);
         }
-        Expr::Negate(b) | Expr::Annotated(_, b) | Expr::FieldAccess(b, _) => collect(b, out, shape),
+        Expr::Negate(b)
+        | Expr::Section(_, _, b)
+        | Expr::Annotated(_, b)
+        | Expr::FieldAccess(b, _) => collect(b, out, shape),
         Expr::Let(bindings, b) => {
             for (_, value) in bindings {
                 collect(value, out, shape);
@@ -106,7 +111,7 @@ fn collect(e: &Spanned<Expr>, out: &mut Vec<(Span, &'static str)>, shape: &mut S
                 collect(x, out, shape);
             }
         }
-        Expr::Record(fs) => {
+        Expr::Record(_, fs) => {
             for (_, v) in fs {
                 collect(v, out, shape);
             }

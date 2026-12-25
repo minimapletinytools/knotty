@@ -4,10 +4,10 @@
 -- try: Every shape is tinted from one colour. There is no control that sets it for the whole
 --   drawing.
 -- note: A whip can drive an Int or a Float. A colour control is not written.
-module Story exposing (..)
+module Story where
 
-import KnottyDrawings exposing (..)
-import Types exposing (..)
+import KnottyDrawings
+import Types
 
 tint :: Color
 tint = tomato

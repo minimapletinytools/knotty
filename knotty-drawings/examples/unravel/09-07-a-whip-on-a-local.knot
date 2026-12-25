@@ -3,10 +3,10 @@
 -- status: needs-work
 -- try: The gap between rows is named inside a let. It cannot carry a whip.
 -- note: @whip attaches to top-level bindings only.
-module Story exposing (..)
+module Story where
 
-import KnottyDrawings exposing (..)
-import Types exposing (..)
+import KnottyDrawings
+import Types
 
 program =
     let gap = 40

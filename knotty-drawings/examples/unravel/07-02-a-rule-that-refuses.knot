@@ -5,11 +5,10 @@
 --   rejected.
 -- check: edit 0 r 50
 -- reject: edit 0 r 5
-module Story exposing (..)
+module Story where
 
-import KnottyDrawings exposing (..)
-import Types exposing (..)
-import DrawingUnravel exposing (Feed)
+import KnottyDrawings
+import Types
 
 base :: Float
 base = 10

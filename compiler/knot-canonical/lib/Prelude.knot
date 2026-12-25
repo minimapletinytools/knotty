@@ -1,13 +1,12 @@
-module Prelude exposing (..)
+module Prelude where
 
 -- Knot's prelude: in scope in every module. Ported from Haskell's Prelude,
--- keeping Knot's own names where the language already chose differently
--- (`map` for fmap, `empty` for mempty, `Result`/`Ok`/`Err` for Either, `|>`
--- and `|>>` for pipes). This file is the prelude's specification (spec §12).
+-- with `|>` and `|>>` added for pipes. This file is the prelude's
+-- specification (spec §12).
 --
--- Only a library module like this one may declare interfaces, primitives
+-- Only a library module like this one may declare classes, primitives
 -- (a signature with no definition: the runtime provides the value), and
--- opaque types (`type Int`, no constructors).
+-- opaque types (`data Int`, no constructors).
 --
 -- `Int` and `Float` play the roles of Haskell's `Int` and `Double`, and
 -- defaulting picks `Int`, then `Float` (spec §6.2) where Haskell picks
@@ -22,42 +21,45 @@ module Prelude exposing (..)
 
 -- Primitive types ------------------------------------------------------------
 
-type Int
-type Integer
-type Float
-type String
+data Int
+data Integer
+data Float
+data String
 -- `Unit` is another name for `()`.
-type Unit
-type IO a
+data Unit
+data IO a
 -- `[]` and `x : xs` are built into the syntax.
-type List a
-type Sensitivity a
-type UnravelInput a
+data List a
+data Sensitivity a
+data UnravelInput a
 
 
 -- Fixities -------------------------------------------------------------------
 
+infixr 9 (.)
+infixl 9 (!!)
 infixr 8 (^), (^^), (**)
 infixl 7 (*), (/), (%), `quot`, `rem`, `div`, `mod`
 infixl 6 (+), (-), (<>)
-infixr 5 (:)
+infixr 5 (:), (++)
 infix 4 (==), (/=), (<), (<=), (>), (>=)
-infixl 4 (<*>), (*>), (<*)
+infixl 4 (<$>), (<*>), (*>), (<*)
 infixr 3 (&&)
 infixr 2 (||)
 infixl 1 (|>), (|>>), (>>), (>>=)
-infixl 9 (!!)
+infixr 1 (=<<)
+infixr 0 ($)
 
 
 -- Basic data types -----------------------------------------------------------
 
-type Bool = False | True deriving (Eq, Ord, Show)
+data Bool = False | True deriving (Eq, Ord, Show)
 
-type Ordering = LT | EQ | GT deriving (Eq, Ord, Show)
+data Ordering = LT | EQ | GT deriving (Eq, Ord, Show)
 
-type Maybe a = Nothing | Just a deriving (Eq, Ord, Show)
+data Maybe a = Nothing | Just a deriving (Eq, Ord, Show)
 
-type Result e a = Err e | Ok a deriving (Eq, Ord, Show)
+data Either e a = Left e | Right a deriving (Eq, Ord, Show)
 
 (:) :: a -> List a -> List a
 
@@ -91,11 +93,11 @@ maybe d f m =
     Nothing -> d
     Just x -> f x
 
-either :: (e -> c) -> (a -> c) -> Result e a -> c
+either :: (e -> c) -> (a -> c) -> Either e a -> c
 either f g r =
   case r of
-    Err e -> f e
-    Ok a -> g a
+    Left e -> f e
+    Right a -> g a
 
 @unravel(🧶fst)
 fst :: (a, b) -> a
@@ -138,6 +140,12 @@ const x _ = x
 flip :: (a -> b -> c) -> b -> a -> c
 flip f x y = f y x
 
+(.) :: (b -> c) -> (a -> b) -> a -> c
+(.) f g x = f (g x)
+
+($) :: (a -> b) -> a -> b
+($) f x = f x
+
 (|>) :: a -> (a -> b) -> b
 (|>) x f = f x
 
@@ -151,7 +159,7 @@ until p f x = if p x then x else until p f (f x)
 -- Interfaces -----------------------------------------------------------------
 
 -- A relation between an author-chosen constriction and a value type.
-interface Constriction s t where
+class Constriction s t where
   fits :: s -> t -> Bool
   materialize :: s -> Maybe t
   materialize _ = Nothing
@@ -175,12 +183,12 @@ instance Eq t => Constriction (List t) t where
 -- A starting value for making one from nothing. A reverse edit that has to
 -- create a value, with no current one to adjust, refines this. Tuples, records
 -- and unit take theirs from their parts; other types declare an instance.
-interface Default a where
+class Default a where
   default :: a
 
 -- Optional demand for any input, even when its constriction has no wildcard.
 -- This is an explicit wrapper, not an implicit conversion.
-type FieldConstriction s = NoRequest | RequestField s
+data FieldConstriction s = NoRequest | RequestField s
 
 instance Constriction s a => Constriction (FieldConstriction s) a where
   fits request actual = case request of
@@ -196,13 +204,13 @@ fitsFieldConstriction request actual = case request of
   RequestField constriction -> fits constriction actual
 
 -- Shared reverse-edit protocol. A wildcard tail never forces the remaining list.
-type ListConstriction s
+data SimpleListConstriction s
     = AnyRemainder
     | ExactEnd
-    | Prepend s (ListConstriction s)
+    | Prepend s (SimpleListConstriction s)
     deriving (Eq, Show)
 
-instance Constriction s t => Constriction (ListConstriction s) (List t) where
+instance Constriction s t => Constriction (SimpleListConstriction s) (List t) where
   fits constriction actual = case constriction of
     AnyRemainder -> True
     ExactEnd -> case actual of
@@ -219,12 +227,71 @@ instance Constriction s t => Constriction (ListConstriction s) (List t) where
       xs <- materialize tail
       pure (x : xs)
 
-interface Eq a where
+-- One element of an arranged list. `From i s` is the element that was at
+-- index i of the old list, now fitting s. `New s` is an element that the old
+-- list did not have.
+data Placed s = From Int s | New s deriving (Eq, Show)
+
+-- What follows the listed elements of an arranged list. `ThenEnd` ends the
+-- new list there and deletes every old element that no `From` names.
+-- `ThenRest` keeps every old element that no `From` names, in the old order,
+-- after the listed elements.
+data ArrangedTail = ThenEnd | ThenRest deriving (Eq, Show)
+
+-- A list request that can say where each element of the new list came from.
+-- `Positional r` names no origins and means what r means. `Arranged entries
+-- tail` lists the elements of the new list in order. An old index appears in
+-- one `From` at most.
+data ListConstriction s
+    = Positional (SimpleListConstriction s)
+    | Arranged (List (Placed s)) ArrangedTail
+    deriving (Eq, Show)
+
+placedRequest :: Placed s -> s
+placedRequest placed = case placed of
+  From _ s -> s
+  New s -> s
+
+-- `fits` checks the new list only: it cannot see where an element came from.
+-- `materialize` gives Nothing for an arrangement with a `From` entry, which
+-- names an existing expression and not a value to write.
+instance Constriction s t => Constriction (ListConstriction s) (List t) where
+  fits constriction actual = case constriction of
+    Positional r -> fits r actual
+    Arranged entries tail -> fitsArranged entries tail actual
+  materialize constriction = case constriction of
+    Positional r -> materialize r
+    Arranged entries tail -> case tail of
+      ThenRest -> Nothing
+      ThenEnd -> materializeNew entries
+
+fitsArranged :: Constriction s t => List (Placed s) -> ArrangedTail -> List t -> Bool
+fitsArranged entries tail actual = case entries of
+  [] -> case tail of
+    ThenRest -> True
+    ThenEnd -> case actual of
+      [] -> True
+      _ : _ -> False
+  placed : more -> case actual of
+    [] -> False
+    x : xs -> fits (placedRequest placed) x && fitsArranged more tail xs
+
+materializeNew :: Constriction s t => List (Placed s) -> Maybe (List t)
+materializeNew entries = case entries of
+  [] -> Just []
+  placed : more -> case placed of
+    From _ _ -> Nothing
+    New s -> do
+      x <- materialize s
+      xs <- materializeNew more
+      pure (x : xs)
+
+class Eq a where
   (==) :: a -> a -> Bool
   (/=) :: a -> a -> Bool
   (/=) x y = not (x == y)
 
-interface Eq a => Ord a where
+class Eq a => Ord a where
   compare :: a -> a -> Ordering
   (<) :: a -> a -> Bool
   (<) x y =
@@ -251,19 +318,19 @@ interface Eq a => Ord a where
   min :: a -> a -> a
   min x y = if x <= y then x else y
 
-interface Show a where
+class Show a where
   show :: a -> String
   show x = showsPrec 0 x
   showsPrec :: Int -> a -> String
   showsPrec _ x = show x
 
-interface Semigroup a where
+class Semigroup a where
   (<>) :: a -> a -> a
 
-interface Semigroup a => Monoid a where
-  empty :: a
+class Semigroup a => Monoid a where
+  mempty :: a
 
-interface Num a where
+class Num a where
   (+) :: a -> a -> a
   (-) :: a -> a -> a
   (*) :: a -> a -> a
@@ -273,10 +340,10 @@ interface Num a where
   signum :: a -> a
   fromInteger :: Integer -> a
 
-interface (Num a, Ord a) => Real a where
+class (Num a, Ord a) => Real a where
   toRational :: a -> Ratio Integer
 
-interface Enum a where
+class Enum a where
   succ :: a -> a
   succ x = toEnum (fromEnum x + 1)
   pred :: a -> a
@@ -297,7 +364,7 @@ interface Enum a where
   enumFromThenTo x y z =
     map toEnum (intRange (fromEnum x) (fromEnum y - fromEnum x) (fromEnum z))
 
-interface (Real a, Enum a) => Integral a where
+class (Real a, Enum a) => Integral a where
   quot :: a -> a -> a
   quot n d = fst (quotRem n d)
   rem :: a -> a -> a
@@ -313,13 +380,13 @@ interface (Real a, Enum a) => Integral a where
       (q, r) -> if signum r == negate (signum d) then (q - 1, r + d) else (q, r)
   toInteger :: a -> Integer
 
-interface Num a => Fractional a where
+class Num a => Fractional a where
   (/) :: a -> a -> a
   recip :: a -> a
   recip x = 1 / x
   fromRational :: Ratio Integer -> a
 
-interface Fractional a => Floating a where
+class Fractional a => Floating a where
   pi :: a
   exp :: a -> a
   log :: a -> a
@@ -344,7 +411,7 @@ interface Fractional a => Floating a where
   acosh :: a -> a
   atanh :: a -> a
 
-interface (Real a, Fractional a) => RealFrac a where
+class (Real a, Fractional a) => RealFrac a where
   properFraction :: Integral b => a -> (b, a)
   truncate :: Integral b => a -> b
   truncate x = fst (properFraction x)
@@ -368,35 +435,45 @@ interface (Real a, Fractional a) => RealFrac a where
     case properFraction x of
       (n, r) -> if r < 0 then n - 1 else n
 
-interface (RealFrac a, Floating a) => RealFloat a where
+class (RealFrac a, Floating a) => RealFloat a where
   isNaN :: a -> Bool
   isInfinite :: a -> Bool
   atan2 :: a -> a -> a
 
-interface Functor f where
-  map :: (a -> b) -> f a -> f b
+class Functor f where
+  fmap :: (a -> b) -> f a -> f b
 
-interface Functor f => Applicative f where
+(<$>) :: Functor f => (a -> b) -> f a -> f b
+(<$>) f x = fmap f x
+
+class Functor f => Applicative f where
   pure :: a -> f a
   (<*>) :: f (a -> b) -> f a -> f b
   (*>) :: f a -> f b -> f b
-  (*>) a b = map (const id) a <*> b
+  (*>) a b = fmap (const id) a <*> b
   (<*) :: f a -> f b -> f a
-  (<*) a b = map const a <*> b
+  (<*) a b = fmap const a <*> b
 
-interface Applicative m => Monad m where
+class Applicative m => Monad m where
   (>>=) :: m a -> (a -> m b) -> m b
+
+-- `pure`, under the name `do` blocks end with in Haskell.
+return :: Applicative f => a -> f a
+return x = pure x
+
+(=<<) :: Monad m => (a -> m b) -> m a -> m b
+(=<<) k m = m >>= k
 
 -- Monadic then: run the first action for its effect and keep the second.
 (>>) :: Monad m => m a -> m b -> m b
 (>>) m k = m >>= (\_ -> k)
 
-interface Foldable t where
+class Foldable t where
   foldr :: (a -> b -> b) -> b -> t a -> b
   foldl :: (b -> a -> b) -> b -> t a -> b
   foldl f z t = foldr (\x k acc -> k (f acc x)) id t z
   foldMap :: Monoid m => (a -> m) -> t a -> m
-  foldMap f t = foldr (\x acc -> f x <> acc) empty t
+  foldMap f t = foldr (\x acc -> f x <> acc) mempty t
   toList :: t a -> List a
   toList t = foldr (:) [] t
   null :: t a -> Bool
@@ -420,7 +497,7 @@ interface Foldable t where
       [] -> error "minimum: empty structure"
       x : xs -> foldl min x xs
 
-interface (Functor t, Foldable t) => Traversable t where
+class (Functor t, Foldable t) => Traversable t where
   traverse :: Applicative f => (a -> f b) -> t a -> f (t b)
   sequenceA :: Applicative f => t (f a) -> f (t a)
   sequenceA t = traverse id t
@@ -694,7 +771,7 @@ instance RealFrac Float where
       n = primFloatTruncate x
     in
       (fromInteger n, x - primIntegerToFloat n)
-  -- The four methods below return what the defaults of the interface return.
+  -- The four methods below return what the defaults of the class return.
   -- Each rounds in one primitive, where the defaults build the pair of
   -- `properFraction` and do their arithmetic through `Integral b`.
   truncate x = fromInteger (primFloatTruncate x)
@@ -721,7 +798,7 @@ instance Semigroup String where
   (<>) = primStringAppend
 
 instance Monoid String where
-  empty = ""
+  mempty = ""
 
 -- Built-in defaults. A number's is zero; a container's is empty.
 instance Default Int where
@@ -746,7 +823,7 @@ instance Default (Maybe a) where
   default = Nothing
 
 instance Functor IO where
-  map f m = primIOBind m (\x -> primIOPure (f x))
+  fmap f m = primIOBind m (\x -> primIOPure (f x))
 
 instance Applicative IO where
   pure = primIOPure
@@ -766,7 +843,7 @@ instance Semigroup Ordering where
       GT -> GT
 
 instance Monoid Ordering where
-  empty = EQ
+  mempty = EQ
 
 instance Enum Ordering where
   toEnum n = if n == 0 then LT else if n == 1 then EQ else if n == 2 then GT else error "Prelude.Enum.Ordering.toEnum: bad argument"
@@ -794,10 +871,10 @@ instance Semigroup a => Semigroup (Maybe a) where
       (Just a, Just b) -> Just (a <> b)
 
 instance Semigroup a => Monoid (Maybe a) where
-  empty = Nothing
+  mempty = Nothing
 
 instance Functor Maybe where
-  map f m =
+  fmap f m =
     case m of
       Nothing -> Nothing
       Just x -> Just (f x)
@@ -807,7 +884,7 @@ instance Applicative Maybe where
   (<*>) mf mx =
     case mf of
       Nothing -> Nothing
-      Just f -> map f mx
+      Just f -> fmap f mx
 
 instance Monad Maybe where
   (>>=) m k =
@@ -825,41 +902,41 @@ instance Traversable Maybe where
   traverse f m =
     case m of
       Nothing -> pure Nothing
-      Just x -> map Just (f x)
+      Just x -> fmap Just (f x)
 
 
--- Result ---------------------------------------------------------------------
+-- Either ---------------------------------------------------------------------
 
-instance Functor (Result e) where
-  map f r =
+instance Functor (Either e) where
+  fmap f r =
     case r of
-      Err e -> Err e
-      Ok a -> Ok (f a)
+      Left e -> Left e
+      Right a -> Right (f a)
 
-instance Applicative (Result e) where
-  pure = Ok
+instance Applicative (Either e) where
+  pure = Right
   (<*>) rf rx =
     case rf of
-      Err e -> Err e
-      Ok f -> map f rx
+      Left e -> Left e
+      Right f -> fmap f rx
 
-instance Monad (Result e) where
+instance Monad (Either e) where
   (>>=) r k =
     case r of
-      Err e -> Err e
-      Ok a -> k a
+      Left e -> Left e
+      Right a -> k a
 
-instance Foldable (Result e) where
+instance Foldable (Either e) where
   foldr f z r =
     case r of
-      Err _ -> z
-      Ok a -> f a z
+      Left _ -> z
+      Right a -> f a z
 
-instance Traversable (Result e) where
+instance Traversable (Either e) where
   traverse f r =
     case r of
-      Err e -> pure (Err e)
-      Ok a -> map Ok (f a)
+      Left e -> pure (Left e)
+      Right a -> fmap Right (f a)
 
 
 -- Lists ----------------------------------------------------------------------
@@ -892,14 +969,14 @@ instance Show a => Show (List a) where
 
 instance Semigroup (List a) where
   @unravel(🧶appendList)
-  (<>) xs ys = foldr (:) ys xs
+  (<>) = (++)
 
 instance Monoid (List a) where
-  empty = []
+  mempty = []
 
 instance Functor List where
   @unravel(🧶mapList)
-  map f xs = foldr (\x acc -> f x : acc) [] xs
+  fmap = map
 
 instance Applicative List where
   pure x = [x]
@@ -915,7 +992,15 @@ instance Foldable List where
       y : ys -> f y (foldr f z ys)
 
 instance Traversable List where
-  traverse f xs = foldr (\x acc -> map (:) (f x) <*> acc) (pure []) xs
+  traverse f xs = foldr (\x acc -> fmap (:) (f x) <*> acc) (pure []) xs
+
+@unravel(🧶mapList)
+map :: (a -> b) -> List a -> List b
+map f xs = foldr (\x acc -> f x : acc) [] xs
+
+@unravel(🧶appendList)
+(++) :: List a -> List a -> List a
+(++) xs ys = foldr (:) ys xs
 
 @unravel(🧶filter)
 filter :: (a -> Bool) -> List a -> List a
@@ -1158,7 +1243,7 @@ lcm a b = if a == 0 || b == 0 then 0 else abs ((a `quot` gcd a b) * b)
 -- A fraction in lowest terms with a positive denominator. Haskell keeps the
 -- constructor private (`:%`); here it's `Ratio`, and `%` is the way to build
 -- one.
-type Ratio a = Ratio a a deriving Eq
+data Ratio a = Ratio a a deriving Eq
 
 (%) :: Integral a => a -> a -> Ratio a
 (%) x y =
@@ -1232,12 +1317,41 @@ instance Integral a => RealFrac (Ratio a) where
 
 -- Default unravelers ---------------------------------------------------------
 
-effectiveFeed :: { value : a, pinned : Maybe a } -> a
+-- One input of an unravel rule with several inputs: its current value, and
+-- the value it is pinned at when it can no longer change.
+data Feed a = Feed { value :: a, pinned :: Maybe a }
+
+-- A callback handed to a higher-order unravel rule: the callback itself and
+-- its unravel rule. A rule with one input takes the plain value.
+data Unraveller a b sIn sOut = Unraveller
+  { forward :: a -> b
+  , unravel :: a -> sOut -> Unravelled sIn
+  }
+
+-- A callback of two arguments.
+data Unraveller2 a b c sA sB sOut = Unraveller2
+  { forward :: a -> b -> c
+  , unravel :: (Feed a, Feed b) -> sOut -> Unravelled (sA, sB)
+  }
+
+-- A callback that itself takes a function. The engine does not build one yet.
+data HigherUnraveller a b c d sA sB sC sD = HigherUnraveller
+  { forward :: (a -> b) -> c -> d
+  , unravel :: Unraveller a b sA sB -> Feed c -> sD -> Unravelled sC
+  }
+
+-- A new value and the function that finishes it against a request.
+data MaterializationDraft a s = MaterializationDraft
+  { value :: a
+  , finish :: s -> Maybe a
+  }
+
+effectiveFeed :: Feed a -> a
 effectiveFeed input = case input.pinned of
   Nothing -> input.value
   Just fixed -> fixed
 
-pinAllows :: Constriction s a => { value : a, pinned : Maybe a } -> s -> Bool
+pinAllows :: Constriction s a => Feed a -> s -> Bool
 pinAllows input request = case input.pinned of
   Nothing -> True
   Just fixed -> fits request fixed
@@ -1247,10 +1361,10 @@ pinAllows input request = case input.pinned of
 --   Splice     replaces the call the rule was run on with its materialized
 --              request. A request that does not materialize fails the edit.
 --   Snag       fails the edit. No other rule is tried.
-type Unravelled s = Unravel s | Splice | Snag deriving (Eq, Ord, Show)
+data Unravelled s = Unravel s | Splice | Snag deriving (Eq, Ord, Show)
 
 instance Functor Unravelled where
-  map f m =
+  fmap f m =
     case m of
       Unravel x -> Unravel (f x)
       Splice -> Splice
@@ -1260,7 +1374,7 @@ instance Applicative Unravelled where
   pure = Unravel
   (<*>) mf mx =
     case mf of
-      Unravel f -> map f mx
+      Unravel f -> fmap f mx
       Splice -> Splice
       Snag -> Snag
 
@@ -1315,7 +1429,7 @@ unravelUnary forward inverse input request = case request of
       candidate <- orSnag (inverse target)
       if forward candidate == target then Unravel (Just candidate) else Snag
 
-unravelBinary :: Eq a => (a -> a -> a) -> (a -> a -> a -> Maybe a) -> (a -> a -> a -> Maybe a) -> (a -> Bool) -> ({ value : a, pinned : Maybe a }, { value : a, pinned : Maybe a }) -> Maybe a -> Unravelled (Maybe a, Maybe a)
+unravelBinary :: Eq a => (a -> a -> a) -> (a -> a -> a -> Maybe a) -> (a -> a -> a -> Maybe a) -> (a -> Bool) -> (Feed a, Feed a) -> Maybe a -> Unravelled (Maybe a, Maybe a)
 unravelBinary forward solveLeft solveRight valid (left, right) request = case request of
   Nothing -> Unravel (Nothing, Nothing)
   Just target ->
@@ -1345,10 +1459,10 @@ unravelBinary forward solveLeft solveRight valid (left, right) request = case re
 isFinite :: Float -> Bool
 isFinite x = not (isNaN x || isInfinite x)
 
-🧶plusFloat :: ({ value : Float, pinned : Maybe Float }, { value : Float, pinned : Maybe Float }) -> Maybe Float -> Unravelled (Maybe Float, Maybe Float)
+🧶plusFloat :: (Feed Float, Feed Float) -> Maybe Float -> Unravelled (Maybe Float, Maybe Float)
 🧶plusFloat = unravelBinary (+) (\_ target other -> Just (target - other)) (\_ target other -> Just (target - other)) isFinite
 
-🧶minusFloat :: ({ value : Float, pinned : Maybe Float }, { value : Float, pinned : Maybe Float }) -> Maybe Float -> Unravelled (Maybe Float, Maybe Float)
+🧶minusFloat :: (Feed Float, Feed Float) -> Maybe Float -> Unravelled (Maybe Float, Maybe Float)
 🧶minusFloat = unravelBinary (-) (\_ target other -> Just (target + other)) (\_ target other -> Just (other - target)) isFinite
 
 solveFloatProductInput :: Float -> Float -> Float -> Maybe Float
@@ -1356,7 +1470,7 @@ solveFloatProductInput old target other =
   if other == 0.0 then if target == 0.0 then Just old else Nothing
   else Just (target / other)
 
-🧶timesFloat :: ({ value : Float, pinned : Maybe Float }, { value : Float, pinned : Maybe Float }) -> Maybe Float -> Unravelled (Maybe Float, Maybe Float)
+🧶timesFloat :: (Feed Float, Feed Float) -> Maybe Float -> Unravelled (Maybe Float, Maybe Float)
 🧶timesFloat = unravelBinary (*) solveFloatProductInput solveFloatProductInput isFinite
 
 solveFloatNumerator :: Float -> Float -> Float -> Maybe Float
@@ -1370,13 +1484,13 @@ solveFloatDenominator old target numerator =
   else let candidate = numerator / target
        in if candidate == 0.0 then Nothing else Just candidate
 
-🧶divideFloat :: ({ value : Float, pinned : Maybe Float }, { value : Float, pinned : Maybe Float }) -> Maybe Float -> Unravelled (Maybe Float, Maybe Float)
+🧶divideFloat :: (Feed Float, Feed Float) -> Maybe Float -> Unravelled (Maybe Float, Maybe Float)
 🧶divideFloat = unravelBinary (/) solveFloatNumerator solveFloatDenominator isFinite
 
-🧶plusIntegral :: Integral a => ({ value : a, pinned : Maybe a }, { value : a, pinned : Maybe a }) -> Maybe a -> Unravelled (Maybe a, Maybe a)
+🧶plusIntegral :: Integral a => (Feed a, Feed a) -> Maybe a -> Unravelled (Maybe a, Maybe a)
 🧶plusIntegral = unravelBinary (+) (\_ target other -> Just (target - other)) (\_ target other -> Just (target - other)) (\_ -> True)
 
-🧶minusIntegral :: Integral a => ({ value : a, pinned : Maybe a }, { value : a, pinned : Maybe a }) -> Maybe a -> Unravelled (Maybe a, Maybe a)
+🧶minusIntegral :: Integral a => (Feed a, Feed a) -> Maybe a -> Unravelled (Maybe a, Maybe a)
 🧶minusIntegral = unravelBinary (-) (\_ target other -> Just (target + other)) (\_ target other -> Just (other - target)) (\_ -> True)
 
 -- Multiplication chooses an ordinary exact integer quotient, not modular search.
@@ -1390,7 +1504,7 @@ solveIntegralProductInput old target other =
            candidate = fromInteger q
        in if rem n d == 0 && toInteger candidate == q then Just candidate else Nothing
 
-🧶timesIntegral :: Integral a => ({ value : a, pinned : Maybe a }, { value : a, pinned : Maybe a }) -> Maybe a -> Unravelled (Maybe a, Maybe a)
+🧶timesIntegral :: Integral a => (Feed a, Feed a) -> Maybe a -> Unravelled (Maybe a, Maybe a)
 🧶timesIntegral = unravelBinary (*) solveIntegralProductInput solveIntegralProductInput (\_ -> True)
 
 🧶negate :: (Num a, Eq a) => a -> Maybe a -> Unravelled (Maybe a)
@@ -1431,7 +1545,7 @@ integralCandidate target =
 -- Split only the demanded prefix. ExactEnd cannot delete an existing cell;
 -- shape-changing materialization is a separate operation. A wildcard never
 -- examines the remaining left list.
-splitListRequest :: List a -> ListConstriction s -> Maybe (ListConstriction s, ListConstriction s)
+splitListRequest :: List a -> SimpleListConstriction s -> Maybe (SimpleListConstriction s, SimpleListConstriction s)
 splitListRequest left request = case request of
   AnyRemainder -> Just (AnyRemainder, AnyRemainder)
   _ -> case left of
@@ -1443,7 +1557,7 @@ splitListRequest left request = case request of
         pure (Prepend r l, remaining)
       AnyRemainder -> Just (AnyRemainder, AnyRemainder)
 
-matchesListShape :: List a -> ListConstriction s -> Bool
+matchesListShape :: List a -> SimpleListConstriction s -> Bool
 matchesListShape values request = case request of
   AnyRemainder -> True
   ExactEnd -> case values of
@@ -1453,14 +1567,14 @@ matchesListShape values request = case request of
     [] -> False
     _ : rest -> matchesListShape rest more
 
-🧶appendList :: Constriction s a => ({ value : List a, pinned : Maybe (List a) }, { value : List a, pinned : Maybe (List a) }) -> ListConstriction s -> Unravelled (ListConstriction s, ListConstriction s)
-🧶appendList (left, right) request = do
+🧶appendListSimple :: Constriction s a => (Feed (List a), Feed (List a)) -> SimpleListConstriction s -> Unravelled (SimpleListConstriction s, SimpleListConstriction s)
+🧶appendListSimple (left, right) request = do
   (l, r) <- orSnag (splitListRequest (effectiveFeed left) request)
   if matchesListShape (effectiveFeed right) r
      && pinAllows left l && pinAllows right r
   then Unravel (l, r) else Snag
 
-🧶cons :: Eq a => ({ value : a, pinned : Maybe a }, { value : List a, pinned : Maybe (List a) }) -> ListConstriction (Maybe a) -> Unravelled (Maybe a, ListConstriction (Maybe a))
+🧶cons :: Eq a => (Feed a, Feed (List a)) -> SimpleListConstriction (Maybe a) -> Unravelled (Maybe a, SimpleListConstriction (Maybe a))
 🧶cons (head, tail) request = case request of
   AnyRemainder -> Unravel (Nothing, AnyRemainder)
   ExactEnd -> Snag
@@ -1480,13 +1594,13 @@ solveStringRight _ target prefix =
   then Just (primStringDrop (primStringLength prefix) target)
   else Nothing
 
-🧶appendString :: ({ value : String, pinned : Maybe String }, { value : String, pinned : Maybe String }) -> Maybe String -> Unravelled (Maybe String, Maybe String)
+🧶appendString :: (Feed String, Feed String) -> Maybe String -> Unravelled (Maybe String, Maybe String)
 🧶appendString = unravelBinary (<>) solveStringLeft solveStringRight (\_ -> True)
 
 -- Higher-order defaults receive an explicitly selected companion. Automatic
 -- companion attachment is separate from these executable translation functions.
 -- 🧶mapWith also works on prepared growth drafts; it never creates fresh values.
-🧶mapWith :: (a -> sOut -> Unravelled sIn) -> List a -> ListConstriction sOut -> Unravelled (ListConstriction sIn)
+🧶mapWith :: (a -> sOut -> Unravelled sIn) -> List a -> SimpleListConstriction sOut -> Unravelled (SimpleListConstriction sIn)
 🧶mapWith ruleF values request = case request of
   AnyRemainder -> Unravel AnyRemainder
   ExactEnd -> case values of
@@ -1499,11 +1613,11 @@ solveStringRight _ target prefix =
       tailRequest <- 🧶mapWith ruleF xs more
       pure (Prepend inputRequest tailRequest)
 
-🧶mapListWith :: Constriction sIn a => (a -> sOut -> Unravelled sIn) -> (List a) -> ListConstriction sOut -> Unravelled (ListConstriction sIn)
+🧶mapListWith :: Constriction sIn a => (a -> sOut -> Unravelled sIn) -> (List a) -> SimpleListConstriction sOut -> Unravelled (SimpleListConstriction sIn)
 🧶mapListWith ruleF values request =
   🧶mapWith (\x r -> snagOnSplice (ruleF x r)) values request
 
-🧶concatMapWith :: (a -> List b) -> (a -> ListConstriction sOut -> Unravelled sIn) -> List a -> ListConstriction sOut -> Unravelled (ListConstriction sIn)
+🧶concatMapWith :: (a -> List b) -> (a -> SimpleListConstriction sOut -> Unravelled sIn) -> List a -> SimpleListConstriction sOut -> Unravelled (SimpleListConstriction sIn)
 🧶concatMapWith forward ruleF values request = case request of
   AnyRemainder -> Unravel AnyRemainder
   _ -> case values of
@@ -1516,14 +1630,14 @@ solveStringRight _ target prefix =
       tailRequest <- 🧶concatMapWith forward ruleF xs rest
       pure (Prepend inputRequest tailRequest)
 
-🧶concatMapListWith :: Constriction sIn a => (a -> List b) -> (a -> ListConstriction sOut -> Unravelled sIn) -> (List a) -> ListConstriction sOut -> Unravelled (ListConstriction sIn)
+🧶concatMapListWith :: Constriction sIn a => (a -> List b) -> (a -> SimpleListConstriction sOut -> Unravelled sIn) -> (List a) -> SimpleListConstriction sOut -> Unravelled (SimpleListConstriction sIn)
 🧶concatMapListWith forward ruleF values request =
   🧶concatMapWith forward (\x r -> snagOnSplice (ruleF x r)) values request
 
 -- Candidate selection for exact requests at editable leaves/reference sites.
 -- Printing constructors, escaping strings and choosing a writable span remain
 -- engine responsibilities. No arbitrary Constriction predicate is inverted here.
-chooseExact :: Eq a => { value : a, pinned : Maybe a } -> Maybe a -> Maybe a
+chooseExact :: Eq a => Feed a -> Maybe a -> Maybe a
 chooseExact input request =
   let candidate = case request of
         Nothing -> effectiveFeed input
@@ -1531,7 +1645,7 @@ chooseExact input request =
   in if pinAllows input (Just candidate) then Just candidate else Nothing
 
 -- Update existing slots; only a missing suffix uses instance materialization.
-applyListRequest :: Constriction s a => (a -> s -> Maybe a) -> List a -> ListConstriction s -> Maybe (List a)
+applyListRequest :: Constriction s a => (a -> s -> Maybe a) -> List a -> SimpleListConstriction s -> Maybe (List a)
 applyListRequest update values request = case request of
   AnyRemainder -> Just values
   ExactEnd -> Just []
@@ -1546,20 +1660,20 @@ applyListRequest update values request = case request of
 🧶not = unravelUnary not (\target -> Just (not target))
 
 -- Ordinary cons rule; the engine supplies separate head and tail feeds.
-unravelListCons :: Constriction s a => ({ value : a, pinned : Maybe a }, { value : List a, pinned : Maybe (List a) }) -> ListConstriction s -> Unravelled (FieldConstriction s, FieldConstriction (ListConstriction s))
+unravelListCons :: Constriction s a => (Feed a, Feed (List a)) -> SimpleListConstriction s -> Unravelled (FieldConstriction s, FieldConstriction (SimpleListConstriction s))
 unravelListCons _ request = case request of
   AnyRemainder -> Unravel (NoRequest, NoRequest)
   ExactEnd -> Snag
   Prepend head tail -> Unravel (RequestField head, RequestField tail)
 
 -- Companion contracts are inferred from these generic rule signatures.
-🧶mapList :: Constriction sIn a => { forward : a -> b, unravel : a -> sOut -> Unravelled sIn } -> (List a) -> ListConstriction sOut -> Unravelled (ListConstriction sIn)
-🧶mapList unraveler = 🧶mapListWith unraveler.unravel
+🧶mapListSimple :: Constriction sIn a => Unraveller a b sIn sOut -> (List a) -> SimpleListConstriction sOut -> Unravelled (SimpleListConstriction sIn)
+🧶mapListSimple unraveler = 🧶mapListWith unraveler.unravel
 
 -- Check each proposed input's chunk before returning its ordinary constriction.
 -- Changed custom input constrictions need an instance-owned candidate.
-🧶concatMap :: Constriction sIn a => { forward : a -> List b, unravel : a -> ListConstriction sOut -> Unravelled sIn } -> (List a) -> ListConstriction sOut -> Unravelled (ListConstriction sIn)
-🧶concatMap unraveler =
+🧶concatMapSimple :: Constriction sIn a => Unraveller a (List b) sIn (SimpleListConstriction sOut) -> (List a) -> SimpleListConstriction sOut -> Unravelled (SimpleListConstriction sIn)
+🧶concatMapSimple unraveler =
   let rule input request = do
         proposed <- unraveler.unravel input request
         candidate <- orSnag (if fits proposed input then Just input else materialize proposed)
@@ -1569,20 +1683,20 @@ unravelListCons _ request = case request of
 
 -- A fresh seed and its materializer share one original throughout an attempt.
 -- Authors choose both the factory and unravel policy; no implicit factory search.
-materializationDraft :: Constriction s a => (Unit -> a) -> ({ value : a, pinned : Maybe a } -> s -> Maybe a) -> { value : a, finish : s -> Maybe a }
+materializationDraft :: Constriction s a => (Unit -> a) -> (Feed a -> s -> Maybe a) -> MaterializationDraft a s
 materializationDraft factory unravel =
   let original = factory ()
       finish request = do
-        candidate <- unravel { value = original, pinned = Nothing } request
+        candidate <- unravel Feed { value = original, pinned = Nothing } request
         if fits request candidate then Just candidate else Nothing
-  in { value = original, finish = finish }
+  in MaterializationDraft { value = original, finish = finish }
 
 -- Rules for functions that rearrange a list. They keep its length: a request
 -- for a longer or shorter list is a snag, as it is for map.
 
 -- The request for each of the first n elements, with NoRequest where the
 -- request says nothing. Nothing if it asks for a different length.
-requestSlots :: Int -> ListConstriction s -> Maybe (List (FieldConstriction s))
+requestSlots :: Int -> SimpleListConstriction s -> Maybe (List (FieldConstriction s))
 requestSlots n request = case request of
   AnyRemainder -> Just (replicate n NoRequest)
   ExactEnd -> if n == 0 then Just [] else Nothing
@@ -1592,24 +1706,24 @@ requestSlots n request = case request of
       rest <- requestSlots (n - 1) more
       pure (RequestField s : rest)
 
-slotsRequest :: List (FieldConstriction s) -> ListConstriction (FieldConstriction s)
+slotsRequest :: List (FieldConstriction s) -> SimpleListConstriction (FieldConstriction s)
 slotsRequest slots = foldr Prepend AnyRemainder slots
 
 -- The same request, with every element's request marked as present.
-requestedFields :: ListConstriction s -> ListConstriction (FieldConstriction s)
+requestedFields :: SimpleListConstriction s -> SimpleListConstriction (FieldConstriction s)
 requestedFields request = case request of
   AnyRemainder -> AnyRemainder
   ExactEnd -> ExactEnd
   Prepend s more -> Prepend (RequestField s) (requestedFields more)
 
-🧶reverse :: Constriction s a => (List a) -> ListConstriction s -> Unravelled (ListConstriction (FieldConstriction s))
-🧶reverse input request = do
+🧶reverseSimple :: Constriction s a => (List a) -> SimpleListConstriction s -> Unravelled (SimpleListConstriction (FieldConstriction s))
+🧶reverseSimple input request = do
   slots <- orSnag (requestSlots (length input) request)
   pure (slotsRequest (reverse slots))
 
 -- The count stays as it is; the request lands on the elements that were kept.
-🧶take :: Constriction s a => ({ value : Int, pinned : Maybe Int }, { value : List a, pinned : Maybe (List a) }) -> ListConstriction s -> Unravelled (Maybe Int, ListConstriction s)
-🧶take (count, input) request =
+🧶takeSimple :: Constriction s a => (Feed Int, Feed (List a)) -> SimpleListConstriction s -> Unravelled (Maybe Int, SimpleListConstriction s)
+🧶takeSimple (count, input) request =
   let walk kept wanted = case wanted of
         AnyRemainder -> Unravel AnyRemainder
         ExactEnd -> if kept == 0 then Unravel AnyRemainder else Snag
@@ -1623,8 +1737,8 @@ requestedFields request = case request of
     if pinAllows input wanted then Unravel (Nothing, wanted) else Snag
 
 -- The count stays as it is; the request lands after the elements that were dropped.
-🧶drop :: Constriction s a => ({ value : Int, pinned : Maybe Int }, { value : List a, pinned : Maybe (List a) }) -> ListConstriction s -> Unravelled (Maybe Int, ListConstriction (FieldConstriction s))
-🧶drop (count, input) request =
+🧶dropSimple :: Constriction s a => (Feed Int, Feed (List a)) -> SimpleListConstriction s -> Unravelled (Maybe Int, SimpleListConstriction (FieldConstriction s))
+🧶dropSimple (count, input) request =
   let skipped = take (effectiveFeed count) (effectiveFeed input)
       wanted = foldr (\_ rest -> Prepend NoRequest rest) (requestedFields request) skipped
   in if pinAllows input wanted then Unravel (Nothing, wanted) else Snag
@@ -1633,8 +1747,8 @@ requestedFields request = case request of
 -- rule takes the test as a plain function: a filter never reverses it.
 -- An edit that would make an element fail the test changes the output's
 -- length, and the final check refuses it.
-🧶filter :: Constriction s a => (a -> Bool) -> (List a) -> ListConstriction s -> Unravelled (ListConstriction (FieldConstriction s))
-🧶filter test input request =
+🧶filterSimple :: Constriction s a => (a -> Bool) -> (List a) -> SimpleListConstriction s -> Unravelled (SimpleListConstriction (FieldConstriction s))
+🧶filterSimple test input request =
   let walk values wanted = case values of
         [] -> case wanted of
           Prepend _ _ -> Snag
@@ -1653,15 +1767,15 @@ requestedFields request = case request of
 
 -- Pin an element of a pinned list at its value, so the callback's unravel
 -- sends the request to the element of the other list.
-elementPin :: { value : List a, pinned : Maybe (List a) } -> a -> Maybe a
+elementPin :: Feed (List a) -> a -> Maybe a
 elementPin list element = case list.pinned of
   Nothing -> Nothing
   Just _ -> Just element
 
 -- Each output element goes back through the callback to its pair of inputs.
 -- Which side changes is the callback's rule to decide.
-🧶zipWith :: (Constriction sA a, Constriction sB b) => { forward : a -> b -> c, unravel : ({ value : a, pinned : Maybe a }, { value : b, pinned : Maybe b }) -> sOut -> Unravelled (sA, sB) } -> ({ value : List a, pinned : Maybe (List a) }, { value : List b, pinned : Maybe (List b) }) -> ListConstriction sOut -> Unravelled (ListConstriction sA, ListConstriction sB)
-🧶zipWith combine (left, right) request =
+🧶zipWithSimple :: (Constriction sA a, Constriction sB b) => Unraveller2 a b c sA sB sOut -> (Feed (List a), Feed (List b)) -> SimpleListConstriction sOut -> Unravelled (SimpleListConstriction sA, SimpleListConstriction sB)
+🧶zipWithSimple combine (left, right) request =
   let walk xs ys wanted = case wanted of
         AnyRemainder -> Unravel (AnyRemainder, AnyRemainder)
         ExactEnd -> case (xs, ys) of
@@ -1669,7 +1783,7 @@ elementPin list element = case list.pinned of
           _ -> Unravel (AnyRemainder, AnyRemainder)
         Prepend r more -> case (xs, ys) of
           (x : xs', y : ys') -> do
-            (a, b) <- snagOnSplice (combine.unravel ({ value = x, pinned = elementPin left x }, { value = y, pinned = elementPin right y }) r)
+            (a, b) <- snagOnSplice (combine.unravel (Feed { value = x, pinned = elementPin left x }, Feed { value = y, pinned = elementPin right y }) r)
             (lefts, rights) <- walk xs' ys' more
             pure (Prepend a lefts, Prepend b rights)
           _ -> Snag
@@ -1690,8 +1804,8 @@ growMap f values = map f values
 -- unraveler: the callback, as its forward function and its reverse rule.
 -- input: the current list and its pin. request: the wanted output list.
 -- Returns the wanted input list, with an exact value for each new element.
-🧶growMap :: (Eq a, Default a) => { forward : a -> b, unravel : a -> s -> Unravelled (Maybe a) } -> (List a) -> ListConstriction s -> Unravelled (ListConstriction (Maybe a))
-🧶growMap unraveler input request =
+🧶growMapSimple :: (Eq a, Default a) => Unraveller a b (Maybe a) s -> (List a) -> SimpleListConstriction s -> Unravelled (SimpleListConstriction (Maybe a))
+🧶growMapSimple unraveler input request =
   let walk values wanted = case wanted of
         AnyRemainder -> Unravel AnyRemainder
         ExactEnd -> Unravel ExactEnd
@@ -1707,3 +1821,375 @@ growMap f values = map f values
             more <- walk [] tail
             pure (Prepend (Just candidate) more)
   in walk input request
+
+-- Arrangements ---------------------------------------------------------------
+-- Helpers and unravels for `ListConstriction`, the list request that says
+-- where each element of the new list came from.
+
+-- Rewrite a positional request as an arrangement of `old`: position i inside
+-- `old` becomes `From i s`, a position past its end becomes `New s`,
+-- `ExactEnd` becomes `ThenEnd` and `AnyRemainder` becomes `ThenRest`. An
+-- arrangement is returned as it is.
+makeArrangedListConstrictionFromListConstriction :: List a -> ListConstriction s -> ListConstriction s
+makeArrangedListConstrictionFromListConstriction old request = case request of
+  Arranged _ _ -> request
+  Positional r ->
+    let (entries, tail) = makePlacedEntriesFromSimpleListConstriction 0 old r
+    in Arranged entries tail
+
+makePlacedEntriesFromSimpleListConstriction :: Int -> List a -> SimpleListConstriction s -> (List (Placed s), ArrangedTail)
+makePlacedEntriesFromSimpleListConstriction index old request = case request of
+  AnyRemainder -> ([], ThenRest)
+  ExactEnd -> ([], ThenEnd)
+  Prepend s more -> case old of
+    [] ->
+      let (entries, tail) = makePlacedEntriesFromSimpleListConstriction index [] more
+      in (New s : entries, tail)
+    _ : rest ->
+      let (entries, tail) = makePlacedEntriesFromSimpleListConstriction (index + 1) rest more
+      in (From index s : entries, tail)
+
+-- Rewrite a request on `old` as a positional request, or give Nothing when
+-- the request moves, deletes or inserts an element. An arrangement converts
+-- when its entries are `From 0`, `From 1`, ... in order, with `New` entries
+-- only after every element of `old` is named, and when `ThenEnd` leaves no
+-- element of `old` unnamed.
+makeSimpleListConstrictionFromListConstriction :: List a -> ListConstriction s -> Maybe (SimpleListConstriction s)
+makeSimpleListConstrictionFromListConstriction old request = case request of
+  Positional r -> Just r
+  Arranged entries tail -> simpleEntries 0 old entries tail
+
+simpleEntries :: Int -> List a -> List (Placed s) -> ArrangedTail -> Maybe (SimpleListConstriction s)
+simpleEntries index old entries tail = case entries of
+  [] -> case tail of
+    ThenRest -> Just AnyRemainder
+    ThenEnd -> case old of
+      [] -> Just ExactEnd
+      _ : _ -> Nothing
+  placed : more -> case placed of
+    From i s -> case old of
+      [] -> Nothing
+      _ : rest ->
+        if i == index then do
+          others <- simpleEntries (index + 1) rest more tail
+          pure (Prepend s others)
+        else Nothing
+    New s -> case old of
+      [] -> do
+        others <- simpleEntries index [] more tail
+        pure (Prepend s others)
+      _ : _ -> Nothing
+
+-- A general request on `old`, sorted for an unravel: the positional request it
+-- is equal to, or the entries and tail of a request that moves, deletes or
+-- inserts an element. `old` is only read for an arrangement.
+data ClassifiedListConstriction s = KeepsShape (SimpleListConstriction s) | Rearranged (List (Placed s)) ArrangedTail
+
+classifyListConstriction :: List a -> ListConstriction s -> ClassifiedListConstriction s
+classifyListConstriction old request = case makeSimpleListConstrictionFromListConstriction old request of
+  Just simple -> KeepsShape simple
+  Nothing -> case request of
+    Arranged entries tail -> Rearranged entries tail
+    Positional simple -> KeepsShape simple
+
+-- Turn an unravel that takes the positional request into one that takes the
+-- general request, for a function that keeps the positions of its output.
+-- `old` is the function's current output. A request that moves, deletes or
+-- inserts an element snags.
+makeListConstrictionUnravelFromSimpleListConstrictionUnravel :: (SimpleListConstriction s -> Unravelled r) -> List a -> ListConstriction s -> Unravelled r
+makeListConstrictionUnravelFromSimpleListConstrictionUnravel unravel old request = case classifyListConstriction old request of
+  KeepsShape simple -> unravel simple
+  Rearranged _ _ -> Snag
+
+-- The general request that means what the positional request `simple` means.
+makeListConstrictionFromSimpleListConstriction :: SimpleListConstriction s -> ListConstriction s
+makeListConstrictionFromSimpleListConstriction simple = Positional simple
+
+-- What the engine asks about a general request on `old` before it unravels
+-- it. `BadIndexTwice i`: two entries name old index i. `BadIndexOutside i`:
+-- an entry names an index that `old` does not have.
+data ArrangementCheck = ShapeKept | ShapeChanged | BadIndexTwice Int | BadIndexOutside Int
+
+checkArrangement :: List a -> ListConstriction s -> ArrangementCheck
+checkArrangement old request = case request of
+  Positional _ -> ShapeKept
+  Arranged entries _ ->
+    let n = length old
+        indices = placedIndices entries
+    in case filter (\i -> i < 0 || i >= n) indices of
+      i : _ -> BadIndexOutside i
+      [] -> case repeatedInt (sortInts indices) of
+        Just i -> BadIndexTwice i
+        Nothing -> case makeSimpleListConstrictionFromListConstriction old request of
+          Just _ -> ShapeKept
+          Nothing -> ShapeChanged
+
+-- The Ints of `values` in rising order, by merge sort. An arrangement of a
+-- long list is checked and completed through its sorted indices, so that the
+-- work grows with n log n and not with the square of the length.
+sortInts :: List Int -> List Int
+sortInts values = case values of
+  [] -> []
+  [x] -> [x]
+  _ ->
+    let (front, back) = splitAt (div (length values) 2) values
+        merge xs ys = case xs of
+          [] -> ys
+          x : xrest -> case ys of
+            [] -> xs
+            y : yrest -> if x <= y then x : merge xrest ys else y : merge xs yrest
+    in merge (sortInts front) (sortInts back)
+
+-- The first Int of the sorted list `sorted` that appears twice.
+repeatedInt :: List Int -> Maybe Int
+repeatedInt sorted = case sorted of
+  x : rest -> case rest of
+    y : _ -> if x == y then Just x else repeatedInt rest
+    [] -> Nothing
+  [] -> Nothing
+
+placedIndices :: List (Placed s) -> List Int
+placedIndices entries = case entries of
+  [] -> []
+  placed : more -> case placed of
+    From i _ -> i : placedIndices more
+    New _ -> placedIndices more
+
+-- The whole new list of an arrangement of n old elements: the listed entries,
+-- then with `ThenRest` a `From j NoRequest` for each old index j that no
+-- entry names, in the old order. Nothing if an index is outside the old list
+-- or appears twice.
+makeSlotsFromArrangedEntries :: Int -> List (Placed s) -> ArrangedTail -> Maybe (List (Placed (FieldConstriction s)))
+makeSlotsFromArrangedEntries n entries tail =
+  let named = sortInts (placedIndices entries)
+      valid = all (\i -> i >= 0 && i < n) named && repeatedInt named == Nothing
+      -- `rest` holds the named indices from j on, in rising order.
+      unnamed j rest =
+        if j >= n then []
+        else case rest of
+          i : later -> if i == j then unnamed (j + 1) later else From j NoRequest : unnamed (j + 1) rest
+          [] -> From j NoRequest : unnamed (j + 1) []
+  in if not valid then Nothing
+  else
+    let listed = map (\placed -> case placed of
+          From i s -> From i (RequestField s)
+          New s -> New (RequestField s)) entries
+    in case tail of
+      ThenEnd -> Just listed
+      ThenRest -> Just (listed <> unnamed 0 named)
+
+-- The slots of a request on `old`, for the engine: `makeSlotsFromArrangedEntries` of an
+-- arrangement, and of a positional request once it is arranged.
+makeSlotsFromListConstriction :: List a -> ListConstriction s -> Maybe (List (Placed (FieldConstriction s)))
+makeSlotsFromListConstriction old request = case makeArrangedListConstrictionFromListConstriction old request of
+  Arranged entries tail -> makeSlotsFromArrangedEntries (length old) entries tail
+  Positional _ -> Nothing
+
+elementAt :: Int -> List a -> Maybe a
+elementAt index values = case values of
+  [] -> Nothing
+  x : rest -> if index == 0 then Just x else if index < 0 then Nothing else elementAt (index - 1) rest
+
+-- True if `request` leaves a pinned input as it is: the input is not pinned,
+-- or the request converts to a positional request that the pinned value fits.
+pinAllowsArranged :: Constriction s a => Feed (List a) -> ListConstriction s -> Bool
+pinAllowsArranged input request = case input.pinned of
+  Nothing -> True
+  Just fixed -> case makeSimpleListConstrictionFromListConstriction fixed request of
+    Nothing -> False
+    Just simple -> fits simple fixed
+
+-- `From i s` runs the callback's unravel on element i and keeps the index, so
+-- the input is arranged the same way. A `New` entry snags: `map` keeps the
+-- list's shape and has nothing to make a new input from.
+🧶mapArrangedWith :: (a -> sOut -> Unravelled sIn) -> List a -> ListConstriction sOut -> Unravelled (ListConstriction sIn)
+🧶mapArrangedWith unravelF values request = case request of
+  Positional r -> do
+    wanted <- 🧶mapWith unravelF values r
+    pure (Positional wanted)
+  Arranged entries tail ->
+    let walk remaining = case remaining of
+          [] -> Unravel []
+          placed : more -> case placed of
+            New _ -> Snag
+            From i r -> do
+              x <- orSnag (elementAt i values)
+              inputRequest <- unravelF x r
+              others <- walk more
+              pure (From i inputRequest : others)
+    in do
+      inputs <- walk entries
+      pure (Arranged inputs tail)
+
+🧶mapList :: Constriction sIn a => Unraveller a b sIn sOut -> (List a) -> ListConstriction sOut -> Unravelled (ListConstriction sIn)
+🧶mapList unraveler input request =
+  case makeSimpleListConstrictionFromListConstriction (map unraveler.forward input) request of
+    Just simple -> fmap makeListConstrictionFromSimpleListConstriction (🧶mapListSimple unraveler input simple)
+    Nothing -> 🧶mapArrangedWith (\x r -> snagOnSplice (unraveler.unravel x r)) input request
+
+-- Like 🧶mapList, and a `New` entry creates an input: the callback is
+-- unravelled against the element type's default, as 🧶growMapSimple does for a
+-- request longer than the input.
+🧶growMap :: (Eq a, Default a) => Unraveller a b (Maybe a) s -> (List a) -> ListConstriction s -> Unravelled (ListConstriction (Maybe a))
+🧶growMap unraveler input request = case classifyListConstriction (map unraveler.forward input) request of
+  KeepsShape simple -> fmap makeListConstrictionFromSimpleListConstriction (🧶growMapSimple unraveler input simple)
+  Rearranged entries tail ->
+    let walk remaining = case remaining of
+          [] -> Unravel []
+          placed : more -> case placed of
+            From i r -> do
+              old <- orSnag (elementAt i input)
+              chosen <- snagOnSplice (unraveler.unravel old r)
+              others <- walk more
+              pure (From i chosen : others)
+            New r -> do
+              let draft = materializationDraft (\_ -> default) chooseExact
+              wanted <- snagOnSplice (unraveler.unravel draft.value r)
+              candidate <- orSnag (draft.finish wanted)
+              others <- walk more
+              pure (New (Just candidate) : others)
+    in do
+      inputs <- walk entries
+      pure (Arranged inputs tail)
+
+-- Split an arrangement of `left <> right` by old index. The listed entries
+-- must be the left list's entries followed by the right list's: an entry that
+-- moves from one list to the other snags. `New` entries between the two go to
+-- the front of the right list, or to the end of the left list when the right
+-- list is pinned or when `ThenRest` keeps unnamed left elements after them.
+splitArrangement :: Int -> Bool -> List (Placed s) -> ArrangedTail -> Maybe (List (Placed s), List (Placed s))
+splitArrangement n preferLeft entries tail =
+  let leftNamed = length (filter (\i -> i < n) (placedIndices entries))
+      keepsLeft = case tail of
+        ThenRest -> leftNamed < n
+        ThenEnd -> False
+      -- `pending` holds the `New` entries met since the last left entry,
+      -- newest first.
+      inLeft pending remaining = case remaining of
+        [] ->
+          if keepsLeft || preferLeft then Just (reverse pending, [])
+          else Just ([], reverse pending)
+        placed : more -> case placed of
+          New _ -> inLeft (placed : pending) more
+          From i s ->
+            if i < n then do
+              (l, r) <- inLeft [] more
+              pure (reverse pending <> (placed : l), r)
+            else if keepsLeft then Nothing
+            else do
+              r <- inRight remaining
+              if preferLeft then pure (reverse pending, r)
+              else pure ([], reverse pending <> r)
+      inRight remaining = case remaining of
+        [] -> Just []
+        placed : more -> case placed of
+          New _ -> do
+            r <- inRight more
+            pure (placed : r)
+          From i s ->
+            if i < n then Nothing
+            else do
+              r <- inRight more
+              pure (From (i - n) s : r)
+  in inLeft [] entries
+
+🧶appendList :: Constriction s a => (Feed (List a), Feed (List a)) -> ListConstriction s -> Unravelled (ListConstriction s, ListConstriction s)
+🧶appendList (left, right) request = case classifyListConstriction (left.value <> right.value) request of
+  KeepsShape simple -> do
+    (l, r) <- 🧶appendListSimple (left, right) simple
+    pure (makeListConstrictionFromSimpleListConstriction l, makeListConstrictionFromSimpleListConstriction r)
+  Rearranged entries tail ->
+    let preferLeft = case right.pinned of
+          Nothing -> False
+          Just _ -> True
+    in do
+      (l, r) <- orSnag (splitArrangement (length (effectiveFeed left)) preferLeft entries tail)
+      let wantedLeft = Arranged l tail
+      let wantedRight = Arranged r tail
+      if pinAllowsArranged left wantedLeft && pinAllowsArranged right wantedRight
+      then Unravel (wantedLeft, wantedRight) else Snag
+
+-- The input indices of the elements that pass `test`, in order.
+passingIndices :: (a -> Bool) -> Int -> List a -> List Int
+passingIndices test index values = case values of
+  [] -> []
+  x : rest ->
+    if test x then index : passingIndices test (index + 1) rest
+    else passingIndices test (index + 1) rest
+
+-- Each output index maps back to the input index it came from. Keep every
+-- element that did not pass the test. Remove a passing element that the
+-- request deletes where it stands, and fill the places of the other passing
+-- elements with the elements of the new output in order. A `New` entry snags:
+-- the unravel cannot know that a new element would pass the test.
+🧶filter :: Constriction s a => (a -> Bool) -> (List a) -> ListConstriction s -> Unravelled (ListConstriction (FieldConstriction s))
+🧶filter test input request = case classifyListConstriction (filter test input) request of
+  KeepsShape simple -> fmap makeListConstrictionFromSimpleListConstriction (🧶filterSimple test input simple)
+  Rearranged entries tail ->
+    let passing = passingIndices test 0 input
+        remap slots = case slots of
+          [] -> Unravel []
+          placed : more -> case placed of
+            New _ -> Snag
+            From k r -> do
+              i <- orSnag (elementAt k passing)
+              others <- remap more
+              pure (From i r : others)
+        -- `kept` holds the input indices from `index` on that the request
+        -- keeps, in rising order.
+        weave kept index values wanted = case values of
+          [] -> wanted
+          x : rest ->
+            if not (test x) then From index NoRequest : weave kept (index + 1) rest wanted
+            else case kept of
+              k : later -> if k /= index then weave kept (index + 1) rest wanted else case wanted of
+                [] -> weave later (index + 1) rest []
+                next : more -> next : weave later (index + 1) rest more
+              [] -> weave kept (index + 1) rest wanted
+    in do
+      slots <- orSnag (makeSlotsFromArrangedEntries (length passing) entries tail)
+      wanted <- remap slots
+      pure (Arranged (weave (sortInts (placedIndices wanted)) 0 input wanted) ThenEnd)
+
+-- Output index i is input index n - 1 - i, and the order of the entries
+-- reverses.
+🧶reverse :: Constriction s a => (List a) -> ListConstriction s -> Unravelled (ListConstriction (FieldConstriction s))
+🧶reverse input request = case classifyListConstriction (reverse input) request of
+  KeepsShape simple -> fmap makeListConstrictionFromSimpleListConstriction (🧶reverseSimple input simple)
+  Rearranged entries tail ->
+    let n = length input
+    in do
+      slots <- orSnag (makeSlotsFromArrangedEntries n entries tail)
+      pure (Arranged (reverse (map (\placed -> case placed of
+        From i r -> From (n - 1 - i) r
+        New r -> New r) slots)) ThenEnd)
+
+-- Shape-keeping unravels on the general request ------------------------------
+-- `take`, `drop`, `zipWith` and `concatMap` keep the positions of their
+-- output. Each unravel is its positional unravel, converted with
+-- `makeListConstrictionUnravelFromSimpleListConstrictionUnravel`, and wraps
+-- the requests for its list inputs with
+-- `makeListConstrictionFromSimpleListConstriction`.
+
+🧶take :: Constriction s a => (Feed Int, Feed (List a)) -> ListConstriction s -> Unravelled (Maybe Int, ListConstriction s)
+🧶take (count, input) =
+  makeListConstrictionUnravelFromSimpleListConstrictionUnravel (\simple -> do
+    (wantedCount, wanted) <- 🧶takeSimple (count, input) simple
+    pure (wantedCount, makeListConstrictionFromSimpleListConstriction wanted)) (take count.value input.value)
+
+🧶drop :: Constriction s a => (Feed Int, Feed (List a)) -> ListConstriction s -> Unravelled (Maybe Int, ListConstriction (FieldConstriction s))
+🧶drop (count, input) =
+  makeListConstrictionUnravelFromSimpleListConstrictionUnravel (\simple -> do
+    (wantedCount, wanted) <- 🧶dropSimple (count, input) simple
+    pure (wantedCount, makeListConstrictionFromSimpleListConstriction wanted)) (drop count.value input.value)
+
+🧶concatMap :: Constriction sIn a => Unraveller a (List b) sIn (SimpleListConstriction sOut) -> (List a) -> ListConstriction sOut -> Unravelled (ListConstriction sIn)
+🧶concatMap unraveler input =
+  makeListConstrictionUnravelFromSimpleListConstrictionUnravel (\simple ->
+    fmap makeListConstrictionFromSimpleListConstriction (🧶concatMapSimple unraveler input simple)) (concatMap unraveler.forward input)
+
+🧶zipWith :: (Constriction sA a, Constriction sB b) => Unraveller2 a b c sA sB sOut -> (Feed (List a), Feed (List b)) -> ListConstriction sOut -> Unravelled (ListConstriction sA, ListConstriction sB)
+🧶zipWith combine (left, right) =
+  makeListConstrictionUnravelFromSimpleListConstrictionUnravel (\simple -> do
+    (wantedLeft, wantedRight) <- 🧶zipWithSimple combine (left, right) simple
+    pure (makeListConstrictionFromSimpleListConstriction wantedLeft, makeListConstrictionFromSimpleListConstriction wantedRight)) (zipWith combine.forward left.value right.value)

@@ -150,6 +150,7 @@ impl PreparedUnravelCall {
         let selection = register_and_select_with_companions(
             &sub,
             &module.instances_table,
+            &module.records,
             &rules,
             &arguments,
             forward,
@@ -200,29 +201,16 @@ impl PreparedUnravelCall {
     }
 }
 
+/// The type of the input that the feed type `ty` is for.
 fn state_input(sub: &mut Substitution, ty: TypeVarId) -> Result<TypeVarId, String> {
-    let Some(Structure::Record(mut fields, mut extension)) = sub.head_normal(ty) else {
-        return Err("unravel feeds must be closed value/pinned records".into());
-    };
-    while let Some(row) = extension {
-        let Some(Structure::Record(more, rest)) = sub.head_normal(row) else {
-            return Err("unravel feeds must have closed record rows".into());
-        };
-        fields.extend(more);
-        extension = rest;
+    match sub.head_normal(ty) {
+        Some(Structure::App(head, args))
+            if head == knot_canonical::ast::Ref::Builtin("Feed".into()) && args.len() == 1 =>
+        {
+            Ok(args[0])
+        }
+        _ => Err("unravel feeds must be Feed values".into()),
     }
-    if fields.len() != 2 || !fields.contains_key("value") || !fields.contains_key("pinned") {
-        return Err("unravel feeds must have exactly value and pinned fields".into());
-    }
-    let value = fields["value"];
-    let pinned = sub.fresh_bound(Structure::App(
-        knot_canonical::ast::Ref::Builtin("Maybe".into()),
-        vec![value],
-    ));
-    if !predicate::same(sub, pinned, fields["pinned"]) {
-        return Err("unravel pinned type must match the state's value type".into());
-    }
-    Ok(value)
 }
 
 pub struct UnravelSession {

@@ -69,7 +69,7 @@ pub fn prepare_with_imports(
         counter += 1;
     };
     let query_source = format!(
-        "module Query exposing (..)\nprobe =\n{}\n",
+        "module Query where\nprobe =\n{}\n",
         expression
             .lines()
             .map(|l| format!("  {l}"))
@@ -180,9 +180,11 @@ fn visit(e: &mut Spanned<Expr>, f: &mut impl FnMut(&mut Spanned<Expr>) -> bool) 
         return;
     }
     match &mut e.node {
-        Expr::Lambda(_, b) | Expr::Negate(b) | Expr::FieldAccess(b, _) | Expr::Annotated(_, b) => {
-            visit(b, f)
-        }
+        Expr::Lambda(_, b)
+        | Expr::Negate(b)
+        | Expr::Section(_, _, b)
+        | Expr::FieldAccess(b, _)
+        | Expr::Annotated(_, b) => visit(b, f),
         Expr::App(a, b) => {
             visit(a, f);
             visit(b, f);
@@ -222,7 +224,7 @@ fn visit(e: &mut Spanned<Expr>, f: &mut impl FnMut(&mut Spanned<Expr>) -> bool) 
                 visit(e, f);
             }
         }
-        Expr::Record(fs) => {
+        Expr::Record(_, fs) => {
             for (_, e) in fs {
                 visit(e, f);
             }

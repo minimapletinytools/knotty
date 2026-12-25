@@ -211,7 +211,7 @@ async function controlFlow(page) {
   assert.deepEqual(await attributes('circle', 'r'), [12]);
   await undo();
 
-  const imports = source.replace('import Types exposing (..)', 'import Types exposing (..)\nimport Map as M exposing (member)');
+  const imports = source.replace('import Types', 'import Types\nimport Map as M (member)');
   fs.writeFileSync(file, imports + '\ninfix_names key table = ((key) {- ignored `name` -} `M.member` table, key `member` table)\n');
   fs.appendFileSync(file, String.raw`
 nested_warning :: Maybe (Maybe Int) -> Int
@@ -864,7 +864,7 @@ two_callbacks x = compose_two (\a -> a + 1) (\b -> b + 2) x
       }
       if (definition === 'nested_tuple_pattern' || definition === 'nested_list_pattern') {
         const tuple = definition === 'nested_tuple_pattern';
-        const arm = page.getByRole('region', { name: (tuple ? 'Just (x, y)' : '(Just n : rest) as all') + ' scope' });
+        const arm = page.getByRole('region', { name: (tuple ? 'Just (x, y)' : 'all@(Just n : rest)') + ' scope' });
         const hub = arm.locator(':scope > .scope-body > .inputs-boundary');
         assert.equal(await hub.locator('.pattern-group .pattern-symbol').innerText(), tuple ? '(,)' : 'Just');
         // A constructor pattern wears its constructor knot's brick and green; structure does not.
@@ -964,8 +964,18 @@ two_callbacks x = compose_two (\a -> a + 1) (\b -> b + 2) x
         assert.equal(await page.locator('.as-bobbin .eyelet.round').count(), 3);
         assert.equal(await page.locator('.pattern-heading .port .eyelet.square').count(), 4);
       }
+      if (definition === 'operator_sections') {
+        // The open operand keeps its place: first in `(+ 2)`, second in `(10 -)`.
+        const operands = [];
+        for (const knot of await page.locator('.function-value').all()) {
+          const rows = await knot.locator('.eyelet.open-input, input.literal').all();
+          operands.push((await Promise.all(rows.map(row => row.evaluate(e => e.value ?? 'open')))).join());
+        }
+        assert.deepEqual(operands.sort(), ['10,open', 'open,2']);
+        if (process.env.SECTIONS_SCREENSHOT) await page.screenshot({ path: process.env.SECTIONS_SCREENSHOT });
+      }
       if (definition === 'aliased_pattern') {
-        assert(await page.getByRole('region', { name: '(1 : _) as ones scope', exact: true }).isVisible());
+        assert(await page.getByRole('region', { name: 'ones@(1 : _) scope', exact: true }).isVisible());
       }
       if (definition === 'lists_and_tuples') {
         assert.equal(await page.locator('.list > .knot-label').innerText(), '[(Int, String)]');

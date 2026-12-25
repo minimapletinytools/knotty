@@ -19,7 +19,6 @@ pub enum ValueType {
     Named(GlobalName, Vec<ValueType>),
     Function(Box<ValueType>, Box<ValueType>),
     Tuple(Vec<ValueType>),
-    Record(BTreeMap<String, ValueType>),
     Unit,
 }
 impl ValueType {
@@ -59,23 +58,6 @@ impl ValueType {
                     .map(|t| Self::read(p, t))
                     .collect::<Result<_, _>>()?,
             ),
-            Some(Structure::Record(mut fields, mut extension)) => {
-                while let Some(row) = extension {
-                    let Some(Structure::Record(more, rest)) =
-                        p.substitution.head_normal_readonly(row)
-                    else {
-                        return Err("operation types must have closed record rows".into());
-                    };
-                    fields.extend(more);
-                    extension = rest;
-                }
-                Self::Record(
-                    fields
-                        .into_iter()
-                        .map(|(n, t)| Ok((n, Self::read(p, t)?)))
-                        .collect::<Result<_, String>>()?,
-                )
-            }
             Some(Structure::Unit) => Self::Unit,
             _ => return Err("operation types must be fully specialized".into()),
         })
@@ -668,26 +650,19 @@ impl OperationSession {
     pub fn view(&self, value: ValueHandle) -> Result<ValueView<'_>, CallError> {
         Ok(self.runtime.view(value)?)
     }
-    /// Select a tuple/closed-record child using its checked structural type.
+    /// Select a tuple child using its checked structural type.
     /// Only the parent shell is forced; the child may be a closure or lazy value.
     /// Nominal destructuring uses an ordinary checked selector operation instead.
     pub fn project(&mut self, value: &TypedValue, field: &Field) -> Result<TypedValue, CallError> {
         self.runtime.inspection_state(value.handle)?;
         let (ty, offset) = match (&value.ty, field) {
             (ValueType::Tuple(types), Field::Index(i)) => (types.get(*i).cloned(), *i),
-            (ValueType::Record(types), Field::Named(name)) => (
-                types.get(name).cloned(),
-                types.keys().position(|key| key == name).unwrap_or(0),
-            ),
             _ => return Err(CallError::InvalidField(field.clone())),
         };
         let ty = ty.ok_or_else(|| CallError::InvalidField(field.clone()))?;
         let shell = self.runtime.force(value.handle)?;
         let shape_matches = match (&value.ty, self.runtime.view(shell)?) {
             (ValueType::Tuple(types), ValueView::Tuple(n)) => types.len() == n,
-            (ValueType::Record(types), ValueView::Record(names)) => {
-                types.keys().map(String::as_str).eq(names)
-            }
             _ => false,
         };
         if !shape_matches {

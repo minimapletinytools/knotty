@@ -3,11 +3,10 @@
 -- status: works
 -- try: Change the radius. spread's rule decides: the step changes and the base never does.
 -- check: edit 0 r 50
-module Story exposing (..)
+module Story where
 
-import KnottyDrawings exposing (..)
-import Types exposing (..)
-import DrawingUnravel exposing (Feed)
+import KnottyDrawings
+import Types
 
 base :: Float
 base = 10

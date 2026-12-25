@@ -92,12 +92,7 @@ fn visit<'a>(program: &'a Program, root: ExprId, f: &mut impl FnMut(&'a Kind)) {
                 stack.extend(arms.iter().map(|(_, e)| *e));
             }
             Kind::Tuple(items) => stack.extend(items),
-            Kind::Record(fields) => stack.extend(fields.iter().map(|(_, e)| *e)),
             Kind::Dict(fields) => stack.extend(fields.iter().map(|(_, e)| *e)),
-            Kind::RecordUpdate(record, fields) => {
-                stack.push(*record);
-                stack.extend(fields.iter().map(|(_, e)| *e));
-            }
             Kind::Select(record, _) => stack.push(*record),
         }
     }

@@ -5,9 +5,9 @@
 --   be typed into on the canvas yet.
 -- check: edit 0 content "knot"
 -- check: edit 0 font.size 40
-module Story exposing (..)
+module Story where
 
-import KnottyDrawings exposing (..)
-import Types exposing (..)
+import KnottyDrawings
+import Types
 
 program = svg 240 160 [text 30 90 "hello" |> set_font_size 28]

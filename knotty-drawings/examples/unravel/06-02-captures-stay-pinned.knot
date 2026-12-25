@@ -4,10 +4,10 @@
 -- try: Change one circle's radius. It is refused: every circle reads size, and an edit to one
 --   element may not change the callback.
 -- reject: edit 1 r 30
-module Story exposing (..)
+module Story where
 
-import KnottyDrawings exposing (..)
-import Types exposing (..)
+import KnottyDrawings
+import Types
 
 size :: Float
 size = 18

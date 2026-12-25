@@ -5,7 +5,7 @@ Knot is a lazy, pure functional language for Tangle's editable node graphs.
 Twine evaluates it. This document records the language rules and marks future
 work explicitly; [knot_v0.md](knot_v0.md) tracks implementation scope.
 Naming conventions for library code are in the [style guide](style-guide.md).
-“Matches Haskell/Elm” applies to the named feature, with Knot's exceptions below.
+“Matches Haskell” applies to the named feature, with Knot's exceptions below.
 
 ## 1. Design Principles
 
@@ -19,40 +19,41 @@ Naming conventions for library code are in the [style guide](style-guide.md).
 
 ## 2. Relationship to Haskell & Elm
 
-Knot represents a middle ground between Haskell and Elm, tailored specifically to visual node graphs.
+Knot is a subset of Haskell, tailored specifically to visual node graphs, with a few things kept from Elm.
 
 ### 2.1 From Elm
-* **Record Syntax**: `{ field = value }` for construction, `{ record | field = value }` for updates, dot access without spaces (`record.field`), and `{ x, y }` shorthand destructuring in patterns (§8.1).
-* **Type Declarations**: ADTs are defined using the `type` keyword instead of `data`, and aliases use `type alias`.
-* **Module & Import System**: Every file is a module, imports are qualified by default, and namespace control is managed via the `exposing` keyword.
-* **No `where` clauses**: All local scope bindings must use `let...in` (matching Elm's let-only scoping).
-* **Pipe Operators**: Forward pipe (`|>`) and forward composition (`|>>`) replace `.` and `$`.
-* **No `.` or `$` Operators**: Haskell's backward composition (`.`) and low-precedence right-associative application (`$`) are both omitted — `|>`/`|>>` cover chaining and composition, and parentheses handle the rest.
-* **No Map Literals**: Maps are constructed using `Map.fromList` (matching Elm's `Dict.fromList`).
-* **Simplified Imports**: No `qualified` or `hiding` keywords (matching Elm's import design).
-* **Pattern Aliases (`as`)**: Pattern aliases use `as` instead of Haskell's `@` to prevent syntactic conflicts with layout annotations.
-* **No Guards**: Pattern matching does not support guards, matching Elm's simpler `case` expressions.
-* **no Partial Sections**: `(+)` supported but not `(+2)` `(2+)`
+* **Pipe Operators**: Forward pipe (`|>`) and forward composition (`|>>`), beside Haskell's `$` and `.`.
+* **Opaque Strings**: `String` is text, not a list of characters, and there is no `Char` (§5.7).
+* **Negation by spacing**: `f -1` means `f (-1)` (§7.5). GHC's `LexicalNegation` does the same.
 
 ### 2.2 From Haskell
+* **Type Declarations**: `data` for ADTs and records, `type` for aliases, `class` and `instance` (§5, §10).
+* **Module & Import System**: `module M (exports) where`, and `import` with `qualified`, `as`, import lists and `hiding` (§14).
+* **`.` and `$` Operators**: Backward composition (`.`), low-precedence application (`$`) and the flipped bind (`=<<`).
+* **Operator Sections**: `(+ 2)` and `(2 +)` (§7.6).
+* **As-patterns**: `x@pattern` (§8.1).
 * **Lazy evaluation (call-by-need)**: Values are computed only when demanded (unlike Elm's strict evaluation). This allows for infinite structures and deferred graph computation.
-* **Built-in typeclasses**: Overloaded operations use a typeclass-like interface system — the closed interface list is in the prelude (§12).
+* **Built-in typeclasses**: Overloaded operations use Haskell's classes — the closed class list is in the prelude (§12).
 * **Type Signatures**: Standard `::` syntax.
+* **Records**: Nominal records as in modern GHC (`DuplicateRecordFields`, `NoFieldSelectors`, `OverloadedRecordDot`): `Point { x = 1, y = 2 }` for construction, `record { field = value }` for updates, dot access without spaces (`record.field`) (§5.4).
 * **List cons operator**: list cons (`:`) preserved.
-* **Monadic/List Operators**: `do` syntax and bind operator (`>>=`) preserved — `(>>=)` and `pure` are interface methods (§12).
+* **Monadic/List Operators**: `do` syntax and bind operator (`>>=`) preserved — `(>>=)` and `pure` are class methods (§12).
 * **Holes**: `_` can be used in place of an expression as a typed hole (§17). The named form `_somename` is allowed only where a value is discarded (patterns and `let` left-hand sides, §17.2), never as an expression placeholder.
 * **User-Defined Operators**
 
-### 2.3 Omitted from Haskell/Elm
-* **No user-defined typeclasses**: Unlike Haskell's typeclasses (or Elm's extensible record polymorphism), the *set* of interfaces in v0 is closed — fixed by the prelude (§12) — to keep compile-time dictionary passing and type checking simple; users cannot declare a brand-new interface. Instances of these existing interfaces are open, though — see §2.4 and §10.
+### 2.3 Omitted from Haskell
+* **No user-defined typeclasses**: Unlike Haskell's typeclasses (or Elm's extensible record polymorphism), the *set* of classes in v0 is closed — fixed by the prelude (§12) — to keep compile-time dictionary passing and type checking simple; users cannot declare a brand-new class. Instances of these existing classes are open, though — see §2.4 and §10.
 * **No List Comprehensions**: Haskell's list comprehension syntax (`[x | x <- xs]`) is omitted in favor of standard map/filter functions.
-* **Right to Left functor operators `<|` `<<` `=<<`**: not supported
-* **No `.` function composition operator**
-* **No multi-clause function definitions**: Unlike Haskell's `f 0 = ...` / `f n = ...` style, a function name may be bound by only one equation; branch on argument patterns using `case`, matching Elm.
-* **Basically anything else that's in Haskell but not Elm that's not listed in 2.2**
+* **No `where` clauses**: All local scope bindings must use `let...in`. (`where` still opens the body of a module, class or instance.)
+* **No Guards**: Use `if ... then ... else` inside an arm (§8.2).
+* **No multi-clause function definitions**: Unlike Haskell's `f 0 = ...` / `f n = ...` style, a function name may be bound by only one equation; branch on argument patterns using `case`.
+* **No Map Literals**: Maps are constructed using `Map.fromList`.
+* **Basically anything else that's in Haskell that's not listed in 2.2**
+
+Guards, multi-clause definitions and `where` clauses are left out because Tangle has no good representation for them yet. They may come back as a follow-up.
 
 ### 2.4 Different / Custom
-* **Open Instances, Closed Interfaces**: The *set* of interfaces is closed (no new ones), but instances of the existing interfaces are open — users may implement them for their own types, not just built-in primitives. The interfaces themselves, with their methods and superclasses, are declared in the prelude (§12).
+* **Open Instances, Closed Classes**: The *set* of classes is closed (no new ones), but instances of the existing classes are open — users may implement them for their own types, not just built-in primitives. The classes themselves, with their methods and superclasses, are declared in the prelude (§12).
 * **Unravel System (Reverse Execution)**: Backwards execution solving rule annotations (`unravel`), allowing changes to flow in reverse through the graph.
 * **Holes in LHS of let bindings**: `let _ = expression` is allowed and dropped by the compiler.
 
@@ -92,16 +93,24 @@ tones and joined symbols. Names are matched exactly, without normalization.
 `_` / `_name` are separate hole/discard syntax (§17). Spans count UTF-8 bytes;
 layout and diagnostic columns count Unicode scalars.
 
-Operators are maximal runs of `! # % & * + - / : < = > ? ^ | ~`, except reserved
-`=`, `|`, `->`, `<-`, `::`, `=>`. User `:`-leading operators are ordinary functions.
+Operators are maximal runs of `! # $ % & * + - . / : < = > ? ^ | ~`, except reserved
+`=`, `|`, `->`, `<-`, `::`, `=>`, `..`. User `:`-leading operators are ordinary functions.
 
-Reserved words: `module`, `exposing`, `import`, `as`, `type`, `alias`, `let`, `in`,
-`if`, `then`, `else`, `case`, `of`, `do`, `deriving`, `interface`, `where`,
-`instance`, `infixl`, `infixr`, `infix`. `True` and `False` are ordinary constructors.
+A `.` or `@` with no space on either side is not an operator:
+
+- `record.field` is field access (§5.4) and `Module.name` is a qualified name.
+  `f . g` and `f.g` therefore differ; write composition with spaces.
+- `name@pattern` is an as-pattern (§8.1). `@name` after a space or an opening
+  bracket starts an annotation (§15).
+
+Reserved words: `module`, `import`, `data`, `type`, `let`, `in`,
+`if`, `then`, `else`, `case`, `of`, `do`, `deriving`, `class`, `where`,
+`instance`, `infixl`, `infixr`, `infix`. `qualified`, `as` and `hiding` are
+special only in an import, as in Haskell. `True` and `False` are ordinary constructors.
 
 ### 4.3 Layout / Indentation Rule
 
-Matches Elm's layout-only approach: declarations and items within `let`, `case`
+Haskell's layout rule only: declarations and items within `let`, `case`
 and `do` blocks align at their block's reference column. No explicit-brace or
 semicolon alternative; braces are records.
 
@@ -133,32 +142,51 @@ error. Unordered Float `compare` returns `GT`. Float rendering is pinned to GHC
 
 ### 5.2 Type Aliases
 
-Matches Elm: `type alias Point = { x : Float, y : Float }` is transparent,
+Matches Haskell: `type Position = (Float, Float)` is transparent,
 not a new nominal type. Aliases expand before checking.
 
 ### 5.3 Algebraic Data Types
 
-Matches Elm's declaration syntax, with optional `deriving` (§10.6):
+Matches Haskell's `data` declarations, with optional `deriving` (§10.6):
 
 ```knot
-type Shape = Circle Float | Rectangle Float Float deriving (Eq, Ord, Show)
-type Maybe a = Just a | Nothing
+data Shape = Circle Float | Rectangle Float Float deriving (Eq, Ord, Show)
+data Maybe a = Just a | Nothing
 ```
 
 ### 5.4 Records
 
-Matches Elm for construction, update, access and row polymorphism:
+Matches Haskell with GHC's `DuplicateRecordFields`, `NoFieldSelectors` and
+`OverloadedRecordDot`. A record is a type with one constructor whose fields
+are named:
 
 ```knot
-p = { x = 1.0, y = 2.0 }
-p2 = { p | y = 3.0 }
+data Point = Point { x :: Float, y :: Float } deriving (Eq, Show)
+data Circle = Circle { center :: Point, radius :: Float }
+
+p = Point { x = 1.0, y = 2.0 }
+p2 = p { y = 3.0 }
 x = p.x
-distance :: { r | x : Float, y : Float } -> Float
+c2 = c { center.x = 0.0 }
 ```
 
-`{ x : Float, y : Float }` is closed; `{ r | ... }` is open. Shorthand record
-patterns infer open rows (§8.1). No `.field` accessor-function syntax; use
-`\record -> record.field`.
+- Records are nominal: two records with the same fields are different types.
+  There are no anonymous record types or values and no row polymorphism.
+- The constructor is also an ordinary function of the fields in declaration
+  order: `Point 1.0 2.0`.
+- Several types may use the same field name. A field is not a function, so the
+  name stays free for other definitions. No `.field` accessor-function syntax;
+  use `\record -> record.field`. A `.` after a space composes, so `map .x ps` is
+  `map . (x ps)`.
+- In `e.field` and `e { field = value }` the type of `e` must already be
+  known from a signature, a constructor or a pattern. Otherwise it is an
+  error that asks for a signature. There is no `HasField`-style constraint.
+- An update returns the type it was given; it cannot change a type parameter.
+  It binds tighter than application: `f r { x = 1 }` is `f (r { x = 1 })`.
+- `r { a.b = v }` is shorthand for `r { a = r.a { b = v } }`, to any depth.
+- Only a type with a single constructor may name its fields.
+- Another module can use a record's fields exactly when the record's module
+  exports the constructor (§14.1).
 
 ### 5.5 Tuples
 
@@ -169,14 +197,15 @@ No variadic tuple polymorphism or tuple spreading.
 
 ### 5.6 Other Builtin Types
 
-The Prelude supplies `List`, `Maybe`, `Result`, `Ordering`, `Ratio`, `IO`, etc.;
+The Prelude supplies `List`, `Maybe`, `Either`, `Ordering`, `Ratio`, `IO`, etc.;
 `Map` supplies `Map.Map k v` (§12).
 
 Embedders can register nominal opaque types such as `Geometry.Mesh`, with pure
 monomorphic host functions. Native values are immutable snapshots; Knot can store
 and pass them normally and define explicit instances for them. They have no
 implicit `Eq`/`Ord`/`Show`. See the [host contract](compiler/twine/host-types.md)
-for supported boundary types and v0 restrictions.
+for supported boundary types and v0 restrictions. Host modules (§14.4) are the
+planned way to declare them, and state what a host function must guarantee.
 
 ### 5.7 Strings
 
@@ -204,10 +233,10 @@ A separate raw-byte type is future work.
 
 ### 6.1 Let-Polymorphism / Generalization
 
-Matches Haskell/Elm's Hindley–Milner inference: named top-level/let bindings can
+Matches Haskell's Hindley–Milner inference: named top-level/let bindings can
 be generalized; lambda, case and do-bound parameters cannot. Pattern-let bindings
 and recursive groups containing them are monomorphic. Compound constraints such
-as `Eq (f a)` and open-row structural constraints cannot be generalized in v0.
+as `Eq (f a)` cannot be generalized in v0.
 
 ### 6.2 Numeric-Literal Polymorphism & Defaulting
 
@@ -242,7 +271,8 @@ Numeric expression literals are overloaded (§6.2), unlike numeric patterns (§8
 
 ### 7.2 Records, Lists, Tuples
 
-Matches Elm's literal syntax: `{ x = 1 }`, `[1, 2]`, `(1, "a")`.
+Records are built with their constructor (§5.4): `Point { x = 1, y = 2 }`.
+Lists and tuples match Haskell's literal syntax: `[1, 2]`, `(1, "a")`.
 No map literal; use `Map.fromList [("apple", 1)]`.
 
 ### 7.3 Let, If/Else, Case
@@ -252,7 +282,8 @@ Matches Haskell for recursive `let ... in`, `if ... then ... else`,
 Bindings in a let group are mutually visible; pattern-let projections are lazy.
 
 A lambda/if/let/case/do can be an operator's final operand
-(`xs |> \x -> x + 1`); as a function argument it needs parentheses.
+(`xs |> \x -> x + 1`, `forEach xs $ \x -> print x`); as a function argument it
+needs parentheses.
 
 ### 7.4 Operators & Precedence
 
@@ -278,22 +309,26 @@ not in `let`. Backticks make value names infix, including qualified names:
 
 ### 7.5 Unary Negation
 
-Matches Elm's spacing rule: `f -1` means `f (-1)`; `a - 1` and `a-1` are
-subtraction. `f- 1` is a parse error. Negation uses `negate`.
+Kept from Elm, and the same as GHC's `LexicalNegation`: `f -1` means `f (-1)`;
+`a - 1` and `a-1` are subtraction. `f- 1` is a parse error. Negation uses `negate`.
 
 ### 7.6 Operator Sections
 
-Matches Elm: `(+)` is a function reference. No `(+2)` or `(2+)` sections;
-write `\x -> x + 2`.
+Matches Haskell: `(+)` is a function reference, `(+ 2)` is `\x -> x + 2` and
+`(2 +)` is `\x -> 2 + x`. Backticked names work the same: `` (`div` 2) ``.
+`(- 2)` is the number, not a section; use `subtract 2`.
 
 ## 8. Pattern Matching
 
 ### 8.1 Supported Patterns
 
 Variables, `_` / `_name`, constructors, unit, pairs/triples, lists (`[]`, `[x]`,
-`x : xs`), Int/String literals, Elm-style `as` aliases and `{ x, y }` record
-shorthand. Record patterns ignore other fields and infer open rows; field
-renaming/nested field patterns are unsupported.
+`x : xs`), Int/String literals, as-patterns (`whole@(Just x)`) and `Point { x, y }`
+record shorthand, which binds each named field to a variable of the same name.
+Record patterns ignore other fields; field renaming/nested field patterns and
+`{..}` are unsupported. The braces belong to the constructor, so
+`whole@Point { x, y }` needs no parentheses. A record also matches positionally, as any constructor
+does: `Point x y`.
 
 Integer patterns are **Int-only**, not overloaded. No Integer, custom numeric or
 Float literal patterns; use explicit comparisons. Refutable matches may fail at
@@ -301,7 +336,7 @@ runtime; lazy pattern-let bindings are checked when a bound component is demande
 
 ### 8.2 No Guards
 
-Matches Elm: use `if ... then ... else` inside an arm.
+Use `if ... then ... else` inside an arm.
 
 ### 8.3 Exhaustiveness Checking
 
@@ -310,7 +345,7 @@ Equivalent diagnostics for function/lambda/do patterns are not complete in v0.
 
 ## 9. Function & Value Definitions
 
-Haskell signatures and Elm's single-equation rule:
+Haskell signatures, with one equation for each name:
 
 ```knot
 name :: Type
@@ -319,13 +354,13 @@ name arg1 arg2 = expr
 
 Signatures are optional. Use `case` for multiple alternatives.
 
-## 10. Interfaces (Typeclasses)
+## 10. Classes (Typeclasses)
 
-### 10.1 The Closed Interface Set
+### 10.1 The Closed Class Set
 
-Haskell-style constraints and dictionary passing, but the interface set is fixed
+Haskell-style constraints and dictionary passing, but the class set is fixed
 by the [Prelude](compiler/knot-canonical/lib/Prelude.knot). Users add instances
-and constrained signatures (`myMax :: Ord a => a -> a -> a`), not interfaces.
+and constrained signatures (`myMax :: Ord a => a -> a -> a`), not classes.
 
 ### 10.2 Instance Declarations & Coherence
 
@@ -336,18 +371,18 @@ instance Eq Shape where
   (==) a b = ...
 ```
 
-For one-parameter interfaces, v0 heads must be nominal constructors applied to
+For one-parameter classes, v0 heads must be nominal constructors applied to
 distinct type variables:
 `Eq Shape`, `Eq (Box a)`, `Functor (Outcome e)`. Aliases expand first. No
 specialized/nested/repeated arguments, bare variables, function heads, or context
 variables absent from the head.
 
-No custom record/tuple/unit instances. Use a nominal wrapper for custom behavior:
-`type Point = Point { x : Float, y : Float }`.
+No custom tuple/unit instances. Use a nominal type for custom behavior; a
+record (§5.4) is one.
 
-For those interfaces, at most one instance per `(interface, nominal constructor)`
+For those classes, at most one instance per `(class, nominal constructor)`
 across the reachable module graph, including builtins. Orphans are allowed; overlaps are errors.
-Methods are checked against the interface with the instance context available.
+Methods are checked against the class with the instance context available.
 Missing methods need defaults; unknown/duplicate methods are errors.
 
 Unravel annotations may attach to individual instance method definitions; their
@@ -361,38 +396,38 @@ insufficient. Declaration order within a module does not matter.
 
 ### 10.4 Structural Automatic Derivation
 
-Knot automatically supplies `Eq`, `Ord`, `Show` and `Default` for tuples, closed records and unit
+Knot automatically supplies `Eq`, `Ord`, `Show` and `Default` for tuples and unit
 when their components support them. `Default` gives the starting value for creating one
 (`default :: a`): zero, `False`, `""`, `[]` and `Nothing` for built-in types, an explicit
-instance for any other nominal type. These instances cannot be overridden. Open-row
-obligations must close before resolution; they cannot be generalized in v0.
+or derived (§10.6) instance for any other nominal type. These instances cannot be
+overridden. Records are nominal and get no automatic instances; they derive theirs (§10.6).
 
-Records compare fields alphabetically and render as `{ x = 1, y = 2 }` (empty:
-`{}`). Tuple/record formatting matches
+Tuple formatting matches
 [Elm](https://github.com/elm/core/blob/1.0.5/src/Elm/Kernel/Debug.js), with each
-component using its own `Show` instance. ADT rendering/parenthesization matches
-Haskell: `Just (Just (-1))`.
+component using its own `Show` instance. ADT and record rendering/parenthesization
+matches Haskell: `Just (Just (-1))`, `Point {x = 1.0, y = 2.0}`.
 
 Knot's `showsPrec :: Int -> a -> String` returns text directly, not Haskell's
 `ShowS`. An explicit `Show` instance must implement `show` or `showsPrec`;
 each has a default in terms of the other.
 
-### 10.5 Constructor Interfaces
+### 10.5 Constructor Classes
 
-Matches Haskell: interfaces such as `Functor` constrain type constructors;
+Matches Haskell: classes such as `Functor` constrain type constructors;
 partially applied nominal heads are supported. For example:
 `countIt :: Foldable f => f Int -> Int`.
 
 ### 10.6 `deriving` for User ADTs
 
-`type` declarations may derive `Eq`, `Ord`, `Show`, plus pointwise
-`Semigroup`/`Monoid` for **single-constructor** types. Use `deriving Eq` or
-`deriving (Eq, Ord, Show)`; never on `type alias`.
+`data` declarations may derive `Eq`, `Ord`, `Show`, plus pointwise
+`Semigroup`/`Monoid` and `Default` for **single-constructor** types, records
+included. A derived `Default` takes each field's `default`. Use `deriving Eq` or
+`deriving (Eq, Ord, Show)`; never on a `type` alias.
 
 Contexts follow field requirements, including recursive fields; phantom parameters
 need no constraint. Eq/Ord/Show follows Haskell's constructor/field ordering.
 Unsupported field obligations (e.g. functions or unresolved `f a`) reject deriving.
-No numeric or constructor-interface deriving. Ordinary coherence/superclass rules
+No numeric or constructor-class deriving. Ordinary coherence/superclass rules
 apply: deriving `Ord` still needs `Eq`.
 
 ### 10.7 Two-Parameter Relations
@@ -401,20 +436,31 @@ Matches Haskell's multi-parameter classes, without functional dependencies or
 instance-directed type inference. The closed Prelude includes:
 
 ```knot
-interface Constriction s t where
+class Constriction s t where
   fits :: s -> t -> Bool
 ```
 
 Builtins: `Eq t => Constriction t t` (exact), `Constriction (Maybe t) t`
 (optional exact), and `Constriction (List t) t` (alternatives); the latter two also
 require `Eq t`. Authors can add relations such as
-`Constriction s t => Constriction (ListConstriction s) (List t)`.
+`Constriction s t => Constriction (SimpleListConstriction s) (List t)`.
 
-The compiler also supplies fieldwise `Constriction` for equal-arity tuples and closed
-records with exactly matching field names, recursively using component relations.
-Identical constraint/value types keep exact equality and require `Eq`; no fallback
-on a missing instance. Records validate alphabetically, tuples positionally, both
-short-circuiting. Open rows must close; omitted fields are not wildcards.
+The compiler also supplies fieldwise `Constriction` for equal-arity tuples,
+recursively using component relations. Identical constraint/value types keep exact
+equality and require `Eq`; no fallback on a missing instance. Tuples validate
+positionally, short-circuiting.
+
+Records are nominal, so a request record and the record it constrains are two
+types and need an instance. An instance that leaves out `fits` gets the fieldwise
+one when both types are records with exactly the same field names:
+
+```knot
+data PointRequest = PointRequest { x :: Maybe Float, y :: Maybe Float }
+instance Constriction PointRequest Point
+```
+
+Fields validate in the value type's declaration order, short-circuiting. A field
+missing from either side is an error; omitted fields are not wildcards.
 
 Instance patterns may use variables and nominal applications in both positions.
 The complete pair selects the instance; any potentially overlapping pair is
@@ -441,54 +487,70 @@ do
 
 Statements may bind with `<-`, discard an action's result, or introduce recursive
 `let` bindings without `in`. End with an expression; `pure` is **not** inserted
-implicitly. Sequencing lowers through `(>>=)`; a lone final expression remains
+implicitly. `return` is another name for `pure`. Sequencing lowers through `(>>=)`; a lone final expression remains
 that expression. A failed do-pattern is a runtime match error, not `MonadFail`.
 Tangle retains the original block (§3).
 
 ## 12. The Prelude
 
 [Prelude.knot](compiler/knot-canonical/lib/Prelude.knot) defines the builtin types,
-interfaces, methods/defaults, instances, values and fixities. It follows Haskell's
+classes, methods/defaults, instances, values and fixities. It follows Haskell's
 Prelude with Knot's adaptations; its actual signatures are authoritative.
 
 Prelude names are implicitly in scope and may be shadowed; `Prelude.reverse`
-still names the original. Import `Map` and `String` explicitly. There is no
-`List.map` alias for Prelude's `map`.
+still names the original. Import `Map` and `String` explicitly, and qualified,
+since their names overlap the Prelude's (§14.2).
 
 Literals use `fromInteger`/`fromRational`; conditions use `Bool`; lists use
 `List`/`:`/`[]`; negation uses `negate`; sequencing uses `(>>=)`; structural
-instances/defaulting/deriving use the interfaces above. These refer to Prelude
+instances/defaulting/deriving use the classes above. These refer to Prelude
 identities, not unrelated local names.
 
-Only trusted library modules may declare interfaces, primitives without bodies,
+Only trusted library modules may declare classes, primitives without bodies,
 or opaque types without constructors. Host registration is the embedding
 alternative (§5.6).
 
 ## 14. Modules & Imports
 
-Matches Elm's module/import syntax. Local imports load, check and link end to end.
+Matches Haskell's module/import syntax. Local imports load, check and link end to end.
 
 ### 14.1 Module Declaration
 
 ```knot
-module Geometry exposing (Point, distance, Shape(..))
+module Geometry (Point, distance, Shape(..)) where
 ```
 
-`exposing (..)` exports all local names. `Shape` exports the type alone;
-`Shape(..)` includes constructors. Re-exporting imported names is unsupported.
+Without the list, `module Geometry where` exports all local names. `Shape`
+exports the type alone; `Shape(..)` includes constructors. Re-exporting imported
+names is unsupported.
+
+A record's fields follow its constructor. `Point(..)` lets importers build,
+match, read and update a `Point`; `Point` alone makes it opaque, and `p.x` is an
+error outside its module. Fields are not listed themselves, in exports or
+imports. An importer's own list does not hide fields: after
+`import Geometry (origin)`, `origin.x` works, although `Point { x = 1 }` needs
+the constructor's name in scope. GHC differs here and requires the field to be
+imported.
 
 ### 14.2 Imports
 
 ```knot
-import Map as M
-import String exposing (length, concat)
+import Geometry
+import qualified Map as M
+import String (length, concat)
+import Drawing hiding (circle)
 ```
 
-Imports enable qualified references; `exposing` additionally brings names into
-unqualified scope (`(..)` means all exports). Exposed imports override Prelude
-names. Operators use parentheses: `exposing ((+++))`. Ambiguous references error.
+- `import Geometry` brings every export into scope, both unqualified and as
+  `Geometry.name`.
+- `qualified` gives only the qualified names. `as M` changes the qualifier.
+- A list brings in only the names in it; `hiding` brings in all but those.
+  Operators use parentheses: `import Vector ((+++))`.
+- An unqualified name that two imports provide, or an import and the Prelude,
+  is an error where it is used. Qualify it, or leave it out with a list or
+  `hiding`. A definition in the module itself still shadows the Prelude (§12).
 
-Instances are visible through transitive imports, independent of `exposing`.
+Instances are visible through transitive imports, independent of import lists.
 Conflicts across the reachable graph error. Import cycles are unsupported.
 Module roots, filename rules and remaining loader limits are in the
 [module guide](compiler/knot-workbench/modules.md).
@@ -506,11 +568,57 @@ Matches Haskell's pure IO-description model: evaluating an action does not run i
 the host runner does. Running the same action twice repeats its effects.
 `print`, `putStrLn`, and `getLine` are implemented.
 
+### 14.4 Host Modules
+
+Not implemented; today an application declares its host functions through the
+Rust registry (§5.6).
+
+An application that embeds Twine describes the functions and types it provides
+in a host module: a `.knot` file shipped with the application. A host module is
+a library module (§12), so it may declare opaque types and signatures without
+definitions.
+
+```knot
+module Solid where
+
+data Solid
+
+box :: Float -> Float -> Float -> Solid
+
+@unravel(🧶extrude)
+extrude :: Profile -> Float -> Solid
+```
+
+- Each signature without a definition is a binding point. The application must
+  register a host function under the same qualified name (`Solid.box`) with the
+  same signature. Each type without constructors binds to a registered native
+  type the same way.
+- A missing or mismatched registration is a link error, reported before any
+  evaluation.
+- The rest of the module is ordinary Knot: types, instances, definitions that
+  call the host functions, and unravels.
+- `@unravel` attaches to a host signature as it does to any function (§16.1).
+  A host function has no body to unravel through, so a request that reaches one
+  with no matching unravel is a snag.
+
+A host function must behave as a pure function or be an explicit `IO` function:
+
+- a host function whose type does not end in `IO` returns the same result for
+  the same arguments and has no effect a program can observe. The values it
+  returns do not change afterwards.
+- anything else (reading a file, the clock, randomness, mutation) has a result
+  type `IO t`, and happens only when the host runner runs the action (§14.3).
+
+Twine cannot check this. Laziness, sharing, reuse across edits and the
+validation of unravel candidates all assume it.
+
 ## 15. Metadata & Annotations
 
-Syntax and name resolution are implemented; annotation values are **not yet
-checked or evaluated**. They do not affect forward execution. Typed keys and
-graph-construction-time evaluation are future design, not current guarantees.
+Syntax and name resolution are implemented. `@unravel` rules are type checked
+against the function they are attached to (§16). The values of other keys are
+**not yet checked or evaluated**. Annotations do not affect forward execution.
+Typed keys and graph-construction-time evaluation are future design, not
+current guarantees.
 
 ### 15.1 Stacked single-key form: `@name(args)`
 
@@ -522,7 +630,10 @@ Place above a definition/signature or let binding:
 f x = x + 1
 ```
 
-One argument becomes the key's value; multiple arguments become a tuple.
+One argument becomes the key's value; multiple arguments become a tuple. A mark
+with no value is written bare: `@splice`. Arguments must follow the name
+directly, so `@cleat (e)` is the bare mark `@cleat` on the expression `(e)`,
+and `@cleat("name")` is the mark with a value.
 
 ### 15.2 Block form: `@{ ... }`
 
@@ -535,16 +646,9 @@ Forms may mix. For ordinary metadata, block entries override single-key entries
 regardless of order; among entries of the same form, the later one wins. Values
 are expressions, but cannot themselves contain annotations.
 
-The reverse-edit contract makes `unravel` an ordered, repeatable key (§16.1): all
-entries contribute rules in source order. Callback companions are inferred from
-forward and unravel signatures ([callback contracts](unravel-design.md#4-callback-companions-and-guards)). The optional,
-repeatable `@callback_body(index, witness)` overrides inference with explicit
-callback positions/contracts, checked when preparing an edit.
-`@materialize(construction)` on a top-level selector declares a checked source
-recipe for one concrete request/value type pair. Duplicate declarations reject;
-all occurrences are retained for this check. See
-[materializer declarations](compiler/knot-workbench/candidate-constructions.md).
-Other keys retain their overwrite behavior.
+`unravel`, `whip` and `callback_body` are repeatable: every entry is kept, in
+source order (top to bottom, left to right within a block). Other keys keep
+their overwrite behavior.
 
 ### 15.3 Inline sub-expression annotations
 
@@ -553,22 +657,39 @@ Prefix annotations attach to the next **atom**, not the whole application:
 
 ### 15.4 Standard annotation keys
 
-Proposed key types/meanings; not enforced in v0:
+The key set is open: an unknown key is not an error.
+
+Graph metadata. Proposed types; not enforced in v0:
 
 | Key | Type | Meaning |
 | --- | --- | --- |
 | `nodeId` | `String` | Intended persistent source-node identity |
-| `position` | `(Float, Float)` | Canvas position |
+| `position` | `(Float, Float)` | Where the node sits in Tangle |
 | `label`, `doc`, `color`, `group` | `String` | Display/documentation/grouping metadata |
 | `collapsed` | `Bool` | Initially collapsed |
-| `unravel` | Pending §16 | Reverse-edit rule |
+| `story` | `String` | Lists a definition in a storybook, under that group |
 
-The key set is intended to remain open.
+Unravel marks. Their meaning is defined by the
+[unravel design](unravel-design.md); §16 summarizes them:
+
+| Key | On | Meaning |
+| --- | --- | --- |
+| `unravel` | A function or instance method | A rule that unravels it. Repeatable |
+| `callback_body` | A higher-order function | Explicit callback positions/contracts, in place of the inferred ones. Repeatable |
+| `belay` | A definition | Its source is read-only |
+| `splice` | A definition | A use of it may be replaced by the printed request |
+| `cleat` | An expression or definition | The only place a lash goes: right after it. Takes an optional name |
+| `lasher` | A function | It may be lashed on after a cleat, or written as a call to make a new value. Takes an optional name; unnamed, its name is the function's |
+| `whip` | A top-level binding | A control the application binds to that value. Repeatable |
+
+`@materialize` was removed; a declaration that still carries it is rejected when
+an edit is prepared. Materialization belongs to `Constriction` instances.
 
 ### 15.5 Annotation Typing & Scope
 
 Keys are currently metadata names, **not ordinary function applications**.
-How user-defined keys acquire types remains to be specified.
+How keys acquire types, for the standard keys above and for user-defined ones,
+remains to be specified.
 
 Values resolve in the enclosing lexical scope. An annotation above a function
 cannot refer to that function's parameters; its lambda must bind its own inputs.
@@ -576,85 +697,82 @@ An inline annotation inside the body can reference parameters already in scope.
 
 ## 16. Unravel (Reverse Execution)
 
-**Source editing implemented, with bounded traversal and solving.** The
-[workbench API](compiler/knot-workbench/unravel.md) supports typed requests,
-generated callback companions, materialization, revision checks and undo. The
-[current design](unravel-design.md)
-uses `Constriction s t` to validate a constraint `s` against a value `t`. Unravel
-authors choose both input and output constraint types; no representation is
-selected automatically.
+An unravel turns a request for an output value into changes to the source. The
+[unravel design](unravel-design.md) is the specification; this section records
+only what the language itself provides. Working examples are the
+[unravelling stories](knotty-drawings/examples/unravel/) and the
+[unravel corpus](corpus/unravel/); open work is in the
+[follow-ups](unravel-design-followups.md). Older discussions are archived under
+[archive_or_garbage/agent](archive_or_garbage/agent/).
 
-### 16.1 What an unravel function is
+### 16.1 Rules
 
-A unravel rule receives input states and an output constraint, and proposes
-an input constraint. For `f :: a -> b`, the rule shape is
-`Feed a -> sOut -> Maybe sIn`, requiring `Constriction sOut b` and
-`Constriction sIn a`. A `Feed a` state is `{ value : a, pinned : Maybe a }`: the latest candidate
-and an optional whole-value pin ([feeds and re-solving](unravel-design.md#2-feeds-and-rules)).
-Multiple arguments use a tuple of input states and a tuple of returned constraints,
-in argument order, with no arity cap; a single argument remains unwrapped.
-The engine resolves requests into source edits and validates forward execution.
-Authors supply candidate-selection rules. Different constraint types compose through explicit typed adapters, without
-general conversion-path search.
-
-Multiple attached rules select by output-constraint type: exact matches first,
-then applicable polymorphic matches, with annotation definition order breaking
-ties in each group. Order is top-to-bottom, left-to-right within a block. Adapters are explicit; there is no implicit conversion search. No type-distance
-ranking, caller-type refinement or implicit retry after rule failure. The chosen
-rule determines its upstream constraint types. See [rule selection](unravel-design.md#2-feeds-and-rules).
-Unary registration/dispatch is implemented at the opt-in edit boundary; adapters,
-multi-argument registration and source-attached higher-order companions are
-implemented by the workbench; see [current limits](knot_v0.md).
-
-### 16.2 Default unravelers
-
-Builtins should provide unravel rules, but no default constraint representation
-is imposed on authors. A rule's choice of inputs/alternatives is its own policy.
-For v0 materialization, a type supplies a default constructor and a default
-unravel that edits its starting value to satisfy the request; validate the result
-before inserting a fresh construction expression into source.
-
-### 16.3 Unravel on higher-order functions
-
-Forward the callback's typed unravel companion into the higher-order unravel;
-its constraint types are chosen by its author, not derived from `a -> b`.
-`map` preserves those types, including range constraints. Captures and supplied
-arguments stay fixed. Dynamically chosen callbacks need compatible reverse
-contracts or declared adapters; otherwise reverse editing is unsupported.
-
-For growth, create a fresh input draft from a materialization seed, call the
-callback's unravel on that same seed, and validate before applying a source patch.
-Do not rely on replaying only the existing trace. See the
-[current edit-and-growth example](unravel-design.md#example-edit-and-grow-mapped-inputs).
-Generated companions and validated source insertion are implemented. Bounded
-pushforward/re-solving is described in [feeds and re-solving](unravel-design.md#2-feeds-and-rules).
-
-### 16.4 Conflict resolution
-
-One candidate must satisfy every request and pin on a shared input; do not average
-conflicts. Recompute current values separately from pins; only fully fixed inputs
-imply a fixed output. Rules can re-solve a free argument when another is pinned.
-V0 tries supplied request order, then its reverse, with a shared budget and at most
-two attempts. Apply only fully validated edits against the original revision;
-ordinary failure does not prove unsatisfiability. General partial-pin propagation
-is deferred. See the [executable example](corpus/run/unravel-pushforward.knot).
-
-### 16.5 Annotation examples
+`@unravel(rule)` attaches a rule to a function or instance method. For
+`f :: a -> out` a rule has the shape
 
 ```knot
-@{ unravel = myDomainUnraveler }
-output = domainSpecificOp input
+🧶f :: a -> sOut -> Unravelled sIn
+data Unravelled s = Unravel s | Splice | Snag
 ```
 
-This illustrates attachment only. Tangle also needs an “unraveller” output node
-connecting the value to edit with the application's displayed output object.
+with `Constriction sOut out` and `Constriction sIn a`. The author chooses both
+request types; none is selected automatically. A function of several arguments
+takes a tuple of inputs and answers a tuple of requests, in argument order,
+with no arity cap. An input may be taken as `Feed a`
+(`Feed { value :: a, pinned :: Maybe a }`) to see whether it is pinned. Data
+constructors take rules the same way. See
+[feeds and unravels](unravel-design.md#2-feeds-and-unravels).
 
-### 16.6 `Sensitivity` as a Recursive Type Function
+Several rules on one function are selected by the type of the output request:
+exact matches first, then polymorphic ones, then declared sensitivity
+conversions, with annotation order breaking ties. A selected rule that answers
+`Snag` is not replaced by another rule. See
+[unravel selection](unravel-design.md#unravel-selection).
 
-`Sensitivity :: Type -> Type` is an optional helper, not the unravel contract.
-Authors may instead use exact values, optional targets, alternatives, structural
-list constraints or domain-specific types. Helper expansion and instance coherence
-remain open. The current opaque `Sensitivity` stub does not implement expansion.
+Builtins and the Prelude supply rules for their own functions. A function
+without a rule is unravelled through its body.
+
+### 16.2 What the engine does with the answer
+
+- `Unravel s` asks `s` of the inputs, and the unravel carries on through them
+  until it reaches source it can edit.
+- `Splice` replaces the whole call with the printed request.
+- `Snag` says the request cannot go this way. The engine then tries, one call at
+  a time going up: another input of the rule the request came through, then
+  replacing a use of a `@splice` definition, then the call above.
+
+Source is read-only if it is library source or inside a definition marked
+`@belay`. An edit that would land there is a snag. Nothing is spliced or lashed
+unless the source says so: a splice happens only at a literal, a rule answering
+`Splice`, or a use of a `@splice` definition; a lash happens only right after a
+`@cleat`, using a `@lasher` the request names. The Prelude's `cleat x = x` is
+marked `@cleat`, so `e |> cleat` is a cleat.
+
+Every edit is checked by evaluating the edited program again: each request made
+on the way must still fit. An edit that does not pass is refused. See
+[unravelling](unravel-design.md#3-unravelling).
+
+### 16.3 Higher-order functions
+
+A higher-order function's rule receives its callback's rule. Callback contracts
+are inferred from the forward and unravel signatures; `@callback_body` states
+them explicitly. Captures and supplied arguments stay fixed. See
+[higher-order functions](unravel-design.md#4-higher-order-functions).
+
+### 16.4 Whips
+
+`@whip(control)` on a top-level binding of concrete, non-function type declares
+a control that the application binds to that value. What a control is and where
+it appears is the application's to define. See
+[whipping](unravel-design.md#8-whipping-unravelling-heads).
+
+### 16.5 Not part of the language
+
+`Sensitivity :: Type -> Type` is declared opaque in the Prelude and is an
+optional helper, not the unravel contract; its expansion is not implemented.
+Which requests an application sends, and which lashers and cleats a request
+names, are set by the application through the
+[workbench API](compiler/knot-workbench/unravel.md).
 
 ## 17. Typed Holes
 
@@ -685,14 +803,26 @@ reported separately; see the [runtime guide](compiler/twine/README.md).
 
 ## 19. Open Questions
 
-- Final unravel input/target/failure types, higher-order behavior, shape edits,
-  conflict solving, and UI attachment (§16).
 - Annotation key typing, evaluation timing and extensibility (§15).
+- Unravel: the open design points are listed in the
+  [follow-ups](unravel-design-followups.md), not here.
+- Source printing and round trips: a printer, comment preservation and
+  source/graph round-trip guarantees (§3).
 - Structured logging and richer application IO; basic console IO already works.
 - Whether to add range syntax or user constructor operators. Today use
   `enumFromTo`, and user `:`-leading operators remain functions.
+- Syntax still undecided:
+  - A trailing `'` in names, as in Haskell.
+  - `newtype`.
+  - `[a]` beside `List a` in types.
+  - A `Rational` type (it could live in the Prelude).
 
 ## 20. Planned for v2
 
-- **User-defined interfaces:** extend the existing constraint/dictionary system.
+- **Guards, multi-clause definitions and `where` clauses,** once Tangle can
+  represent them (§2.3).
+- **User-defined classes:** extend the existing constraint/dictionary system.
+- **`HasField` for record access:** as in GHC, `p.x` would become a constraint
+  that any record with an `x` field satisfies, so `\p -> p.x` needs no
+  signature. Today the record's type must already be known (§5.4).
 - **Unit-aware numeric types:** nominal lengths, speeds, etc., with explicit scaling.

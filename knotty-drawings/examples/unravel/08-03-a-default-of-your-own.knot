@@ -5,19 +5,19 @@
 --   Label.
 -- check: create circle - 160 80 25
 -- source: Label "new dot"
-module Story exposing (..)
+module Story where
 
-import KnottyDrawings exposing (..)
-import Types exposing (..)
+import KnottyDrawings
+import Types
 
-type Label = Label String deriving Eq
+data Label = Label String deriving Eq
 
 instance Default Label where
   default = Label "new dot"
 
-type alias Dot = { x : Float, y : Float, size : Float, color : Color, label : Label }
+data Dot = Dot { x :: Float, y :: Float, size :: Float, color :: Color, label :: Label } deriving (Eq, Default)
 
 dots :: List Dot
-dots = [{ x = 60, y = 80, size = 22, color = tomato, label = Label "first dot" }]
+dots = [Dot { x = 60, y = 80, size = 22, color = tomato, label = Label "first dot" }]
 
 program = svg 240 160 (growMap (\d -> circle d.x d.y d.size |> set_fill d.color) dots)

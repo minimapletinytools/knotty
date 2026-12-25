@@ -7,15 +7,15 @@
 --   and a way to create an entry.
 -- check: edit 1 r 30
 -- source: Nothing -> (30.0)
-module Story exposing (..)
+module Story where
 
-import KnottyDrawings exposing (..)
-import Types exposing (..)
-import Map
+import KnottyDrawings
+import Types
+import qualified Map
 
 sizes = Map.fromList [("sun", 40)]
 
-radiusOf name = case Map.get name sizes of
+radiusOf name = case Map.lookup name sizes of
     Just radius -> radius
     Nothing -> 10
 

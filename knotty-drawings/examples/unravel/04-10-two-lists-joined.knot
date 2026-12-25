@@ -4,10 +4,10 @@
 -- try: Move a circle from each list. Each edit goes back to the list its circle came from.
 -- check: edit 0 cx 40
 -- check: edit 3 cx 210
-module Story exposing (..)
+module Story where
 
-import KnottyDrawings exposing (..)
-import Types exposing (..)
+import KnottyDrawings
+import Types
 
 warm :: List Float
 warm = [50, 100]

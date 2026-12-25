@@ -65,14 +65,7 @@ impl Session {
                 2,
             ),
             V::Tuple(fields) => ValueView::Tuple(self.heap.len(fields) as usize),
-            V::Record(layout, _) => {
-                let layout = &self.code.layouts[layout as usize];
-                if layout.dictionary {
-                    ValueView::Dictionary
-                } else {
-                    ValueView::Record(layout.names.iter().map(String::as_str).collect())
-                }
-            }
+            V::Dict(..) => ValueView::Dictionary,
             V::Closure(..) | V::Partial(_) | V::Prim(_) | V::CtorFn(..) | V::Host(_) => {
                 ValueView::Function
             }
@@ -98,21 +91,6 @@ impl Session {
         }
         let value = self.force_cell(handle.thunk() as CellId)?;
         Ok(self.export(value))
-    }
-    /// The names and cells of the record `handle`, or `None` for a value of
-    /// another kind.
-    pub(crate) fn record_cells(
-        &self,
-        handle: ValueHandle,
-    ) -> Result<Option<(u64, &[String], &[CellId])>, Outcome> {
-        Ok(match self.exported(handle)?.value {
-            V::Record(layout, fields) if !self.code.layouts[layout as usize].dictionary => Some((
-                self.id,
-                &self.code.layouts[layout as usize].names,
-                self.heap.fields(fields),
-            )),
-            _ => None,
-        })
     }
     /// The cells of the constructor or tuple `handle`, or `None` for a value
     /// of another kind.
@@ -148,15 +126,6 @@ impl Session {
                 _ => Inspection::Unevaluated,
             },
         };
-        if let Some((_, names, cells)) = self.record_cells(value)? {
-            return Ok(names
-                .iter()
-                .zip(cells)
-                .skip(offset)
-                .take(count)
-                .map(|(name, cell)| child(Field::Named(name.clone()), cell))
-                .collect());
-        }
         Ok(match self.indexed_cells(value)? {
             Some((_, cells)) => cells
                 .iter()

@@ -1,6 +1,6 @@
 //! The built-in environment, read from the library modules in `lib/`:
 //! `Prelude.knot` (in scope everywhere, unqualified), and `Map.knot` and
-//! `String.knot` (used qualified, `Map.get` and `String.length`, as Haskell
+//! `String.knot` (used qualified, `Map.lookup` and `String.length`, as Haskell
 //! uses `Data.Map` and `Data.Text`). They are ordinary
 //! Knot source, parsed with `knot_syntax::parse_library`, and are the
 //! specification of every builtin type, constructor, interface (methods,
@@ -16,10 +16,11 @@
 
 use std::sync::OnceLock;
 
-use knot_syntax::ast::decl::{Decl, ExposedItem, Exposing, Fixity, Module};
+use knot_syntax::ast::decl::{Decl, ExposedItem, Exports, Fixity, Module};
 use knot_syntax::ast::ty::{Constraint, Type, TypeSignature};
 
 use crate::ast::Ref;
+use crate::env::ModuleInterface;
 
 /// Each library module's name and source.
 pub const LIBRARY: &[(&str, &str)] = &[
@@ -42,6 +43,8 @@ pub struct BuiltinCtor {
     pub type_name: String,
     pub arity: usize,
     pub sig: TypeSignature,
+    /// Field names of a record's constructor, in declaration order.
+    pub fields: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone)]
@@ -66,7 +69,7 @@ pub struct BuiltinInstance {
 
 #[derive(Debug, Clone)]
 pub struct BuiltinValue {
-    /// Empty for an unqualified prelude value; `["Map"]` for `Map.get`.
+    /// Empty for an unqualified prelude value; `["Map"]` for `Map.lookup`.
     pub module: Vec<String>,
     pub name: String,
     pub sig: TypeSignature,
@@ -135,10 +138,10 @@ pub fn builtin_type_ref(name: &str) -> Ref {
     }
 }
 
-fn exposes(exposing: &Exposing, name: &str, with_ctors: bool) -> bool {
-    match exposing {
-        Exposing::All => true,
-        Exposing::Some(items) => items.iter().any(|item| match item {
+fn exposes(exports: &Exports, name: &str, with_ctors: bool) -> bool {
+    match exports {
+        Exports::All => true,
+        Exports::Some(items) => items.iter().any(|item| match item {
             ExposedItem::Value(n) | ExposedItem::TypeOnly(n) => n == name && !with_ctors,
             ExposedItem::TypeWithVariants(n) => n == name,
         }),
@@ -161,10 +164,6 @@ fn qualify(ty: &Type, module: &str, own: &[String]) -> Type {
         Type::VarApp(v, args) => Type::VarApp(v.clone(), args.iter().map(q).collect()),
         Type::Fn(a, b) => Type::Fn(Box::new(q(a)), Box::new(q(b))),
         Type::Tuple(ts) => Type::Tuple(ts.iter().map(q).collect()),
-        Type::Record(fields, ext) => Type::Record(
-            fields.iter().map(|(n, t)| (n.clone(), q(t))).collect(),
-            ext.clone(),
-        ),
         Type::Var(_) | Type::Unit => ty.clone(),
     }
 }
@@ -194,11 +193,11 @@ fn add_module(prelude: &mut Prelude, name: &str, module: &Module) -> Result<(), 
         constraints: sig.constraints.clone(),
         ty: fix(&sig.ty),
     };
-    let exposed = |n: &str, with_ctors: bool| exposes(&module.exposing, n, with_ctors);
+    let exposed = |n: &str, with_ctors: bool| exposes(&module.exports, n, with_ctors);
 
     for decl in &module.decls {
         match &decl.node {
-            Decl::TypeDecl(type_name, params, variants, deriving) => {
+            Decl::TypeDecl(type_name, params, variants, deriving, record) => {
                 let result = fix(&Type::Named(
                     type_name.clone(),
                     params.iter().map(|p| Type::Var(p.clone())).collect(),
@@ -223,6 +222,7 @@ fn add_module(prelude: &mut Prelude, name: &str, module: &Module) -> Result<(), 
                                 constraints: Vec::new(),
                                 ty,
                             },
+                            fields: record.clone(),
                         });
                     }
                 }
@@ -250,7 +250,7 @@ fn add_module(prelude: &mut Prelude, name: &str, module: &Module) -> Result<(), 
             Decl::Interface(i) => {
                 if !home.is_empty() {
                     return Err(format!(
-                        "interface `{}` must be declared in the Prelude",
+                        "class `{}` must be declared in the Prelude",
                         i.name
                     ));
                 }
@@ -303,6 +303,52 @@ fn add_module(prelude: &mut Prelude, name: &str, module: &Module) -> Result<(), 
     Ok(())
 }
 
+/// What a library module exports, or `None` if `module` isn't one.
+pub fn library_exports(module: &[String]) -> Option<ModuleInterface> {
+    static EXPORTS: OnceLock<Vec<ModuleInterface>> = OnceLock::new();
+    let index = LIBRARY.iter().position(|(name, _)| module == [*name])?;
+    let exports = EXPORTS.get_or_init(|| {
+        let p = prelude();
+        LIBRARY
+            .iter()
+            .map(|(name, _)| {
+                let is_prelude = *name == "Prelude";
+                let home: &[&str] = if is_prelude { &[] } else { &[*name] };
+                let mut exports = ModuleInterface {
+                    values: p
+                        .values
+                        .iter()
+                        .filter(|v| v.module == home)
+                        .map(|v| v.name.clone())
+                        .collect(),
+                    types: p
+                        .types
+                        .iter()
+                        .filter(|t| t.module == home)
+                        .map(|t| t.name.clone())
+                        .collect(),
+                    ..ModuleInterface::default()
+                };
+                if is_prelude {
+                    for interface in &p.interfaces {
+                        let methods = interface.methods.iter().map(|(m, _)| m.clone());
+                        exports.values.extend(methods);
+                    }
+                    for ctor in &p.ctors {
+                        exports
+                            .constructors
+                            .entry(ctor.type_name.clone())
+                            .or_default()
+                            .push(ctor.name.clone());
+                    }
+                }
+                exports
+            })
+            .collect()
+    });
+    Some(exports[index].clone())
+}
+
 pub fn is_builtin_type(name: &str) -> bool {
     prelude()
         .types
@@ -333,21 +379,14 @@ pub fn builtin_fixity(name: &str) -> Option<Fixity> {
         .map(|(_, f)| *f)
 }
 
-/// `(arity, owning type)` for a builtin data constructor.
-pub fn builtin_constructor(name: &str) -> Option<(usize, &'static str)> {
-    prelude()
-        .ctors
-        .iter()
-        .find(|c| c.name == name)
-        .map(|c| (c.arity, c.type_name.as_str()))
+/// A builtin data constructor.
+pub fn builtin_constructor(name: &str) -> Option<&'static BuiltinCtor> {
+    prelude().ctors.iter().find(|c| c.name == name)
 }
 
-/// Every builtin data constructor as `(name, arity, owning type)`.
-pub fn builtin_constructors() -> impl Iterator<Item = (&'static str, usize, &'static str)> {
-    prelude()
-        .ctors
-        .iter()
-        .map(|c| (c.name.as_str(), c.arity, c.type_name.as_str()))
+/// Every builtin data constructor.
+pub fn builtin_constructors() -> impl Iterator<Item = &'static BuiltinCtor> {
+    prelude().ctors.iter()
 }
 
 #[cfg(test)]
@@ -359,8 +398,13 @@ mod tests {
         let p = prelude();
         assert!(p.types.len() >= 10);
         assert!(p.interface("Traversable").is_some());
-        assert_eq!(builtin_constructor("Just"), Some((1, "Maybe")));
-        assert_eq!(builtin_constructor("Err"), Some((1, "Result")));
+        let ctor = |name| builtin_constructor(name).map(|c| (c.arity, c.type_name.as_str()));
+        assert_eq!(ctor("Just"), Some((1, "Maybe")));
+        assert_eq!(ctor("Left"), Some((1, "Either")));
+        assert_eq!(
+            builtin_constructor("Feed").and_then(|c| c.fields.clone()),
+            Some(vec!["value".to_string(), "pinned".to_string()])
+        );
         assert!(is_builtin_value("compare"));
         assert!(is_builtin_value("traverse"));
         assert!(is_builtin_value("filter"));
@@ -408,17 +452,24 @@ mod tests {
 
     #[test]
     fn map_is_a_qualified_module() {
-        let get = prelude().values.iter().find(|v| v.name == "get").unwrap();
-        assert_eq!(get.module, vec!["Map".to_string()]);
-        assert!(!is_builtin_value("get"));
+        let lookup = prelude()
+            .values
+            .iter()
+            .find(|v| v.name == "lookup" && v.module == ["Map"])
+            .unwrap();
+        assert!(prelude()
+            .values
+            .iter()
+            .any(|v| v.name == "lookup" && v.module.is_empty()));
+        assert!(!is_builtin_value("insertWith"));
         // `Map` the type is `Map.Map`, and its constructor stays private.
         assert!(!is_builtin_type("Map"));
         assert!(builtin_constructor("MkMap").is_none());
-        let Type::Fn(_, rest) = &get.sig.ty else {
-            panic!("get is a function")
+        let Type::Fn(_, rest) = &lookup.sig.ty else {
+            panic!("lookup is a function")
         };
         let Type::Fn(map_ty, _) = rest.as_ref() else {
-            panic!("get takes two arguments")
+            panic!("lookup takes two arguments")
         };
         assert!(matches!(map_ty.as_ref(), Type::Named(n, _) if n == "Map.Map"));
     }
@@ -433,5 +484,17 @@ mod tests {
             })
             .expect("Ord (Maybe a)");
         assert_eq!(derived.context.len(), 1);
+    }
+
+    #[test]
+    fn library_exports_follow_each_export_list() {
+        let exports = |name: &str| library_exports(&[name.to_string()]);
+        let map = exports("Map").unwrap();
+        assert!(map.values.contains("lookup") && map.types.contains("Map"));
+        assert!(!map.values.contains("rotateL") && map.constructors.is_empty());
+        let prelude = exports("Prelude").unwrap();
+        assert!(prelude.values.contains("fmap") && prelude.values.contains("."));
+        assert!(prelude.constructors["Either"].contains(&"Left".to_string()));
+        assert!(exports("Geometry").is_none());
     }
 }

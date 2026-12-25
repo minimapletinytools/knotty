@@ -3,11 +3,10 @@
 -- status: works
 -- try: Change the radius to 47. The rule writes both inputs at once: 4 tens and 7 ones.
 -- check: edit 0 r 47
-module Story exposing (..)
+module Story where
 
-import KnottyDrawings exposing (..)
-import Types exposing (..)
-import DrawingUnravel exposing (Feed)
+import KnottyDrawings
+import Types
 
 tens :: Int
 tens = 3

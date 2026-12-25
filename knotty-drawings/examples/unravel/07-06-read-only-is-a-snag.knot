@@ -4,10 +4,10 @@
 -- try: Change the radius. size is marked @belay and nothing says its use may be replaced, so the
 --   edit is refused.
 -- reject: edit 0 r 45
-module Story exposing (..)
+module Story where
 
-import KnottyDrawings exposing (..)
-import Types exposing (..)
+import KnottyDrawings
+import Types
 
 @belay
 size :: Float

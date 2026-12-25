@@ -177,6 +177,14 @@ impl ExprKeys {
                 parts = Parts::new(8);
                 len = "(Prelude.negate )".len() + parts.add(self.child(a, depth + 1))?;
             }
+            CExpr::Section(side, r, a) => {
+                let (tag, text) = match side {
+                    SectionSide::Left => (18, "( )"),
+                    SectionSide::Right => (19, "(Prelude.flip  )"),
+                };
+                parts = Parts::new(tag);
+                len = text.len() + parts.named(r)? + parts.add(self.child(a, depth + 1))?;
+            }
             // Rendered as the expression it annotates.
             CExpr::Annotated(_, e) => {
                 parts = Parts::new(9);
@@ -191,10 +199,23 @@ impl ExprKeys {
                 }
                 len = total;
             }
-            CExpr::Record(fields) => {
+            CExpr::Record(constructor, fields) => {
                 parts = Parts::new(12);
                 parts.digest.add(&fields.len());
-                let mut total = 4 + 2 * fields.len().saturating_sub(1);
+                let mut total =
+                    7 + parts.named(constructor)? + 2 * fields.len().saturating_sub(1);
+                for (name, e) in fields {
+                    parts.digest.add(name);
+                    total += name.len() + 3 + parts.add(self.node(e, depth + 1))?;
+                }
+                len = total;
+            }
+            CExpr::RecordUpdate(base, fields) => {
+                parts = Parts::new(15);
+                parts.digest.add(&fields.len());
+                let mut total = 9
+                    + parts.add(self.child(base, depth + 1))?
+                    + 2 * fields.len().saturating_sub(1);
                 for (name, e) in fields {
                     parts.digest.add(name);
                     total += name.len() + 3 + parts.add(self.node(e, depth + 1))?;
@@ -214,7 +235,7 @@ impl ExprKeys {
                     + parts.add(self.child(f, depth + 1))?;
             }
             // A lambda, `let` or `case` binds names and renders on several
-            // lines. A record update renders with a name chosen from its text.
+            // lines.
             _ => return None,
         }
         let height = parts.height + 1;
@@ -308,14 +329,16 @@ mod tests {
             ty: None,
         }
     }
-    const CLOSED: &str = "module Main exposing (..)
+    const CLOSED: &str = "module Main where
 a = [f 1 2.5, f (-3) 0.125e3, g \"te\\\"xt\\n\" ()]
-b = { x = (1, \"two\"), y = if a == a then h.x else negate 4 }
+b = B { x = (1, \"two\"), y = if a == a then h.x else negate 4 }
 c = (f 1 |> g) + 2 * 3
-d = Just [Nothing, Just (a, b)]
+d = Just [Nothing, Just (a, h { x = 2 })]
 f x y = x
 g x y = y
-h = { x = 1 }
+h = H { x = 1 }
+data B = B { x :: (Int, String), y :: Int }
+data H = H { x :: Int }
 ";
 
     #[test]
@@ -336,7 +359,7 @@ h = { x = 1 }
     #[test]
     fn expressions_that_render_differently_have_different_digests() {
         let scopes = vec![BTreeMap::new()];
-        let source = "module Main exposing (..)
+        let source = "module Main where
 a = [f 1 2, f 1 2]
 b = [f 1 2, f 1 3]
 c = [f 1 2, f 1 2.0]
@@ -366,18 +389,16 @@ g x y = y
 
     #[test]
     fn an_expression_the_renderer_treats_specially_has_no_summary() {
-        let source = "module Main exposing (..)
+        let source = "module Main where
 a = \\x -> x
 b = let y = 1 in y
 c = case 1 of
   _ -> 2
-d = { r | x = 2 }
 e = [1, (\\x -> x) 2]
 f x = [x, 1]
-r = { x = 1 }
 ";
         let mut keys = ExprKeys::default();
-        for body in bodies(source).iter().take(6) {
+        for body in bodies(source).iter().take(5) {
             assert!(keys.summary(body).is_none(), "{body:?}");
         }
     }
@@ -416,17 +437,17 @@ r = { x = 1 }
         for _ in 0..MAX_HEIGHT {
             nested = format!("[{nested}]");
         }
-        let deep = bodies(&format!("module Main exposing (..)\na = {nested}\n"));
+        let deep = bodies(&format!("module Main where\na = {nested}\n"));
         assert!(ExprKeys::default().summary(&deep[0]).is_none());
-        let shallow = bodies("module Main exposing (..)\na = [[[1]]]\n");
+        let shallow = bodies("module Main where\na = [[[1]]]\n");
         assert!(ExprKeys::default().summary(&shallow[0]).is_some());
 
         let long = format!("\"{}\"", "x".repeat(MAX_LEN));
-        let long = bodies(&format!("module Main exposing (..)\na = {long}\n"));
+        let long = bodies(&format!("module Main where\na = {long}\n"));
         assert!(ExprKeys::default().summary(&long[0]).is_none());
         // A top-level name counts with its module's name in front.
         let names = vec!["f"; MAX_LEN / 8].join(", ");
-        let names = bodies(&format!("module Main exposing (..)\na = [{names}]\nf = 1\n"));
+        let names = bodies(&format!("module Main where\na = [{names}]\nf = 1\n"));
         let summary = ExprKeys::default().summary(&names[0]).unwrap();
         assert!(summary.fits(&[]));
         assert!(!summary.fits(&["A".repeat(8)]));

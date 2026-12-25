@@ -128,11 +128,38 @@ fn resolve_inner(
             Box::new(resolve_inner(env, tail, bound, errors)),
         ),
         Pattern::Nil => CPattern::Nil,
-        Pattern::Record(fields) => {
+        Pattern::Record(name, fields) => {
+            let (r, info) = match env.resolve_ctor(name) {
+                Ok(ok) => ok,
+                Err(kind) => (
+                    unresolved_to_ref(kind, name, NameKind::Ctor, span, errors),
+                    None,
+                ),
+            };
+            match info.as_ref().map(|info| &info.fields) {
+                Some(Some(declared)) => {
+                    for field in fields {
+                        if !declared.contains(&field.node) {
+                            errors.push(CanonError::new(
+                                CanonErrorKind::UnknownField {
+                                    ctor: name.clone(),
+                                    field: field.node.clone(),
+                                },
+                                field.span,
+                            ));
+                        }
+                    }
+                }
+                Some(None) => errors.push(CanonError::new(
+                    CanonErrorKind::NotARecordConstructor(name.clone()),
+                    span,
+                )),
+                None => {}
+            }
             for field in fields {
                 bind_checked(env, &field.node, bound, field.span, errors);
             }
-            CPattern::Record(fields.iter().map(|f| f.node.clone()).collect())
+            CPattern::Record(r, fields.iter().map(|f| f.node.clone()).collect())
         }
         Pattern::As(inner, alias) => {
             let cinner = resolve_inner(env, inner, bound, errors);
@@ -185,20 +212,40 @@ mod tests {
         ));
     }
 
+    fn point_env() -> Env<'static> {
+        let mut env = Env::for_decls();
+        env.declare_ctor(
+            "Point",
+            2,
+            "Point",
+            Some(vec!["x".to_string(), "y".to_string()]),
+        );
+        env.push_scope();
+        env
+    }
+
+    fn record(fields: &[&str]) -> Spanned<Pattern> {
+        sp(Pattern::Record(
+            "Point".to_string(),
+            fields
+                .iter()
+                .map(|f| Spanned::new(Span::new(0, 1), f.to_string()))
+                .collect(),
+        ))
+    }
+
     #[test]
     fn record_shorthand_pattern_binds_each_field() {
-        let mut env = Env::for_decls();
-        env.push_scope();
+        let mut env = point_env();
         let mut errors = Vec::new();
-        let pat = sp(Pattern::Record(vec![
-            Spanned::new(Span::new(0, 1), "x".to_string()),
-            Spanned::new(Span::new(0, 1), "y".to_string()),
-        ]));
-        let c = resolve_pattern(&mut env, &pat, &mut errors);
+        let c = resolve_pattern(&mut env, &record(&["y", "x"]), &mut errors);
         assert!(errors.is_empty());
         assert_eq!(
             c.node,
-            CPattern::Record(vec!["x".to_string(), "y".to_string()])
+            CPattern::Record(
+                crate::ast::Ref::TopLevel("Point".to_string()),
+                vec!["y".to_string(), "x".to_string()]
+            )
         );
         assert_eq!(
             env.resolve_value("x").ok(),
@@ -212,18 +259,37 @@ mod tests {
 
     #[test]
     fn duplicate_field_in_one_record_pattern_is_an_error() {
-        let mut env = Env::for_decls();
-        env.push_scope();
+        let mut env = point_env();
         let mut errors = Vec::new();
-        let pat = sp(Pattern::Record(vec![
-            Spanned::new(Span::new(0, 1), "x".to_string()),
-            Spanned::new(Span::new(0, 1), "x".to_string()),
-        ]));
-        resolve_pattern(&mut env, &pat, &mut errors);
+        resolve_pattern(&mut env, &record(&["x", "x"]), &mut errors);
         assert_eq!(errors.len(), 1);
         assert!(matches!(
             errors[0].kind,
             CanonErrorKind::DuplicateBindingInPattern(_)
+        ));
+    }
+
+    #[test]
+    fn a_record_pattern_names_only_declared_fields() {
+        let mut env = point_env();
+        let mut errors = Vec::new();
+        resolve_pattern(&mut env, &record(&["x", "z"]), &mut errors);
+        assert!(matches!(
+            errors.as_slice(),
+            [CanonError { kind: CanonErrorKind::UnknownField { field, .. }, .. }] if field == "z"
+        ));
+    }
+
+    #[test]
+    fn a_record_pattern_needs_a_record_constructor() {
+        let mut env = Env::for_decls();
+        env.push_scope();
+        let mut errors = Vec::new();
+        let pat = sp(Pattern::Record("Just".to_string(), Vec::new()));
+        resolve_pattern(&mut env, &pat, &mut errors);
+        assert!(matches!(
+            errors.as_slice(),
+            [CanonError { kind: CanonErrorKind::NotARecordConstructor(_), .. }]
         ));
     }
 

@@ -17,7 +17,7 @@ It registers `Mesh`, `line`, `scale` and `vertexCount`, runs this Knot program,
 and reads the resulting vertices back in Rust:
 
 ```haskell
-import Geometry
+import qualified Geometry
 mesh = Geometry.scale 3 (Geometry.line 2)
 tip = print (Geometry.vertexCount mesh)
 ```

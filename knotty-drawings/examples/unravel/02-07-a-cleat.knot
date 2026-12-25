@@ -7,9 +7,9 @@
 -- check: edit 0 stroke.width 6
 -- check: edit 0 stroke.width 9
 -- source: tomato) |> set_stroke_width (9.0) |> set_opacity 0.8
-module Story exposing (..)
+module Story where
 
-import KnottyDrawings exposing (..)
-import Types exposing (..)
+import KnottyDrawings
+import Types
 
 program = svg 240 160 [@cleat (rect 40 40 160 80 |> set_fill tomato) |> set_opacity 0.8]

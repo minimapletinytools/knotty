@@ -493,7 +493,7 @@ mod tests {
         path::PathBuf,
         sync::atomic::{AtomicU64, Ordering},
     };
-    const SOURCE:&str="module Drawing exposing (..)\nimport KnottyDrawings exposing (..)\nimport Types exposing (..)\nprogram = svg 100 100 [circle 20 30 10 |> set_fill tomato]\n";
+    const SOURCE:&str="module Drawing where\nimport KnottyDrawings\nimport Types\nprogram = svg 100 100 [circle 20 30 10 |> set_fill tomato]\n";
     struct TestDrawing {
         dir: PathBuf,
         drawing: Drawing,

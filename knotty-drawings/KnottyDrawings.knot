@@ -1,8 +1,8 @@
-module KnottyDrawings exposing (..)
+module KnottyDrawings where
 
-import String
-import Types exposing (..)
-import DrawingUnravel
+import qualified String
+import Types
+import qualified DrawingUnravel
 
 -- Controls in the properties pane can be parked on a drawing node.
 -- Controls a drawing attaches to its own bindings with @whip.
@@ -10,7 +10,7 @@ import DrawingUnravel
 -- ScaleHandle label: a canvas handle that multiplies a Float as it is dragged.
 -- OnNode node control: show the control when that node is selected.
 -- OnNodes nodes control: show it when any node of the list is selected.
-type DrawingWhip
+data DrawingWhip
     = IntSlider String Int Int
     | ScaleHandle String
     | OnNode Node DrawingWhip
@@ -123,7 +123,7 @@ dark_red = Rgb 139 0 0
 -- Shapes start with SVG's initial style: black fill, no stroke.
 
 point :: Float -> Float -> Point
-point x y = { x = x, y = y }
+point x y = Point { x = x, y = y }
 
 shape :: Shape -> Node
 shape geometry = ShapeNode defaultCommon geometry
@@ -133,72 +133,72 @@ shape geometry = ShapeNode defaultCommon geometry
 @unravel(DrawingUnravel.🧶rect)
 rect :: Float -> Float -> Float -> Float -> Node
 rect x y width height =
-    shape (Rect { x = x, y = y, width = width, height = height, rx = 0, ry = 0, fill = defaultFill, stroke = defaultStroke })
+    shape (RectShape Rect { x = x, y = y, width = width, height = height, rx = 0, ry = 0, fill = defaultFill, stroke = defaultStroke })
 
 @cleat
 @lasher
 @unravel(DrawingUnravel.🧶rounded_rect)
 rounded_rect :: Float -> Float -> Float -> Float -> Float -> Node
 rounded_rect x y width height cornerRadius =
-    shape (Rect { x = x, y = y, width = width, height = height, rx = cornerRadius, ry = cornerRadius, fill = defaultFill, stroke = defaultStroke })
+    shape (RectShape Rect { x = x, y = y, width = width, height = height, rx = cornerRadius, ry = cornerRadius, fill = defaultFill, stroke = defaultStroke })
 
 @cleat
 @lasher
 @unravel(DrawingUnravel.🧶circle)
 circle :: Float -> Float -> Float -> Node
 circle centerX centerY radius =
-    shape (Circle { cx = centerX, cy = centerY, r = radius, fill = defaultFill, stroke = defaultStroke })
+    shape (CircleShape Circle { cx = centerX, cy = centerY, r = radius, fill = defaultFill, stroke = defaultStroke })
 
 @cleat
 @lasher
 @unravel(DrawingUnravel.🧶ellipse)
 ellipse :: Float -> Float -> Float -> Float -> Node
 ellipse centerX centerY radiusX radiusY =
-    shape (Ellipse { cx = centerX, cy = centerY, rx = radiusX, ry = radiusY, fill = defaultFill, stroke = defaultStroke })
+    shape (EllipseShape Ellipse { cx = centerX, cy = centerY, rx = radiusX, ry = radiusY, fill = defaultFill, stroke = defaultStroke })
 
 @cleat
 @lasher
 @unravel(DrawingUnravel.🧶line)
 line :: Float -> Float -> Float -> Float -> Node
 line startX startY endX endY =
-    shape (Line { x1 = startX, y1 = startY, x2 = endX, y2 = endY, stroke = defaultStroke })
+    shape (LineShape Line { x1 = startX, y1 = startY, x2 = endX, y2 = endY, stroke = defaultStroke })
 
 @cleat
 @unravel(DrawingUnravel.🧶polyline)
 polyline :: List Point -> Node
 polyline points =
-    shape (Polyline { points = points, closed = False, fill = defaultFill, stroke = defaultStroke })
+    shape (PolylineShape Polyline { points = points, closed = False, fill = defaultFill, stroke = defaultStroke })
 
 -- A closed polyline; exported as <polygon>.
 @cleat
 @unravel(DrawingUnravel.🧶polygon)
 polygon :: List Point -> Node
 polygon points =
-    shape (Polyline { points = points, closed = True, fill = defaultFill, stroke = defaultStroke })
+    shape (PolylineShape Polyline { points = points, closed = True, fill = defaultFill, stroke = defaultStroke })
 
 @cleat
 @unravel(DrawingUnravel.🧶path)
 path :: List PathCommand -> Node
-path commands = shape (Path { commands = commands, fill = defaultFill, stroke = defaultStroke })
+path commands = shape (PathShape Path { commands = commands, fill = defaultFill, stroke = defaultStroke })
 
 @cleat
 @lasher
 @unravel(DrawingUnravel.🧶text)
 text :: Float -> Float -> String -> Node
 text x y content =
-    shape (Text { x = x, y = y, content = content, font = defaultFont, fill = defaultFill, stroke = defaultStroke })
+    shape (TextShape Text { x = x, y = y, content = content, font = defaultFont, fill = defaultFill, stroke = defaultStroke })
 
 -- Not a cleat: a setter lashed onto a group would answer a request for one
 -- child by changing them all.
 @unravel(DrawingUnravel.🧶group)
 group :: List Node -> Node
-group children = ContainerNode { kind = Group, common = defaultCommon, children = children }
+group children = ContainerNode Container { kind = Group, common = defaultCommon, children = children }
 
 -- The program's output: a single <svg> container.
 @unravel(DrawingUnravel.🧶svg)
 svg :: Float -> Float -> List Node -> Container
 svg width height children =
-    { kind = Viewport { width = width, height = height, viewBox = Nothing }
+    Container { kind = ViewportContainer Viewport { width = width, height = height, viewBox = Nothing }
     , common = defaultCommon
     , children = children
     }
@@ -212,15 +212,15 @@ nested_svg width height children = ContainerNode (svg width height children)
 set_view_box :: Float -> Float -> Float -> Float -> Container -> Container
 set_view_box minX minY width height document =
     case document.kind of
-        Viewport viewport ->
-            { document | kind = Viewport { viewport | viewBox = Just { minX = minX, minY = minY, width = width, height = height } } }
+        ViewportContainer viewport ->
+            document { kind = ViewportContainer viewport { viewBox = Just ViewBox { minX = minX, minY = minY, width = width, height = height } } }
         Group -> document
 
 -- Use an optional value when the view box must also be removable.
 @unravel(DrawingUnravel.🧶set_optional_view_box)
 set_optional_view_box :: Maybe ViewBox -> Container -> Container
 set_optional_view_box box document = case document.kind of
-    Viewport viewport -> { document | kind = Viewport { viewport | viewBox = box } }
+    ViewportContainer viewport -> document { kind = ViewportContainer viewport { viewBox = box } }
     Group -> document
 
 -- Mapping --------------------------------------------------------------------
@@ -232,20 +232,20 @@ map_shape update target =
     case target of
         ShapeNode common geometry -> ShapeNode common (update geometry)
         ContainerNode container ->
-            ContainerNode { container | children = map (map_shape update) container.children }
+            ContainerNode container { children = map (map_shape update) container.children }
 
 -- Affects only the node itself, not its children.
 map_common :: (Common -> Common) -> Node -> Node
 map_common update target =
     case target of
         ShapeNode common geometry -> ShapeNode (update common) geometry
-        ContainerNode container -> ContainerNode { container | common = update container.common }
+        ContainerNode container -> ContainerNode container { common = update container.common }
 
 map_children :: (List Node -> List Node) -> Node -> Node
 map_children update target =
     case target of
         ShapeNode _ _ -> target
-        ContainerNode container -> ContainerNode { container | children = update container.children }
+        ContainerNode container -> ContainerNode container { children = update container.children }
 
 map_fill :: (Fill -> Fill) -> Node -> Node
 map_fill update = map_shape (shape_fill update)
@@ -253,13 +253,13 @@ map_fill update = map_shape (shape_fill update)
 shape_fill :: (Fill -> Fill) -> Shape -> Shape
 shape_fill update geometry =
     case geometry of
-        Rect g -> Rect { g | fill = update g.fill }
-        Circle g -> Circle { g | fill = update g.fill }
-        Ellipse g -> Ellipse { g | fill = update g.fill }
-        Line g -> Line g
-        Polyline g -> Polyline { g | fill = update g.fill }
-        Path g -> Path { g | fill = update g.fill }
-        Text g -> Text { g | fill = update g.fill }
+        RectShape g -> RectShape g { fill = update g.fill }
+        CircleShape g -> CircleShape g { fill = update g.fill }
+        EllipseShape g -> EllipseShape g { fill = update g.fill }
+        LineShape g -> LineShape g
+        PolylineShape g -> PolylineShape g { fill = update g.fill }
+        PathShape g -> PathShape g { fill = update g.fill }
+        TextShape g -> TextShape g { fill = update g.fill }
 
 map_stroke :: (Stroke -> Stroke) -> Node -> Node
 map_stroke update = map_shape (shape_stroke update)
@@ -267,20 +267,20 @@ map_stroke update = map_shape (shape_stroke update)
 shape_stroke :: (Stroke -> Stroke) -> Shape -> Shape
 shape_stroke update geometry =
     case geometry of
-        Rect g -> Rect { g | stroke = update g.stroke }
-        Circle g -> Circle { g | stroke = update g.stroke }
-        Ellipse g -> Ellipse { g | stroke = update g.stroke }
-        Line g -> Line { g | stroke = update g.stroke }
-        Polyline g -> Polyline { g | stroke = update g.stroke }
-        Path g -> Path { g | stroke = update g.stroke }
-        Text g -> Text { g | stroke = update g.stroke }
+        RectShape g -> RectShape g { stroke = update g.stroke }
+        CircleShape g -> CircleShape g { stroke = update g.stroke }
+        EllipseShape g -> EllipseShape g { stroke = update g.stroke }
+        LineShape g -> LineShape g { stroke = update g.stroke }
+        PolylineShape g -> PolylineShape g { stroke = update g.stroke }
+        PathShape g -> PathShape g { stroke = update g.stroke }
+        TextShape g -> TextShape g { stroke = update g.stroke }
 
 map_font :: (Font -> Font) -> Node -> Node
 map_font update =
     map_shape
         (\geometry ->
             case geometry of
-                Text g -> Text { g | font = update g.font }
+                TextShape g -> TextShape g { font = update g.font }
                 _ -> geometry)
 
 map_rect :: (Rect -> Rect) -> Node -> Node
@@ -288,7 +288,7 @@ map_rect update =
     map_shape
         (\geometry ->
             case geometry of
-                Rect g -> Rect (update g)
+                RectShape g -> RectShape (update g)
                 _ -> geometry)
 
 map_circle :: (Circle -> Circle) -> Node -> Node
@@ -296,7 +296,7 @@ map_circle update =
     map_shape
         (\geometry ->
             case geometry of
-                Circle g -> Circle (update g)
+                CircleShape g -> CircleShape (update g)
                 _ -> geometry)
 
 map_ellipse :: (Ellipse -> Ellipse) -> Node -> Node
@@ -304,7 +304,7 @@ map_ellipse update =
     map_shape
         (\geometry ->
             case geometry of
-                Ellipse g -> Ellipse (update g)
+                EllipseShape g -> EllipseShape (update g)
                 _ -> geometry)
 
 map_line :: (Line -> Line) -> Node -> Node
@@ -312,7 +312,7 @@ map_line update =
     map_shape
         (\geometry ->
             case geometry of
-                Line g -> Line (update g)
+                LineShape g -> LineShape (update g)
                 _ -> geometry)
 
 map_polyline :: (Polyline -> Polyline) -> Node -> Node
@@ -320,7 +320,7 @@ map_polyline update =
     map_shape
         (\geometry ->
             case geometry of
-                Polyline g -> Polyline (update g)
+                PolylineShape g -> PolylineShape (update g)
                 _ -> geometry)
 
 map_path :: (Path -> Path) -> Node -> Node
@@ -328,7 +328,7 @@ map_path update =
     map_shape
         (\geometry ->
             case geometry of
-                Path g -> Path (update g)
+                PathShape g -> PathShape (update g)
                 _ -> geometry)
 
 map_text :: (Text -> Text) -> Node -> Node
@@ -336,7 +336,7 @@ map_text update =
     map_shape
         (\geometry ->
             case geometry of
-                Text g -> Text (update g)
+                TextShape g -> TextShape (update g)
                 _ -> geometry)
 
 -- Style setters (reach every shape that has the property) ---------------------
@@ -344,123 +344,123 @@ map_text update =
 @lasher("fill.paint")
 @unravel(DrawingUnravel.🧶set_fill)
 set_fill :: Color -> Node -> Node
-set_fill color = map_fill (\fill -> { fill | paint = Solid color })
+set_fill color = map_fill (\fill -> fill { paint = Solid color })
 
 @unravel(DrawingUnravel.🧶set_fill_paint)
 set_fill_paint :: Paint -> Node -> Node
-set_fill_paint paint = map_fill (\fill -> { fill | paint = paint })
+set_fill_paint paint = map_fill (\fill -> fill { paint = paint })
 
 @lasher("fill.paint")
 @unravel(DrawingUnravel.🧶set_no_fill)
 set_no_fill :: Node -> Node
-set_no_fill = map_fill (\fill -> { fill | paint = NoPaint })
+set_no_fill = map_fill (\fill -> fill { paint = NoPaint })
 
 @lasher("fill.opacity")
 @unravel(DrawingUnravel.🧶set_fill_opacity)
 set_fill_opacity :: Float -> Node -> Node
-set_fill_opacity opacity = map_fill (\fill -> { fill | opacity = opacity })
+set_fill_opacity opacity = map_fill (\fill -> fill { opacity = opacity })
 
 @unravel(DrawingUnravel.🧶set_fill_rule)
 set_fill_rule :: FillRule -> Node -> Node
-set_fill_rule rule = map_fill (\fill -> { fill | rule = rule })
+set_fill_rule rule = map_fill (\fill -> fill { rule = rule })
 
 @lasher("stroke.paint")
 @unravel(DrawingUnravel.🧶set_stroke)
 set_stroke :: Color -> Node -> Node
-set_stroke color = map_stroke (\stroke -> { stroke | paint = Solid color })
+set_stroke color = map_stroke (\stroke -> stroke { paint = Solid color })
 
 @unravel(DrawingUnravel.🧶set_stroke_paint)
 set_stroke_paint :: Paint -> Node -> Node
-set_stroke_paint paint = map_stroke (\stroke -> { stroke | paint = paint })
+set_stroke_paint paint = map_stroke (\stroke -> stroke { paint = paint })
 
 @lasher("stroke.paint")
 @unravel(DrawingUnravel.🧶set_no_stroke)
 set_no_stroke :: Node -> Node
-set_no_stroke = map_stroke (\stroke -> { stroke | paint = NoPaint })
+set_no_stroke = map_stroke (\stroke -> stroke { paint = NoPaint })
 
 @lasher("stroke.opacity")
 @unravel(DrawingUnravel.🧶set_stroke_opacity)
 set_stroke_opacity :: Float -> Node -> Node
-set_stroke_opacity opacity = map_stroke (\stroke -> { stroke | opacity = opacity })
+set_stroke_opacity opacity = map_stroke (\stroke -> stroke { opacity = opacity })
 
 @lasher("stroke.width")
 @unravel(DrawingUnravel.🧶set_stroke_width)
 set_stroke_width :: Float -> Node -> Node
-set_stroke_width width = map_stroke (\stroke -> { stroke | width = width })
+set_stroke_width width = map_stroke (\stroke -> stroke { width = width })
 
 @unravel(DrawingUnravel.🧶set_stroke_linecap)
 set_stroke_linecap :: LineCap -> Node -> Node
-set_stroke_linecap cap = map_stroke (\stroke -> { stroke | cap = cap })
+set_stroke_linecap cap = map_stroke (\stroke -> stroke { cap = cap })
 
 @unravel(DrawingUnravel.🧶set_stroke_linejoin)
 set_stroke_linejoin :: LineJoin -> Node -> Node
-set_stroke_linejoin join = map_stroke (\stroke -> { stroke | join = join })
+set_stroke_linejoin join = map_stroke (\stroke -> stroke { join = join })
 
 @lasher("stroke.dashArray")
 @unravel(DrawingUnravel.🧶set_stroke_dasharray)
 set_stroke_dasharray :: List Float -> Node -> Node
-set_stroke_dasharray dashes = map_stroke (\stroke -> { stroke | dashes = dashes })
+set_stroke_dasharray dashes = map_stroke (\stroke -> stroke { dashes = dashes })
 
 @lasher("stroke.dashOffset")
 @unravel(DrawingUnravel.🧶set_stroke_dashoffset)
 set_stroke_dashoffset :: Float -> Node -> Node
-set_stroke_dashoffset offset = map_stroke (\stroke -> { stroke | dashOffset = offset })
+set_stroke_dashoffset offset = map_stroke (\stroke -> stroke { dashOffset = offset })
 
 @lasher("stroke.miterLimit")
 @unravel(DrawingUnravel.🧶set_stroke_miterlimit)
 set_stroke_miterlimit :: Float -> Node -> Node
-set_stroke_miterlimit limit = map_stroke (\stroke -> { stroke | miterLimit = limit })
+set_stroke_miterlimit limit = map_stroke (\stroke -> stroke { miterLimit = limit })
 
 @lasher("font.family")
 @unravel(DrawingUnravel.🧶set_font_family)
 set_font_family :: String -> Node -> Node
-set_font_family family = map_font (\font -> { font | family = family })
+set_font_family family = map_font (\font -> font { family = family })
 
 @lasher("font.size")
 @unravel(DrawingUnravel.🧶set_font_size)
 set_font_size :: Float -> Node -> Node
-set_font_size size = map_font (\font -> { font | size = size })
+set_font_size size = map_font (\font -> font { size = size })
 
 @unravel(DrawingUnravel.🧶set_text_anchor)
 set_text_anchor :: TextAnchor -> Node -> Node
-set_text_anchor anchor = map_font (\font -> { font | anchor = anchor })
+set_text_anchor anchor = map_font (\font -> font { anchor = anchor })
 
 @unravel(DrawingUnravel.🧶set_dominant_baseline)
 set_dominant_baseline :: DominantBaseline -> Node -> Node
-set_dominant_baseline baseline = map_font (\font -> { font | baseline = baseline })
+set_dominant_baseline baseline = map_font (\font -> font { baseline = baseline })
 
 @lasher("closed")
 @unravel(DrawingUnravel.🧶set_closed)
 set_closed :: Bool -> Node -> Node
-set_closed closed = map_polyline (\p -> { p | closed = closed })
+set_closed closed = map_polyline (\p -> p { closed = closed })
 
 -- Node setters (affect only the node itself) -----------------------------------
 
 @unravel(DrawingUnravel.🧶set_optional_id)
 set_optional_id :: Maybe Id -> Node -> Node
-set_optional_id nodeId = map_common (\common -> { common | id = nodeId })
+set_optional_id nodeId = map_common (\common -> common { id = nodeId })
 
 @unravel(DrawingUnravel.🧶set_id)
 set_id :: Id -> Node -> Node
-set_id nodeId = map_common (\common -> { common | id = Just nodeId })
+set_id nodeId = map_common (\common -> common { id = Just nodeId })
 
 @unravel(DrawingUnravel.🧶set_transform)
 set_transform :: Transform -> Node -> Node
-set_transform transform = map_common (\common -> { common | transform = transform })
+set_transform transform = map_common (\common -> common { transform = transform })
 
 @unravel(DrawingUnravel.🧶add_transform)
 add_transform :: TransformOp -> Node -> Node
-add_transform operation = map_common (\common -> { common | transform = operation : common.transform })
+add_transform operation = map_common (\common -> common { transform = operation : common.transform })
 
 @lasher("opacity")
 @unravel(DrawingUnravel.🧶set_opacity)
 set_opacity :: Float -> Node -> Node
-set_opacity opacity = map_common (\common -> { common | opacity = opacity })
+set_opacity opacity = map_common (\common -> common { opacity = opacity })
 
 @lasher("visible")
 @unravel(DrawingUnravel.🧶set_visible)
 set_visible :: Bool -> Node -> Node
-set_visible visible = map_common (\common -> { common | visible = visible })
+set_visible visible = map_common (\common -> common { visible = visible })
 
 -- Export -----------------------------------------------------------------------
 -- Every shape writes its own style. Attributes equal to SVG's initial values
@@ -495,8 +495,8 @@ render_with extra document = render_container extra [] True (as_document documen
 as_document :: Container -> Container
 as_document document =
     case document.kind of
-        Viewport _ -> document
-        Group -> { kind = Viewport defaultViewport, common = defaultCommon, children = [ ContainerNode document ] }
+        ViewportContainer _ -> document
+        Group -> Container { kind = ViewportContainer defaultViewport, common = defaultCommon, children = [ ContainerNode document ] }
 
 -- Children paired with their keys.
 keyed_children :: List Int -> List Node -> List (List Int, Node)
@@ -514,7 +514,7 @@ container_element :: Bool -> Container -> String -> String -> String
 container_element root container attributes body =
     case container.kind of
         Group -> element "g" attributes body
-        Viewport viewport ->
+        ViewportContainer viewport ->
             element "svg"
                 ((if root then " xmlns=\"http://www.w3.org/2000/svg\"" else "")
                     <> attribute "width" (show viewport.width)
@@ -532,7 +532,7 @@ render_node extra key target =
 render_shape :: String -> Shape -> String
 render_shape nodeAttributes geometry =
     case geometry of
-        Rect g ->
+        RectShape g ->
             element "rect"
                 (attribute "x" (show g.x)
                     <> attribute "y" (show g.y)
@@ -544,7 +544,7 @@ render_shape nodeAttributes geometry =
                     <> render_stroke g.stroke
                     <> nodeAttributes)
                 ""
-        Circle g ->
+        CircleShape g ->
             element "circle"
                 (attribute "cx" (show g.cx)
                     <> attribute "cy" (show g.cy)
@@ -553,7 +553,7 @@ render_shape nodeAttributes geometry =
                     <> render_stroke g.stroke
                     <> nodeAttributes)
                 ""
-        Ellipse g ->
+        EllipseShape g ->
             element "ellipse"
                 (attribute "cx" (show g.cx)
                     <> attribute "cy" (show g.cy)
@@ -563,7 +563,7 @@ render_shape nodeAttributes geometry =
                     <> render_stroke g.stroke
                     <> nodeAttributes)
                 ""
-        Line g ->
+        LineShape g ->
             element "line"
                 (attribute "x1" (show g.x1)
                     <> attribute "y1" (show g.y1)
@@ -572,21 +572,21 @@ render_shape nodeAttributes geometry =
                     <> render_stroke g.stroke
                     <> nodeAttributes)
                 ""
-        Polyline g ->
+        PolylineShape g ->
             element (if g.closed then "polygon" else "polyline")
                 (attribute "points" (render_points g.points)
                     <> render_fill g.fill
                     <> render_stroke g.stroke
                     <> nodeAttributes)
                 ""
-        Path g ->
+        PathShape g ->
             element "path"
                 (attribute "d" (render_path g.commands)
                     <> render_fill g.fill
                     <> render_stroke g.stroke
                     <> nodeAttributes)
                 ""
-        Text g ->
+        TextShape g ->
             element "text"
                 (attribute "x" (show g.x)
                     <> attribute "y" (show g.y)

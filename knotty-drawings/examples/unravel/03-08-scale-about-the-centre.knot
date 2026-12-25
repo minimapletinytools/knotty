@@ -6,10 +6,10 @@
 --   both are refused.
 -- note: The canvas has no gesture that asks only for a size and lets the position land where the
 --   program puts it. The scale handle does this for a whip; ordinary shapes need the same.
-module Story exposing (..)
+module Story where
 
-import KnottyDrawings exposing (..)
-import Types exposing (..)
+import KnottyDrawings
+import Types
 
 size :: Float
 size = 40

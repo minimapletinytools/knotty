@@ -8,7 +8,7 @@ fn name() -> GlobalName {
 }
 fn program() -> Arc<Program> {
     let raw =
-        knot_syntax::parse("module Test exposing (..)\nanswer :: Int\nanswer = 20 + 22\n").unwrap();
+        knot_syntax::parse("module Test where\nanswer :: Int\nanswer = 20 + 22\n").unwrap();
     let canonical = knot_canonical::canonicalize_module(&raw, None).unwrap();
     Arc::new(knot_core::lower(&[
         check_library_program("Prelude").unwrap(),

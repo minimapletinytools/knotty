@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 /// `expression` accepts the callback, grouped per-argument feeds, then its
 /// output request, returning `Maybe` grouped per-argument requests.
 /// The factory receives the actual callback closure; the engine builds the
-/// `{ forward, unravel }` package. Contracts must specialize concretely at use.
+/// companion record, such as `Unraveller`. Contracts must specialize concretely at use.
 #[derive(Clone, Debug)]
 pub struct CallbackFactory {
     pub function: GlobalName,
@@ -49,6 +49,8 @@ pub(super) struct PreparedCall {
     /// Callbacks the selected rule takes as plain functions, with no companion.
     pub forward_only: BTreeSet<usize>,
     pub policies: BTreeMap<usize, String>,
+    /// The constructor of the companion record the rule takes for each policy.
+    pub companions: BTreeMap<usize, GlobalName>,
     pub generated: String,
     pub selected: usize,
     pub rule_type: Ty,
@@ -125,16 +127,23 @@ impl Walker<'_> {
             let contract = Ty::read(&mut checked.substitution.clone(), scheme.ty)?;
             contracts.push((i, contract));
         }
+        let mut constructors = BTreeMap::new();
         for (i, contract) in contracts {
             let arg = &call.args[i];
-            let Ty::Record(fields) = contract else {
-                return unsupported("body contract must return a forward/unravel package");
+            let records = self.probes.records();
+            let (Some(shape), Some(forward), Some(unravel)) = (
+                records.of_type(&contract),
+                records.field_type(&contract, "forward"),
+                records.field_type(&contract, "unravel"),
+            ) else {
+                return unsupported("body contract must return a forward/unravel record");
             };
+            constructors.insert(i, shape.ctor.clone());
             let (inputs, _) = body::callback_shape(arg.ty.as_ref().unwrap())?;
-            if fields.len() != 2 || fields.get("forward") != arg.ty.as_ref() {
+            if shape.fields.len() != 2 || Some(&forward) != arg.ty.as_ref() {
                 return unsupported("body contract forward type differs from callback");
             }
-            let Some(Ty::Function(state, rest)) = fields.get("unravel") else {
+            let Ty::Function(state, rest) = &unravel else {
                 return unsupported("body contract needs an unravel function");
             };
             let Ty::Function(output_request, result) = &**rest else {
@@ -150,7 +159,7 @@ impl Walker<'_> {
             } else {
                 (
                     Ty::Tuple(inputs.clone()),
-                    Some(Ty::Tuple(inputs.iter().map(candidates::feed_type).collect())),
+                    Some(Ty::Tuple(inputs.iter().map(Ty::feed).collect())),
                     Ty::Tuple(
                         inputs
                             .iter()
@@ -180,7 +189,7 @@ impl Walker<'_> {
                     .collect::<Vec<_>>();
                 let feeds = names
                     .iter()
-                    .map(|n| format!("{{ value = {n}, pinned = Nothing }}"))
+                    .map(|n| records::feed(n, "Nothing"))
                     .collect::<Vec<_>>();
                 format!(
                     "(\\actual {} request -> {} actual {} request)",
@@ -205,8 +214,27 @@ impl Walker<'_> {
         if policies.len() + forward_only.len() == call.args.len() {
             return unsupported("source companion calls need at least one ordinary value argument");
         }
+        if policies.keys().any(|i| !constructors.contains_key(i)) {
+            let positions = policies.keys().copied().collect::<Vec<_>>();
+            for (i, constructor) in positions.iter().zip(self.rule_companions(&call)?) {
+                constructors.entry(*i).or_insert(constructor);
+            }
+        }
         for (i, policy) in &policies {
-            call.declarations.push_str(&format!("unravelFactory{i} =\n{}companion{i} = {{ forward = arg{i}, unravel = unravelFactory{i} arg{i} }}\n", indent(&policy.expression)));
+            let constructor = constructors.get(i).ok_or_else(|| {
+                EditError::Unsupported("the unravel rule takes no companion for this callback".into())
+            })?;
+            let companion = records::construction(
+                &global_source(constructor),
+                &[
+                    ("forward", format!("arg{i}")),
+                    ("unravel", format!("unravelFactory{i} arg{i}")),
+                ],
+            );
+            call.declarations.push_str(&format!(
+                "unravelFactory{i} =\n{}companion{i} = {companion}\n",
+                indent(&policy.expression)
+            ));
         }
         self.probes.declarations.clear();
         let checked = self.probes.check(&call.declarations)?;
@@ -253,6 +281,7 @@ impl Walker<'_> {
         let selected = register_and_select_with_companions(
             &checked.substitution,
             &checked.instances_table,
+            &checked.records,
             &rules,
             &arguments,
             frame[0],
@@ -328,10 +357,14 @@ impl Walker<'_> {
                 fixed: true,
                 ty: Some(Ty::Function(
                     Box::new(call.args[*i].ty.clone().unwrap()),
-                    Box::new(match &companions[i] {
-                        Ty::Record(fields) => fields["unravel"].clone(),
-                        _ => return Err(EditError::Internal("companion dependency type".into())),
-                    }),
+                    Box::new(
+                        self.probes
+                            .records()
+                            .field_type(&companions[i], "unravel")
+                            .ok_or_else(|| {
+                                EditError::Internal("companion dependency type".into())
+                            })?,
+                    ),
                 )),
             })?;
         }
@@ -343,11 +376,36 @@ impl Walker<'_> {
                 .into_iter()
                 .map(|(i, p)| (i, p.expression))
                 .collect(),
+            companions: constructors,
             generated: generated_declarations,
             selected: rule_indices[selected.index],
             rule_type,
             input,
         })
+    }
+    /// The constructors of the companion records that the call's first rule
+    /// takes as its leading parameters.
+    fn rule_companions(&mut self, call: &SourceCall) -> Result<Vec<GlobalName>, EditError> {
+        self.probes.declarations.clear();
+        let checked = self.probes.check(&call.declarations)?;
+        let scheme = checked
+            .schemes
+            .get(&knot_checker::solve::SchemeKey::TopLevel("rule0".into()))
+            .unwrap();
+        let mut sub = checked.substitution.clone();
+        let mut rule = scheme.ty;
+        let mut found = Vec::new();
+        while let Some(knot_checker::ty::Structure::Fn(parameter, rest)) = sub.head_normal(rule) {
+            let Some(info) = checked.records.of_value(&sub, parameter) else {
+                break;
+            };
+            if info.index("forward").is_none() || info.index("unravel").is_none() {
+                break;
+            }
+            found.push(reference(&info.ctor, &checked.canonical.name));
+            rule = rest;
+        }
+        Ok(found)
     }
     /// Select on types before generating any callback body. Each function
     /// argument receives the corresponding companion in forward argument order.
@@ -388,6 +446,7 @@ impl Walker<'_> {
         let selected = register_and_select_with_companions(
             &sub,
             &checked.instances_table,
+            &checked.records,
             &rules,
             &arguments,
             frame[0],
@@ -452,7 +511,7 @@ impl Walker<'_> {
             } else {
                 "Nothing".into()
             };
-            states.push(format!("{{ value = arg{i}, pinned = {pin} }}"));
+            states.push(records::feed(&format!("arg{i}"), &pin));
         }
         if plain {
             // The rule takes values. Pins are still retained above and
@@ -465,7 +524,7 @@ impl Walker<'_> {
                 if plain {
                     arg.ty.clone().unwrap()
                 } else {
-                    candidates::feed_type(arg.ty.as_ref().unwrap())
+                    Ty::feed(arg.ty.as_ref().unwrap())
                 }
             })
             .collect::<Vec<_>>();

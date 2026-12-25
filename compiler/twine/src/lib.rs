@@ -28,7 +28,7 @@ mod text;
 pub use machine::{
     Activation, ActivationId, Allocation, BindingView, Child, Collected, ExtensionError,
     IndexedFields,
-    Inspection, InspectionBudget, Limits, ObservedDataKey, Outcome, Provenance, RecordFields,
+    Inspection, InspectionBudget, Limits, ObservedDataKey, Outcome, Provenance,
     NewSession, Rerun, RerunReport, ReuseLimits, ReuseStats, RuntimeError, RuntimeErrorKind, Session, Stats,
     ThunkHandle, ValueHandle,
     ValueReader, ValueView,

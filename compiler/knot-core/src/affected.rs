@@ -413,12 +413,7 @@ pub fn children(kind: &Kind, visit: &mut impl FnMut(ExprId)) {
             arms.iter().for_each(|(_, e)| visit(*e));
         }
         Kind::Tuple(items) => items.iter().for_each(|e| visit(*e)),
-        Kind::Record(fields) => fields.iter().for_each(|(_, e)| visit(*e)),
         Kind::Dict(fields) => fields.iter().for_each(|(_, e)| visit(*e)),
-        Kind::RecordUpdate(base, fields) => {
-            visit(*base);
-            fields.iter().for_each(|(_, e)| visit(*e));
-        }
         Kind::Rational(_)
         | Kind::Lit(_)
         | Kind::Local(_)
@@ -442,7 +437,6 @@ fn binders(kind: &Kind, visit: &mut impl FnMut(LocalId)) {
             Pattern::Ctor(_, items) | Pattern::Tuple(items) => {
                 items.iter().for_each(|p| pattern(p, visit))
             }
-            Pattern::Record(fields) => fields.iter().for_each(|(_, id)| visit(*id)),
             Pattern::Wildcard | Pattern::Lit(_) => {}
         }
     }
@@ -486,12 +480,7 @@ fn rewrite(
             }
         }
         Kind::Tuple(items) => items.iter_mut().for_each(expression),
-        Kind::Record(fields) => fields.iter_mut().for_each(|(_, e)| expression(e)),
         Kind::Dict(fields) => fields.iter_mut().for_each(|(_, e)| expression(e)),
-        Kind::RecordUpdate(base, fields) => {
-            expression(base);
-            fields.iter_mut().for_each(|(_, e)| expression(e));
-        }
         Kind::Rational(_)
         | Kind::Lit(_)
         | Kind::Global(_)
@@ -511,7 +500,6 @@ fn rewrite_pattern(pattern: &mut Pattern, local: &mut impl FnMut(&mut LocalId)) 
         Pattern::Ctor(_, items) | Pattern::Tuple(items) => {
             items.iter_mut().for_each(|p| rewrite_pattern(p, local))
         }
-        Pattern::Record(fields) => fields.iter_mut().for_each(|(_, id)| local(id)),
         Pattern::Wildcard | Pattern::Lit(_) => {}
     }
 }
@@ -670,18 +658,10 @@ fn analyse(
                 hash.word(12);
                 hash.word(items.len() as u64);
             }
-            Kind::Record(fields) => {
-                hash.word(13);
-                fields.iter().for_each(|(name, _)| hash.text(name));
-            }
-            Kind::RecordUpdate(_, fields) => {
-                hash.word(14);
-                fields.iter().for_each(|(name, _)| hash.text(name));
-            }
             Kind::Select(_, field) => {
-                hash.word(15);
+                hash.word(13);
                 match field {
-                    Field::Named(name) | Field::Super(name) => hash.text(name),
+                    Field::Super(name) => hash.text(name),
                     Field::Index(index) => hash.word(*index as u64),
                     Field::Method(interface, name) => {
                         hash.text(interface);
@@ -690,10 +670,10 @@ fn analyse(
                 }
             }
             Kind::Dict(fields) => {
-                hash.word(16);
+                hash.word(14);
                 hash.word(fields.len() as u64);
             }
-            Kind::Unsupported(_) => hash.word(17),
+            Kind::Unsupported(_) => hash.word(15),
         }
         children(kind, &mut |child| {
             if let Some(shape) = shapes.get(&child) {
@@ -1110,12 +1090,7 @@ impl Comparison {
                     })
             }
             (Kind::Tuple(xs), Kind::Tuple(ys)) => self.pairs(xs.iter(), ys.iter()),
-            (Kind::Record(xs), Kind::Record(ys)) => self.fields(xs, ys),
             (Kind::Dict(xs), Kind::Dict(ys)) => self.fields(xs, ys),
-            (Kind::RecordUpdate(x, xs), Kind::RecordUpdate(y, ys)) => {
-                self.todo.push((*x, *y));
-                self.fields(xs, ys)
-            }
             (Kind::Rational(a), Kind::Rational(b)) => a == b,
             (Kind::Global(a), Kind::Global(b)) => a == b,
             (Kind::Prim(a), Kind::Prim(b)) => a == b,
@@ -1133,13 +1108,6 @@ impl Comparison {
             (Pattern::Lit(a), Pattern::Lit(b)) => same_literal(a, b),
             (Pattern::Ctor(a, ps), Pattern::Ctor(b, qs)) => a == b && self.same_patterns(ps, qs),
             (Pattern::Tuple(ps), Pattern::Tuple(qs)) => self.same_patterns(ps, qs),
-            (Pattern::Record(xs), Pattern::Record(ys)) => {
-                xs.len() == ys.len()
-                    && xs
-                        .iter()
-                        .zip(ys)
-                        .all(|((name, a), (other, b))| name == other && self.bind(*a, *b))
-            }
             _ => false,
         }
     }

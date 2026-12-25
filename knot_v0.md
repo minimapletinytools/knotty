@@ -16,26 +16,30 @@ cover reverse editing. The compiler loads the [bundled Prelude](compiler/knot-ca
   `Eq Shape`, `Eq (Box a)` and `Functor (Outcome e)` are supported. Specialized
   heads (`Eq (Box Int)`), nested arguments (`Eq (Box (List a))`), repeated variables
   (`Eq (Pair a a)`), and context variables absent from the head are rejected.
-  General head matching/specialization for these interfaces remains deferred.
+  General head matching/specialization for these classes remains deferred.
 - Two-parameter `Constriction s t` is implemented through inference, dictionaries,
   imports and Twine execution. Exact, optional-exact and list-alternative
   instances are in the Prelude. Compiler-owned fieldwise validation supports
-  equal-arity tuples and closed records with matching field names; identical
-  types retain exact equality. Omitted-field and open-row constraints are deferred.
+  equal-arity tuples; identical types retain exact equality. Two records with the
+  same field names relate through an instance that leaves out `fits`
+  (`instance Constriction PointRequest Point`), which gets fieldwise `fits` and
+  `materialize` in the value type's field order.
   User relation patterns support variables and
   nominal applications in both positions, with overlap and termination checks.
   No functional dependencies, instance-directed inference or implicit conversions.
-- Custom record, tuple and unit instances are rejected, including through aliases.
-  Automatic structural `Eq`, `Ord`, `Show` and `Default` remain available and cannot be
-  overridden. Use a single-constructor ADT to own custom behavior; dedicated
-  `newtype` syntax is not implemented.
-- Interfaces are a closed prelude-defined set. Users may add instances, not new
-  interfaces. Deriving is limited to `Eq`, `Ord`, `Show`, and single-constructor
-  `Semigroup`/`Monoid`, with the field restrictions in the language spec.
-- Unresolved unary constraints on compound types (`Eq (f a)`) and structural constraints on open
-  rows cannot be generalized. Open-record field access and record patterns work;
-  equality/showing a record must wait until its row closes. There is no flexible
-  context or row-constraint language yet. Signature contexts still use bare type
+- Custom tuple and unit instances are rejected, including through aliases.
+  Their automatic structural `Eq`, `Ord`, `Show` and `Default` cannot be
+  overridden. Records have no automatic instances: derive them or write them.
+  Dedicated `newtype` syntax is not implemented.
+- Classes are a closed prelude-defined set. Users may add instances, not new
+  classes. Deriving is limited to `Eq`, `Ord`, `Show`, and single-constructor
+  `Semigroup`/`Monoid`/`Default`, with the field restrictions in the language spec.
+- Unresolved unary constraints on compound types (`Eq (f a)`) cannot be generalized.
+  There is no flexible context language yet.
+- `e.field` and `e { field = v }` need the record type of `e` to be known by the
+  time the enclosing top-level binding group has been inferred. There is no
+  field constraint to generalize over: `getX r = r.x` needs a signature.
+  Signature contexts still use bare type
   variables; inferred binary predicates may retain compound arguments.
 - Integer literal patterns are `Int` patterns only. `Integer` and custom numeric
   pattern matching via `fromInteger`/`==` are deferred; use explicit comparisons.
@@ -67,7 +71,7 @@ cover reverse editing. The compiler loads the [bundled Prelude](compiler/knot-ca
   Prelude `map` preserves length and `growMap` opts into growth from the element type's `Default`. Editing
   already-supplied callback arguments and callbacks that themselves accept functions are deferred.
 - The design specifies `Maybe T` as the default sensitivity for primitives and
-  `ListConstriction` for lists. The bundled Prelude still declares `Sensitivity`
+  `SimpleListConstriction` for lists. The bundled Prelude still declares `Sensitivity`
   as opaque. Automatic derivation and `ToSensitivity` / `FromSensitivity` dispatch
   remain pending. The source editor supports explicit one-step request adapters.
 - The [drawing app](README.md#run-locally) implements `@whip` sliders
@@ -94,10 +98,10 @@ cover reverse editing. The compiler loads the [bundled Prelude](compiler/knot-ca
 
 ### Other omitted syntax
 
-No guards, multi-equation functions, list comprehensions, map literals, operator
-sections such as `(+2)`, range syntax, explicit-brace layout blocks, local operator
-definitions, user constructor operators, `Char`, or `.`, `$`, `<|`, `<<`, `=<<`
-operators. Record patterns are shorthand only. Named expression holes are not
+No guards, multi-equation functions, `where` bindings, `newtype`, `[a]` list
+types, list comprehensions, map literals, range syntax, explicit-brace layout
+blocks, local operator definitions, user constructor operators, qualified
+operators (`M.+++`), or `Char`. Record patterns are shorthand only. Named expression holes are not
 supported; `_` expression holes are reported as errors with inferred types.
 See the language spec for the supported alternatives.
 
@@ -149,7 +153,8 @@ Available now:
   bounded by session limits (default maximum absolute exponent: 4096).
 - Derived `Eq`/`Ord`/`Show` for ADTs, including recursive fields; pointwise
   `Semigroup`/`Monoid` for single-constructor types; structural `Eq`/`Ord`/`Show`/`Default`
-  for tuples, closed records and unit. `Default` is never derived for ADTs. Generated methods use checker-exported
+  for tuples and unit; derived `Default` for single-constructor types. Records are
+  constructor values at run time and show as `Point {x = 1.0, y = 2.0}`. Generated methods use checker-exported
   field evidence and preserve custom instance behavior, short-circuit comparisons
   and precedence-aware rendering, including Float and String fields.
 - All declared text primitives, Haskell-style String rendering (including
@@ -212,9 +217,8 @@ with guarded native execution and interpreted fallback.
 
 ## Regression coverage
 
-Formerly accepted custom structural-instance examples now live under
-`corpus/semantic/invalid/`, including `invalid/v0-programs/`. They are asserted
-rejections, not skipped tests. Positive nominal-wrapper programs demonstrate the
-supported alternative. The workspace tests also cover rejected specialized heads,
+Custom tuple and unit instances are asserted rejections under
+`corpus/semantic/invalid/`, as are the retired anonymous-record forms under
+`corpus/syntax/invalid/`. The workspace tests also cover rejected specialized heads,
 superclass context entailment, constructor-interface contexts, evidence trees,
 and preservation of `do` through checking.

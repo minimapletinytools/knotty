@@ -5,17 +5,17 @@
 --   rect cannot be created.
 -- note: The default value picks which branch of the callback runs, and only that branch is
 --   unravelled. Creating the other shape needs the engine to try the other branch.
-module Story exposing (..)
+module Story where
 
-import KnottyDrawings exposing (..)
-import Types exposing (..)
+import KnottyDrawings
+import Types
 
-type alias Mark = { x : Float, y : Float, size : Float, square : Bool }
+data Mark = Mark { x :: Float, y :: Float, size :: Float, square :: Bool } deriving (Eq, Default)
 
 marks :: List Mark
 marks =
-    [ { x = 70, y = 80, size = 24, square = False }
-    , { x = 170, y = 80, size = 24, square = True }
+    [ Mark { x = 70, y = 80, size = 24, square = False }
+    , Mark { x = 170, y = 80, size = 24, square = True }
     ]
 
 draw :: Mark -> Node

@@ -85,11 +85,24 @@ pub enum TypeErrorKind {
         type_name: String,
         reason: String,
     },
+    /// `e.field` or `e { field = v }` where the type of `e` is not a record
+    /// with that field.
+    NoField { ty: String, field: String },
+    /// `e.field` or `e { field = v }` where nothing says what record `e` is
+    /// by the end of its binding group. A signature fixes it (spec §5.4).
+    UnknownRecordType { field: String },
+    /// Record braces on a constructor declared without field names.
+    NotARecordConstructor(String),
+    /// A record construction that leaves out declared fields.
+    MissingFields { ctor: String, fields: Vec<String> },
+    /// A `Constriction` instance without `fits` whose two types are not
+    /// records with the same field names (spec §10.7).
+    NoFieldwiseConstriction { reason: String },
     /// A typed hole (`_` in expression position) — always an error, reported
     /// with the type the surrounding code expects there.
     Hole { expected: String },
-    /// A type used at the wrong kind (`Maybe -> Int`, `Int Int`, a row
-    /// variable used as a type, `instance Functor Int`).
+    /// A type used at the wrong kind (`Maybe -> Int`, `Int Int`,
+    /// `instance Functor Int`).
     KindMismatch {
         expected: String,
         actual: String,

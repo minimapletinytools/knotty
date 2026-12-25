@@ -157,7 +157,6 @@ impl Session {
                 | Value::DecimalRatio(_, _, fields)
                 | Value::Tuple(fields)
                 | Value::Partial(_, fields) => fields.iter_mut().for_each(|f| *f = thunk(*f)),
-                Value::Record(fields) => fields.values_mut().for_each(|f| *f = thunk(*f)),
                 Value::Dict(fields) => fields.values_mut().for_each(|f| *f = thunk(*f)),
                 Value::Closure(_, _, capture) => capture.scope = env(capture.scope),
                 Value::Io(action, _) => match action {
@@ -218,7 +217,6 @@ impl Session {
                     | Value::DecimalRatio(_, _, fields)
                     | Value::Tuple(fields)
                     | Value::Partial(_, fields) => fields.iter().for_each(|f| marks.thunk(f.0)),
-                    Value::Record(fields) => fields.values().for_each(|f| marks.thunk(f.0)),
                     Value::Dict(fields) => fields.values().for_each(|f| marks.thunk(f.0)),
                     Value::Closure(_, _, capture) => marks.env(capture.scope),
                     Value::Io(action, _) => match action {
@@ -247,11 +245,11 @@ impl Session {
 /// `DEAD`.
 fn compact<T>(items: &mut Vec<T>, marks: &mut [u32]) {
     let mut next = 0;
-    for old in 0..items.len() {
-        if marks[old] == UNMARKED {
-            marks[old] = DEAD;
+    for (old, mark) in marks[..items.len()].iter_mut().enumerate() {
+        if *mark == UNMARKED {
+            *mark = DEAD;
         } else {
-            marks[old] = next as u32;
+            *mark = next as u32;
             items.swap(next, old);
             next += 1;
         }

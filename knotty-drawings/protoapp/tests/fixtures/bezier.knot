@@ -1,6 +1,6 @@
-module Drawing exposing (..)
-import KnottyDrawings exposing (..)
-import Types exposing (..)
+module Drawing where
+import KnottyDrawings
+import Types
 
 commands :: List PathCommand
 commands = [MoveTo 20 60, CurveTo 40 10 80 10 100 60, CurveTo 120 110 160 110 180 60]

@@ -289,13 +289,13 @@ mod tests {
             Some(Structure::VarApp(alias, vec![int]))
         );
         for shape in [
-            Structure::Ctor(Ref::Builtin("Result".into()), vec![text]),
-            Structure::App(Ref::Builtin("Result".into()), vec![text]),
+            Structure::Ctor(Ref::Builtin("Either".into()), vec![text]),
+            Structure::App(Ref::Builtin("Either".into()), vec![text]),
         ] {
             sub.bind(head, shape);
             let before = format!("{sub:?}");
             let expected = Some(Structure::App(
-                Ref::Builtin("Result".into()),
+                Ref::Builtin("Either".into()),
                 vec![text, int],
             ));
             assert_eq!(sub.head_normal_readonly(application), expected);

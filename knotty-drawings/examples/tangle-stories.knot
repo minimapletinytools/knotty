@@ -1,7 +1,7 @@
-module TangleStories exposing (..)
+module TangleStories where
 
-import Map as M
-import String
+import qualified Map as M
+import qualified String
 
 @story("Start Here")
 primitives :: (Int, Float, String, Bool)
@@ -23,6 +23,10 @@ defining_functions n =
 @story("Start Here")
 slubbing :: Int -> Int
 slubbing x = x |> (+) 1 |> (*) 2 |> subtract 3
+
+@story("Start Here")
+operator_sections :: List Int -> List Int
+operator_sections xs = map (+ 2) (map (10 -) xs)
 
 @story("Start Here")
 conditionals :: Int -> String
@@ -150,7 +154,7 @@ pipeline_with_lambda x = x |> \n -> n + 1
 conditional :: Bool -> String
 conditional bright = if bright then "gold" else "indigo"
 
-type Stitch = Knit Int | Purl
+data Stitch = Knit Int | Purl
 
 @story("Branches and patterns")
 constructor_values :: List Stitch
@@ -212,12 +216,12 @@ unreachable_case value = case value of
 @story("Branches and patterns")
 aliased_pattern :: List Int -> List Int
 aliased_pattern xs = case xs of
-    (1 : _) as ones -> ones
+    ones@(1 : _) -> ones
     _ -> []
 
 @story("Branches and patterns")
 nested_alias_pattern :: (Maybe Int, Int) -> List (Maybe Int) -> Int
-nested_alias_pattern (((Just n) as inner, m) as pair) ((first as head) : rest) = n + m
+nested_alias_pattern (pair@(inner@(Just n), m)) ((head@first) : rest) = n + m
 
 @story("Branches and patterns")
 nested_tuple_pattern :: Maybe (Int, Int) -> Int
@@ -228,7 +232,7 @@ nested_tuple_pattern pair = case pair of
 @story("Branches and patterns")
 nested_list_pattern :: List (Maybe Int) -> List (Maybe Int)
 nested_list_pattern values = case values of
-    (Just n : rest) as all -> if n > 0 then all else rest
+    all@(Just n : rest) -> if n > 0 then all else rest
     _ -> []
 
 @story("Recursion")
@@ -371,26 +375,27 @@ local_function offset xs =
 nested_shadow :: Int -> (Int, Int)
 nested_shadow n = (n, (let n = 4 in n + 1))
 
-type alias Point = { x : Float, y : Float }
+data Point = Point { x :: Float, y :: Float }
+data Canvas = Canvas { origin :: Point }
 
 @story("Records")
 record_literal :: Float -> Point
-record_literal x = { x = x, y = 12 }
+record_literal x = Point { x = x, y = 12 }
 
 @story("Records")
-field_read :: { r | x : Float } -> Float
+field_read :: Point -> Float
 field_read p = p.x
 
 @story("Records")
 record_update :: Point -> Point
-record_update p = { p | y = p.x + 3 }
+record_update p = p { y = p.x + 3 }
 
 @story("Records")
 record_pattern :: Point -> Float
-record_pattern { x, y } = x + y
+record_pattern (Point { x, y }) = x + y
 
 @story("Records")
-nested_fields :: { r | origin : Point } -> Float
+nested_fields :: Canvas -> Float
 nested_fields canvas = canvas.origin.x
 
 @story("Compositions")
@@ -413,7 +418,7 @@ nested_captures :: Int -> List Int -> List (List Int)
 nested_captures bias xs = map (\x -> map (\y -> x + y + bias) xs) xs
 
 point :: Float -> Float -> Point
-point x y = { x = x, y = y }
+point x y = Point { x = x, y = y }
 
 @story("Compositions")
 cubic_point :: Point -> Point -> Point -> Point -> Float -> Point

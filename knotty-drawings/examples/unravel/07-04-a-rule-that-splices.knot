@@ -5,11 +5,10 @@
 --   multiples of ten, so its rule answers Splice and the call is replaced by 45.
 -- check: edit 0 r 40
 -- check: edit 0 r 45
-module Story exposing (..)
+module Story where
 
-import KnottyDrawings exposing (..)
-import Types exposing (..)
-import DrawingUnravel exposing (Feed)
+import KnottyDrawings
+import Types
 
 count :: Int
 count = 3

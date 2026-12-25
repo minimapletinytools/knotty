@@ -753,7 +753,6 @@ impl<const DESCRIBE: bool> Builder<'_, DESCRIBE> {
                 let source = old.values.get(id)?;
                 if self.code.collecting() {
                     let fields = match source {
-                        Value::Record(fields) => fields.len(),
                         Value::Dict(fields) => fields.len(),
                         _ => 0,
                     };
@@ -762,11 +761,6 @@ impl<const DESCRIBE: bool> Builder<'_, DESCRIBE> {
                 match source {
                     Value::Ctor(n, _) | Value::DecimalRatio(n, _, _) => self
                         .payload(n.module.iter().map(String::len).sum::<usize>() + n.name.len())?,
-                    Value::Record(fs) => self.payload(
-                        fs.keys()
-                            .map(|k| k.len() + std::mem::size_of::<ThunkId>())
-                            .sum(),
-                    )?,
                     Value::Dict(fs) => self.payload(
                         fs.keys()
                             .map(|k| format!("{k:?}").len() + std::mem::size_of::<ThunkId>())
@@ -790,11 +784,6 @@ impl<const DESCRIBE: bool> Builder<'_, DESCRIBE> {
                         Value::DecimalRatio(n.clone(), d.clone(), self.thunks(ts)?)
                     }
                     Value::Tuple(ts) => Value::Tuple(self.thunks(ts)?),
-                    Value::Record(fs) => Value::Record(
-                        fs.iter()
-                            .map(|(f, t)| Some((f.clone(), self.thunk(*t)?)))
-                            .collect::<Option<_>>()?,
-                    ),
                     Value::Dict(fs) => Value::Dict(
                         fs.iter()
                             .map(|(f, t)| Some((f.clone(), self.thunk(*t)?)))

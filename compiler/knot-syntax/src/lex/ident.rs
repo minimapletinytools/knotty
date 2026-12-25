@@ -7,47 +7,16 @@ use crate::span::{Span, Spanned};
 use crate::state::ParseState;
 use unicode_general_category::{get_general_category, GeneralCategory};
 
-/// Reserved words that can never be used as a `lower` identifier — checked
-/// only by `lower_ident`, since every entry here is itself lowercase-leading
-/// and an uppercase identifier could never collide with one regardless (see
-/// `upper_ident_segment`, which never consults this list at all). `True`/
-/// `False` deliberately aren't here for exactly that reason: they're
-/// uppercase-leading prelude *constructors* (`knot-canonical::prelude::
-/// BUILTIN_CONSTRUCTORS`), not syntax keywords, so listing them achieved
-/// nothing but a misleading appearance of enforcement — a user can already
-/// write `type Toggle = True | False` today, reusing those names as
-/// perfectly ordinary constructors, since constructor parsing never checks
-/// this list either.
+/// Words that can never be a `lower` identifier. Only `lower_ident` checks
+/// them: every entry starts lowercase, so none can collide with an uppercase
+/// name. `True` and `False` are ordinary Prelude constructors, so a user type
+/// may reuse them, and `div`/`mod` are ordinary functions.
 ///
-/// `div`/`mod` are deliberately *not* here — they're ordinary functions, used
-/// infix only when backticked (`` a `div` b ``).
-///
-/// `interface` and `where` are reserved even though `interface ... where` is never
-/// user-written (it only documents built-ins, per spec §10) — `where` graduated to
-/// real user-facing syntax via `instance ... where` (§10), so it's reserved on
-/// that basis regardless.
+/// `qualified`, `as` and `hiding` are missing on purpose: they are special
+/// only inside an import (see `parse::module`).
 pub const RESERVED_WORDS: &[&str] = &[
-    "module",
-    "exposing",
-    "import",
-    "as",
-    "type",
-    "alias",
-    "let",
-    "in",
-    "if",
-    "then",
-    "else",
-    "case",
-    "of",
-    "do",
-    "interface",
-    "where",
-    "instance",
-    "deriving",
-    "infixl",
-    "infixr",
-    "infix",
+    "module", "import", "data", "type", "let", "in", "if", "then", "else", "case", "of", "do",
+    "class", "where", "instance", "deriving", "infixl", "infixr", "infix",
 ];
 
 fn is_emoji_symbol(c: char) -> bool {
@@ -264,6 +233,16 @@ mod tests {
     fn lower_ident_rejects_reserved_word() {
         let mut s = ParseState::new("let");
         assert!(s.lower_ident().is_err());
+    }
+
+    #[test]
+    fn import_words_are_ordinary_identifiers() {
+        for name in ["qualified", "as", "hiding", "alias", "interface", "exposing"] {
+            assert_eq!(ParseState::new(name).lower_ident().unwrap().node, name);
+        }
+        for name in ["data", "class", "type"] {
+            assert!(ParseState::new(name).lower_ident().is_err(), "{name}");
+        }
     }
 
     #[test]

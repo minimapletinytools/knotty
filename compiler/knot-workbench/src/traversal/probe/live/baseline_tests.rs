@@ -14,7 +14,7 @@ fn setup() -> (
         NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
     let snapshot = ProjectSnapshot::load(&path, &[], &Default::default(),
-        Some("module Main exposing (..)\nsum :: Int -> Int\nsum n = if n == 0 then 0 else n + sum (n - 1)\nanswer :: Int\nanswer = sum 100\nsmall :: Int\nsmall = 7\n".into()),
+        Some("module Main where\nsum :: Int -> Int\nsum n = if n == 0 then 0 else n + sum (n - 1)\nanswer :: Int\nanswer = sum 100\nsmall :: Int\nsmall = 7\n".into()),
         &Default::default()).unwrap();
     let editor = crate::traversal::SourceEditor::new().unwrap();
     let modules = snapshot

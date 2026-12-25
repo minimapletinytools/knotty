@@ -13,7 +13,7 @@ fn tip() -> GlobalName {
     }
 }
 fn build(source: &str) -> Arc<Program> {
-    let source = format!("module Test exposing (..)\n{source}");
+    let source = format!("module Test where\n{source}");
     let ast = knot_syntax::parse(&source).unwrap();
     let canonical = knot_canonical::canonicalize_module(&ast, None).unwrap();
     let user = check_program(&canonical).unwrap_or_else(|e| panic!("{e:?}\n{source}"));
@@ -550,7 +550,7 @@ fn a_changed_child_renders_its_group_again_and_not_its_siblings() {
     let source = |leaf: &str, label: &str| {
         format!(
             "{SUM}{HEAVY}
-type Shape = Leaf Int | Group (List Shape)
+data Shape = Leaf Int | Group (List Shape)
 render :: Shape -> String
 render shape =
     case shape of
@@ -671,7 +671,9 @@ tip = putStrLn (show squares) >>= \\_ -> putStrLn (show (length squares))
     let handle = session.evaluate(&name("squares")).unwrap();
     let steps = session.stats().steps;
     let Some(collected) = session.collect() else {
-        assert!(!COLLECTS);
+        if COLLECTS {
+            panic!("the session did not collect");
+        }
         return;
     };
     assert_eq!(collected.kept, session.heap_entries());
@@ -759,14 +761,14 @@ impl Scene {
         let dots: Vec<_> = self
             .dots
             .iter()
-            .map(|[x, y, r]| format!("{{ x = {x}, y = {y}, r = {r} }}"))
+            .map(|[x, y, r]| format!("Dot {{ x = {x}, y = {y}, r = {r} }}"))
             .collect();
         let extra: Vec<_> = self.extra.iter().map(Item::source).collect();
         let radius = if self.scaled { "r * scale" } else { "r" };
         format!(
             "
-type Shape = Circle Int Int Int | Group (List Shape)
-type alias Dot = {{ x : Int, y : Int, r : Int }}
+data Shape = Circle Int Int Int | Group (List Shape)
+data Dot = Dot {{ x :: Int, y :: Int, r :: Int }}
 scale :: Int
 scale = {}
 offset :: Int

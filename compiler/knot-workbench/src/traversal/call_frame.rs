@@ -69,6 +69,7 @@ impl CheckedCall {
         (0..self.rules.len()).any(|i| {
             knot_checker::annotation::unravel::has_companion_prefix(
                 &self.plan.checked.substitution,
+                &self.plan.checked.records,
                 &self.plan.scheme(&format!("rule{i}")),
             )
         })
@@ -130,6 +131,7 @@ impl CallPlan {
         let selection = knot_checker::annotation::unravel::register_and_select(
             &self.checked.substitution,
             &self.checked.instances_table,
+            &self.checked.records,
             &rules,
             &self.inputs,
             self.output_id,
@@ -159,6 +161,10 @@ impl CallPlan {
         )
     }
 }
+/// Return `source` in parentheses, laid out to continue a top-level definition.
+pub(super) fn inline(source: &str) -> String {
+    format!("(\n{}  )", indent(source))
+}
 impl Walker<'_> {
     pub(super) fn application_parts(
         &mut self,
@@ -172,7 +178,7 @@ impl Walker<'_> {
                 let left = args.pop().unwrap();
                 (fun, args) = flatten(&right);
                 args.push(left);
-            } else if op == "<|" && args.len() == 2 {
+            } else if op == "$" && args.len() == 2 {
                 let right = args.pop().unwrap();
                 let left = args.pop().unwrap();
                 (fun, args) = flatten(&left);
@@ -197,6 +203,7 @@ impl Walker<'_> {
         let (fnsource, mut helpers) = self.render_site_typed(&fun, "twineCallableType")?;
         let mut metadata_helpers = helpers.clone();
         let mut actuals = Vec::new();
+        let mut provided = Vec::new();
         for (i, arg) in args.iter().enumerate() {
             let (source, declarations) =
                 self.render_site_typed(arg, &format!("twineArgument{i}Type"))?;
@@ -215,26 +222,22 @@ impl Walker<'_> {
                     "provided{i} :: {}\nprovided{i} = undefined\n",
                     ty.source()
                 ));
+                helpers.push_str(&declarations);
+                helpers.push_str(&format!(
+                    "provided{i} :: {}\nprovided{i} =\n{}",
+                    ty.source(),
+                    indent(&source)
+                ));
+                provided.push(format!("provided{i}"));
             } else {
-                // Unknown/polymorphic arguments still need contextual inference.
-                // These helpers remain metadata only; actuals are kept separately.
+                // Write an argument of unknown type inside the frame: a field
+                // access on its parameter takes the record type from the call.
                 metadata_helpers.push_str(&declarations);
-                metadata_helpers.push_str(&format!("provided{i} =\n{}", indent(&source)));
+                helpers.push_str(&declarations);
+                provided.push(inline(&source));
             }
-            helpers.push_str(&declarations);
-            helpers.push_str(&format!(
-                "{}provided{i} =\n{}",
-                arg.ty
-                    .as_ref()
-                    .map(|t| format!("provided{i} :: {}\n", t.source()))
-                    .unwrap_or_default(),
-                indent(&source)
-            ));
             actuals.push(source);
         }
-        let provided = (0..args.len())
-            .map(|i| format!("provided{i}"))
-            .collect::<Vec<_>>();
         let params = (0..args.len()).map(|i| format!("a{i}")).collect::<Vec<_>>();
         let applied = format!("fun {}", params.join(" "));
         let output = site

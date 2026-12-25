@@ -1,26 +1,26 @@
-module Scene exposing (..)
+module Scene where
 
 -- Scene export for the protoapp viewer: the drawing's tree as JSON, and the
 -- SVG with a data-key attribute on every node. A key is the path of child
 -- indices from the root container, written "2.0" (the root's key is "").
 
-import String
-import Types exposing (..)
-import KnottyDrawings exposing (..)
+import qualified String
+import Types
+import KnottyDrawings
 
 -- The SVG renderer inserts a synthetic root for group-valued documents.
 -- Map displayed keys under this prefix back to the actual program output.
 source_root_key :: Container -> String
 source_root_key document = case document.kind of
     Group -> "0"
-    Viewport _ -> ""
+    ViewportContainer _ -> ""
 
 scene_json :: Container -> String
 scene_json document = encode (scene_value document)
 
 -- Typed host boundary: the viewer serializes this value directly.
 -- The text export above remains available to Knot callers.
-type Json = JsonNull | JsonBool Bool | JsonNumber Float | JsonInt Int | JsonString String | JsonArray (List Json) | JsonObject (List (String, Json))
+data Json = JsonNull | JsonBool Bool | JsonNumber Float | JsonInt Int | JsonString String | JsonArray (List Json) | JsonObject (List (String, Json))
 
 scene_value :: Container -> Json
 scene_value document = container_json [] (as_document document)
@@ -50,13 +50,13 @@ container_kind :: ContainerKind -> String
 container_kind kind =
     case kind of
         Group -> "group"
-        Viewport _ -> "svg"
+        ViewportContainer _ -> "svg"
 
 viewport_props :: ContainerKind -> List (String, Json)
 viewport_props kind =
     case kind of
         Group -> []
-        Viewport viewport ->
+        ViewportContainer viewport ->
             [ ("width", JsonNumber viewport.width)
             , ("height", JsonNumber viewport.height)
             , ("viewBox", view_box_json viewport.viewBox)
@@ -78,45 +78,45 @@ node_json key target =
 shape_kind :: Shape -> String
 shape_kind geometry =
     case geometry of
-        Rect _ -> "rect"
-        Circle _ -> "circle"
-        Ellipse _ -> "ellipse"
-        Line _ -> "line"
-        Polyline g -> if g.closed then "polygon" else "polyline"
-        Path _ -> "path"
-        Text _ -> "text"
+        RectShape _ -> "rect"
+        CircleShape _ -> "circle"
+        EllipseShape _ -> "ellipse"
+        LineShape _ -> "line"
+        PolylineShape g -> if g.closed then "polygon" else "polyline"
+        PathShape _ -> "path"
+        TextShape _ -> "text"
 
 shape_props :: Shape -> List (String, Json)
 shape_props geometry =
     case geometry of
-        Rect g ->
+        RectShape g ->
             [ ("x", JsonNumber g.x), ("y", JsonNumber g.y), ("width", JsonNumber g.width), ("height", JsonNumber g.height)
             , ("rx", JsonNumber g.rx), ("ry", JsonNumber g.ry)
             ]
                 <> fill_props g.fill
                 <> stroke_props g.stroke
-        Circle g ->
+        CircleShape g ->
             [ ("cx", JsonNumber g.cx), ("cy", JsonNumber g.cy), ("r", JsonNumber g.r) ]
                 <> fill_props g.fill
                 <> stroke_props g.stroke
-        Ellipse g ->
+        EllipseShape g ->
             [ ("cx", JsonNumber g.cx), ("cy", JsonNumber g.cy), ("rx", JsonNumber g.rx), ("ry", JsonNumber g.ry) ]
                 <> fill_props g.fill
                 <> stroke_props g.stroke
-        Line g ->
+        LineShape g ->
             [ ("x1", JsonNumber g.x1), ("y1", JsonNumber g.y1), ("x2", JsonNumber g.x2), ("y2", JsonNumber g.y2) ]
                 <> stroke_props g.stroke
-        Polyline g ->
+        PolylineShape g ->
             [ ("points", json_array (map point_json g.points))
             , ("closed", json_bool g.closed)
             ]
                 <> fill_props g.fill
                 <> stroke_props g.stroke
-        Path g ->
+        PathShape g ->
             [ ("commands", json_array (map command_json g.commands)) ]
                 <> fill_props g.fill
                 <> stroke_props g.stroke
-        Text g ->
+        TextShape g ->
             [ ("x", JsonNumber g.x), ("y", JsonNumber g.y), ("content", json_string g.content)
             , ("font.family", json_string g.font.family)
             , ("font.size", JsonNumber g.font.size)

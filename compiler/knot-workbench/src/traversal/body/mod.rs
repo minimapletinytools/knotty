@@ -149,8 +149,8 @@ impl Walker<'_> {
         // The solve stays in Maybe; the factory lifts it into a rule's answer.
         let outer = format!("{}Factory", compiler.prefix);
         let factory = format!("{outer}Solve");
-        compiler.declarations.push_str(&format!("{outer} :: ({} -> {}) -> {} -> {} -> Unravelled (Maybe {})\n{outer} actual input request = orSnag ({factory} actual input request)\n", input.source(), output.source(), candidates::feed_type(input).source(), output_request.source(), input.source()));
-        compiler.declarations.push_str(&format!("{factory} :: ({} -> {}) -> {} -> {} -> Maybe (Maybe {})\n{factory} actual input request = if fits request (actual input.value) then Just Nothing else do\n  (candidate, guard) <- {} input input.value request\n  if guard candidate && fits request (actual candidate) && pinAllows input (Just candidate) then Just (Just candidate) else Nothing\n", input.source(), output.source(), candidates::feed_type(input).source(), output_request.source(), input.source(), root.unravel));
+        compiler.declarations.push_str(&format!("{outer} :: ({} -> {}) -> {} -> {} -> Unravelled (Maybe {})\n{outer} actual input request = orSnag ({factory} actual input request)\n", input.source(), output.source(), Ty::feed(input).source(), output_request.source(), input.source()));
+        compiler.declarations.push_str(&format!("{factory} :: ({} -> {}) -> {} -> {} -> Maybe (Maybe {})\n{factory} actual input request = if fits request (actual input.value) then Just Nothing else do\n  (candidate, guard) <- {} input input.value request\n  if guard candidate && fits request (actual candidate) && pinAllows input (Just candidate) then Just (Just candidate) else Nothing\n", input.source(), output.source(), Ty::feed(input).source(), output_request.source(), input.source(), root.unravel));
         // Check every generated signature/evidence before any reverse execution.
         compiler.walker.probes.declarations = ambient.into();
         compiler.walker.probes.check(&compiler.declarations)?;
@@ -285,7 +285,7 @@ impl Compiler<'_, '_> {
                 value.projections = rest;
                 continue;
             }
-            let Some(mut selected) = projections::direct(&value, &first.kind) else {
+            let Some(mut selected) = projections::direct(self.walker.probes.records(), &value, &first.kind) else {
                 return self.walker.source(site);
             };
             selected.projections.extend(rest);
@@ -366,8 +366,19 @@ impl Compiler<'_, '_> {
                     let child = self.emit(projected, request)?;
                     format!("{} input current request", child.unravel)
                 }
-                CExpr::Tuple(_) | CExpr::Record(_) | CExpr::RecordUpdate(_, _) => {
-                    self.product(&site, request, &forward)?
+                CExpr::Tuple(_) => {
+                    let (children, rule, input) =
+                        self.walker.default_product_rule(&site, request)?;
+                    self.unravel_apply(&rule, children, input, &forward)?
+                }
+                CExpr::Record(_, _) | CExpr::RecordUpdate(_, _) => {
+                    let (constructor, fields) = self.walker.record_fields(&site)?;
+                    self.constructed(&site, &constructor, fields, request, &forward)?
+                }
+                CExpr::List(_) if list_arrangement::element(request).is_some() => {
+                    let element = list_arrangement::element(request).unwrap().clone();
+                    let node = self.list_request(site.clone(), request, &element)?;
+                    format!("{} input current request", node.unravel)
                 }
                 CExpr::List(_) => {
                     let fields = site.list_fields().ok_or_else(|| {
@@ -415,7 +426,7 @@ impl Compiler<'_, '_> {
         let body = format!("if fits request ({forward} {}) then Just (current, \\value -> fits request ({forward} value)) else\n{}", self.current_value(), indent(&body));
         self.declarations.push_str(&format!(
             "{unravel} :: {} -> {} -> {} -> {}\n{unravel} input current request =\n{}",
-            candidates::feed_type(&self.input).source(),
+            Ty::feed(&self.input).source(),
             self.input.source(),
             request.source(),
             optional(result).source(),
@@ -438,6 +449,11 @@ impl Compiler<'_, '_> {
             self.walker
                 .checked_call(site, fun, args, request, "undefined", &self.metadata())?;
         let Some(definition) = &call.definition else {
+            // `head : tail` keeps the list's shape, as a list literal does.
+            if let Some(element) = list_arrangement::element(request) {
+                let node = self.list_request(site.clone(), request, &element.clone())?;
+                return Ok(format!("{} input current request", node.unravel));
+            }
             let typed_site = Site {
                 ty: Some(call.output),
                 ..site.clone()
@@ -528,7 +544,7 @@ impl Compiler<'_, '_> {
                 } else {
                     format!("Just ({original})")
                 };
-                format!("{{ value = {original}, pinned = (\n{}\n) }}", indent(&pin))
+                records::feed(&original, &format!("(\n{}\n)", indent(&pin)))
             })
             .collect::<Vec<_>>();
         let requests = (0..children.len())

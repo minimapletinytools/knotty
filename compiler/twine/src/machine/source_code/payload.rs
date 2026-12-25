@@ -20,22 +20,14 @@ pub(super) fn global(g: &Global, work: &mut u64, limits: &Limits) -> Option<()> 
         Global::Default(class, method) => {
             charge(work, class.len().checked_add(method.len())?, limits)?;
         }
-        Global::Structural(class, shape) => {
-            charge(work, class.len(), limits)?;
-            if let knot_core::StructuralShape::Record(fields) = shape {
-                charge(work, fields.len(), limits)?;
-                for field in fields {
-                    charge(work, field.len(), limits)?;
-                }
-            }
-        }
+        Global::Structural(class, _) => charge(work, class.len(), limits)?,
     }
     Some(())
 }
 fn field(f: &Field, work: &mut u64, limits: &Limits) -> Option<()> {
     charge(work, 1, limits)?;
     match f {
-        Field::Named(s) | Field::Super(s) => charge(work, s.len(), limits)?,
+        Field::Super(s) => charge(work, s.len(), limits)?,
         Field::Method(a, b) => charge(work, a.len().checked_add(b.len())?, limits)?,
         Field::Index(_) => {}
     }
@@ -57,11 +49,6 @@ fn pattern(p: &Pattern, depth: usize, work: &mut u64, limits: &Limits) -> Option
         Pattern::Tuple(ps) => {
             for p in ps {
                 pattern(p, depth + 1, work, limits)?;
-            }
-        }
-        Pattern::Record(fields) => {
-            for (n, _) in fields {
-                charge(work, n.len().checked_add(1)?, limits)?;
             }
         }
         Pattern::Lit(lit) => charge(work, literal_bytes(lit), limits)?,
@@ -96,11 +83,6 @@ pub(super) fn kind(k: &Kind, work: &mut u64, limits: &Limits) -> Option<()> {
         Kind::Case(_, arms) => {
             for (p, _) in arms {
                 pattern(p, 0, work, limits)?;
-            }
-        }
-        Kind::Record(fields) | Kind::RecordUpdate(_, fields) => {
-            for (n, _) in fields {
-                charge(work, n.len().checked_add(1)?, limits)?;
             }
         }
         Kind::Select(_, f) => field(f, work, limits)?,

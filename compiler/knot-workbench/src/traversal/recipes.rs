@@ -4,7 +4,7 @@
 use super::*;
 use knot_syntax::Span;
 mod text;
-use text::Text;
+pub(super) use text::Text;
 pub(super) type Locations = BTreeMap<(u32, u32), Vec<((u32, u32), Span)>>;
 pub(super) struct Construction {
     pub patches: Vec<LiteralPatch>,
@@ -109,6 +109,19 @@ impl Recipe {
         ))
     }
 }
+/// One rewrite of a whole expression that `finish_recipes` composes.
+enum Work {
+    Recipe(PendingRecipe),
+    Arrangement(list_arrangement::Pending),
+}
+impl Work {
+    fn span(&self) -> Span {
+        match self {
+            Self::Recipe(pending) => pending.recipe.root.expr.span,
+            Self::Arrangement(pending) => pending.span(),
+        }
+    }
+}
 #[derive(Clone)]
 pub(super) struct PendingRecipe {
     recipe: Arc<Recipe>,
@@ -163,11 +176,59 @@ impl Walker<'_> {
     pub(super) fn finish_recipes(&self) -> Result<Construction, EditError> {
         let mut patches = self.patches.clone();
         let mut locations = self.patch_locations.clone();
-        let mut recipes = self.recipes.values().cloned().collect::<Vec<_>>();
-        recipes.sort_by_key(|r| r.recipe.root.expr.span.end - r.recipe.root.expr.span.start);
+        let arrangements = self.pending_arrangements();
+        if arrangements.iter().any(|a| {
+            let span = a.span();
+            self.recipes.contains_key(&(span.start, span.end))
+        }) {
+            return Err(EditError::ConflictingRequests);
+        }
+        // Inner expressions first: a rebuilt literal becomes a patch that the
+        // construction around it keeps.
+        let mut work = self
+            .recipes
+            .values()
+            .cloned()
+            .map(Work::Recipe)
+            .chain(arrangements.into_iter().map(Work::Arrangement))
+            .collect::<Vec<_>>();
+        work.sort_by_key(|w| {
+            let span = w.span();
+            span.end - span.start
+        });
         let source = &self.snapshot.sources()[self.snapshot.entry_path()];
         let module = &self.snapshot.graph.entry().program.canonical;
-        for pending in recipes {
+        for pending in work {
+            let pending = match pending {
+                Work::Recipe(pending) => pending,
+                Work::Arrangement(arrangement) => {
+                    let span = arrangement.span();
+                    let key = (span.start, span.end);
+                    if patches.contains_key(&key) {
+                        return Err(EditError::ConflictingRequests);
+                    }
+                    let mut value = arrangement.render(
+                        source,
+                        &patches,
+                        &locations,
+                        self.probes.limits.source_bytes,
+                    )?;
+                    value
+                        .locations
+                        .push((key, Span::new(0, value.text.len() as u32)));
+                    locations.insert(key, value.locations);
+                    patches.retain(|&(a, b), _| !(span.start <= a && b <= span.end));
+                    patches.insert(
+                        key,
+                        LiteralPatch {
+                            span,
+                            before: source[span.start as usize..span.end as usize].to_owned(),
+                            replacement: value.text,
+                        },
+                    );
+                    continue;
+                }
+            };
             let span = pending.recipe.root.expr.span;
             if patches.keys().any(|&(a, b)| {
                 a < span.end

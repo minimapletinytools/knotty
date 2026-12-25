@@ -174,15 +174,8 @@ fn closed(
                 })
         }
         Kind::Tuple(items) => all_closed(program, hosts, items.iter().copied(), bound, nodes),
-        Kind::Record(fields) => {
-            all_closed(program, hosts, fields.iter().map(|(_, e)| *e), bound, nodes)
-        }
         Kind::Dict(fields) => {
             all_closed(program, hosts, fields.iter().map(|(_, e)| *e), bound, nodes)
-        }
-        Kind::RecordUpdate(record, fields) => {
-            closed(program, hosts, *record, bound, nodes)
-                && all_closed(program, hosts, fields.iter().map(|(_, e)| *e), bound, nodes)
         }
         Kind::Select(record, _) => closed(program, hosts, *record, bound, nodes),
     };
@@ -212,6 +205,5 @@ pub(super) fn bind(pattern: &Pattern, bound: &mut Vec<LocalId>) {
         Pattern::Ctor(_, patterns) | Pattern::Tuple(patterns) => {
             patterns.iter().for_each(|p| bind(p, bound))
         }
-        Pattern::Record(fields) => bound.extend(fields.iter().map(|(_, local)| *local)),
     }
 }

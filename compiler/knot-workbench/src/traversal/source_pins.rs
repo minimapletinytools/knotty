@@ -190,6 +190,10 @@ impl Walker<'_> {
                     pending.push((site.child(a), bound.clone()));
                     pending.push((site.child(b), bound));
                 }
+                CExpr::Section(_, r, e) => {
+                    reference(r)?;
+                    pending.push((site.child(e), bound));
+                }
                 CExpr::Negate(e) => {
                     reference(&Ref::Builtin("negate".into()))?;
                     pending.push((site.child(e), bound));
@@ -253,7 +257,8 @@ impl Walker<'_> {
                         pending.push((site.child(e), bound.clone()));
                     }
                 }
-                CExpr::Record(fs) => {
+                CExpr::Record(r, fs) => {
+                    reference(r)?;
                     for (_, e) in fs {
                         pending.push((site.child(e), bound.clone()));
                     }

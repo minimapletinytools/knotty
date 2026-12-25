@@ -1,6 +1,6 @@
-module Drawing exposing (..)
-import KnottyDrawings exposing (..)
-import Types exposing (..)
+module Drawing where
+import KnottyDrawings
+import Types
 program = svg 500 420
     (editableShapes
         (map (\x -> circle x 50 15 |> set_fill tomato) [50]

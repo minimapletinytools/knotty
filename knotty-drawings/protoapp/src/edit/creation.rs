@@ -68,7 +68,7 @@ impl ShapeGeometry {
             .map(|(name, value)| format!("{name} = Just ({})", FieldValue::Float(*value).source()))
             .collect::<Vec<_>>()
             .join(", ");
-        Ok(format!("Constrictions.ShapeNodeRequest Constrictions.anyCommon (Constrictions.Request{constructor} (let c = Constrictions.any{constructor} in {{ c | {fields} }}))"))
+        Ok(format!("Constrictions.ShapeNodeRequest Constrictions.anyCommon (Constrictions.Request{constructor} Constrictions.any{constructor} {{ {fields} }})"))
     }
 }
 
@@ -139,11 +139,11 @@ impl Editor {
                 ));
             }
             let frames = geometry::frames(render, &key)?;
-            let mut container = container_request(parent, &format!("tail{count}"))?;
+            let mut container = container_request(parent, &format!("Positional tail{count}"))?;
             for (depth, index) in key.iter().enumerate().rev() {
                 container = container_request(
                     &frames[depth],
-                    &format!("Constrictions.slot {index} (Constrictions.ContainerNodeRequest ({container}))"),
+                    &format!("Positional (Constrictions.slot {index} (Constrictions.ContainerNodeRequest ({container})))"),
                 )?;
             }
             let request = Request {
@@ -204,7 +204,7 @@ fn container_request(node: &Value, children: &str) -> Result<String, String> {
     let mut fields = vec![
         format!("children = ({children})"),
         format!(
-            "common = (let c = Constrictions.anyCommon in {{ c | transform = Just ({transform}) }})"
+            "common = Constrictions.anyCommon {{ transform = Just ({transform}) }}"
         ),
     ];
     if node["kind"] == "svg" {
@@ -218,12 +218,12 @@ fn container_request(node: &Value, children: &str) -> Result<String, String> {
             })
             .collect::<Result<Vec<_>, String>>()?;
         fields.push(format!(
-            "kind = Constrictions.ViewportKind (let v = Constrictions.anyViewport in {{ v | {} }})",
+            "kind = Constrictions.ViewportKind Constrictions.anyViewport {{ {} }}",
             viewport.join(", ")
         ));
     }
     Ok(format!(
-        "let c = Constrictions.anyContainer in {{ c | {} }}",
+        "Constrictions.anyContainer {{ {} }}",
         fields.join(", ")
     ))
 }

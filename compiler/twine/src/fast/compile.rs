@@ -43,7 +43,7 @@ pub(super) struct State {
     pub global_code: Vec<Option<(NodeId, u32)>>,
     ctor_index: HashMap<GlobalName, u32>,
     field_index: BTreeMap<Field, u32>,
-    layout_index: HashMap<(bool, Vec<u32>), u32>,
+    layout_index: HashMap<Vec<u32>, u32>,
     scopes: Vec<Scope>,
     /// `OPEN` or `CLOSED` for each expression that `analyse` has visited.
     closed: Vec<u8>,
@@ -127,24 +127,14 @@ impl Session {
         index
     }
     /// Return the layout that holds `fields`, which must be sorted.
-    fn layout(&mut self, dictionary: bool, fields: &[&Field]) -> u32 {
+    fn layout(&mut self, fields: &[&Field]) -> u32 {
         let ids: Vec<u32> = fields.iter().map(|f| self.field(f)).collect();
-        if let Some(index) = self.compiler.layout_index.get(&(dictionary, ids.clone())) {
+        if let Some(index) = self.compiler.layout_index.get(&ids) {
             return *index;
         }
         let index = self.code.layouts.len() as u32;
-        self.code.layouts.push(Layout {
-            fields: ids.clone(),
-            names: fields
-                .iter()
-                .filter_map(|f| match f {
-                    Field::Named(name) if !dictionary => Some(name.clone()),
-                    _ => None,
-                })
-                .collect(),
-            dictionary,
-        });
-        self.compiler.layout_index.insert((dictionary, ids), index);
+        self.code.layouts.push(Layout { fields: ids.clone() });
+        self.compiler.layout_index.insert(ids, index);
         index
     }
     fn kind(&self, e: ExprId) -> &Kind {
@@ -288,11 +278,6 @@ impl Session {
             }
             Pattern::Ctor(_, inner) | Pattern::Tuple(inner) => {
                 inner.iter().for_each(|p| self.bind_levels(p, level))
-            }
-            Pattern::Record(fields) => {
-                for (_, local) in fields {
-                    self.bind_level(*local, level);
-                }
             }
         }
     }
@@ -848,30 +833,7 @@ impl Session {
                 let (args, len) = self.delayed_list(items.iter().copied());
                 self.push(Node::Tuple { args, len }, e)
             }
-            Kind::Record(fields) => {
-                let mut fields: Vec<(Field, ExprId)> = fields
-                    .iter()
-                    .map(|(name, e)| (Field::Named(name.clone()), *e))
-                    .collect();
-                self.record(false, &mut fields, e)
-            }
-            Kind::Dict(fields) => self.record(true, &mut fields.clone(), e),
-            Kind::RecordUpdate(base, fields) => {
-                let base = self.compile(*base);
-                let compiled: Vec<(u32, NodeId)> = fields
-                    .iter()
-                    .map(|(name, e)| {
-                        (
-                            self.field(&Field::Named(name.clone())),
-                            self.compile_delayed(*e),
-                        )
-                    })
-                    .collect();
-                let updates = self.code.updates.len() as u32;
-                let len = compiled.len() as u32;
-                self.code.updates.extend(compiled);
-                self.push(Node::RecordUpdate { base, updates, len }, e)
-            }
+            Kind::Dict(fields) => self.dictionary(&mut fields.clone(), e),
             Kind::Select(base, field) => {
                 if let Field::Index(index) = field {
                     let base = self.compile(*base);
@@ -897,18 +859,18 @@ impl Session {
             }
         }
     }
-    /// Compile a record or dictionary. A later duplicate of a field replaces
-    /// an earlier one, as inserting into a map does.
-    fn record(&mut self, dictionary: bool, fields: &mut Vec<(Field, ExprId)>, e: ExprId) -> NodeId {
+    /// Compile a dictionary. A later duplicate of a field replaces an earlier
+    /// one, as inserting into a map does.
+    fn dictionary(&mut self, fields: &mut Vec<(Field, ExprId)>, e: ExprId) -> NodeId {
         fields.reverse();
         fields.sort_by(|a, b| a.0.cmp(&b.0));
         fields.dedup_by(|later, first| later.0 == first.0);
         let layout = {
             let names: Vec<&Field> = fields.iter().map(|(field, _)| field).collect();
-            self.layout(dictionary, &names)
+            self.layout(&names)
         };
         let (args, _) = self.delayed_list(fields.iter().map(|(_, e)| *e));
-        self.push(Node::Record { layout, args }, e)
+        self.push(Node::Dict { layout, args }, e)
     }
     fn pattern(&mut self, pattern: &Pattern) -> PatId {
         let pat = match pattern {
@@ -937,18 +899,6 @@ impl Session {
                 self.code.pat_lists.extend(inner);
                 Pat::Tuple { args, len }
             }
-            Pattern::Record(fields) => {
-                let compiled: Vec<(u32, u32)> = fields
-                    .iter()
-                    .map(|(name, local)| {
-                        (self.field(&Field::Named(name.clone())), self.bind(*local))
-                    })
-                    .collect();
-                let start = self.code.pat_fields.len() as u32;
-                let len = compiled.len() as u32;
-                self.code.pat_fields.extend(compiled);
-                Pat::Record { fields: start, len }
-            }
         };
         self.code.pats.push(pat);
         self.code.pats.len() as PatId - 1
@@ -975,6 +925,5 @@ fn bind_pattern(pattern: &Pattern, bound: &mut Vec<LocalId>) {
         Pattern::Ctor(_, patterns) | Pattern::Tuple(patterns) => {
             patterns.iter().for_each(|p| bind_pattern(p, bound))
         }
-        Pattern::Record(fields) => bound.extend(fields.iter().map(|(_, local)| *local)),
     }
 }

@@ -40,6 +40,7 @@ pub mod predicate;
 pub mod prelude;
 pub mod print;
 pub mod program;
+pub mod record;
 pub mod sig;
 pub mod solve;
 pub mod ty;

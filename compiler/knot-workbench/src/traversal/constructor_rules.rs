@@ -79,7 +79,7 @@ impl Walker<'_> {
         // types. Filter only forward-specialization mismatches before dispatch.
         let feeds = args
             .iter()
-            .map(|a| candidates::feed_type(a.ty.as_ref().unwrap()).source())
+            .map(|a| Ty::feed(a.ty.as_ref().unwrap()).source())
             .collect::<Vec<_>>();
         let plain = args
             .iter()
@@ -213,17 +213,10 @@ fn valid_feed_shape(
         return false;
     };
     states.into_iter().all(|state| {
-        let Some(Structure::Record(fields, None)) = sub.head_normal(state) else {
-            return false;
-        };
-        let (Some(value), Some(pinned)) = (fields.get("value"), fields.get("pinned")) else {
-            return false;
-        };
-        if fields.len() != 2 {
-            return false;
-        }
-        let expected = sub.fresh_bound(Structure::App(Ref::Builtin("Maybe".into()), vec![*value]));
-        knot_checker::predicate::same(sub, *pinned, expected)
+        matches!(
+            sub.head_normal(state),
+            Some(Structure::App(head, _)) if head == Ref::Builtin("Feed".into())
+        )
     })
 }
 
@@ -250,7 +243,7 @@ impl Walker<'_> {
             .find(|p| p.canonical.name == constructor.module)
             .and_then(|p| {
                 p.canonical.decls.iter().find_map(|d| match &d.node {
-                    CDecl::TypeDecl(_, _, variants, _) => variants
+                    CDecl::TypeDecl(_, _, variants, _, _) => variants
                         .iter()
                         .find(|(name, _)| name == &constructor.name)
                         .map(|(_, fields)| fields.len()),

@@ -3,6 +3,7 @@
 //! type)` pairs actually have one — what a `HasInstance` obligation
 //! (`solve::PendingInstance`, once concrete) gets checked against.
 
+pub mod fieldwise;
 pub mod instance;
 pub mod table;
 

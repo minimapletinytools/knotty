@@ -1,71 +1,75 @@
-module Types exposing (..)
+module Types where
 
 -- Every shape carries its own complete style. Nothing is inherited from
 -- containers, so a value is never "unset": constructors start from SVG's
 -- initial values, and export may omit attributes that still equal them.
 
-type alias Id = String
+type Id = String
 
 -- Colors ---------------------------------------------------------------------
 
 -- Red, green and blue channels, 0-255. Transparency lives in the fill and
 -- stroke opacities.
-type Color = Rgb Int Int Int deriving Eq
+data Color = Rgb Int Int Int deriving Eq
 
 -- A newly created value is black until something says otherwise.
 instance Default Color where
   default = Rgb 0 0 0
 
 -- One editable input schema for mapped drawings. growMap itself is generic.
-type alias CircleInput = { x : Float, y : Float, radius : Float, color : Color }
+data CircleInput = CircleInput { x :: Float, y :: Float, radius :: Float, color :: Color } deriving (Eq, Default)
 
-type Paint
+data Paint
     = NoPaint
     | Solid Color deriving Eq
 
 -- Style pieces ---------------------------------------------------------------
 
-type FillRule = NonZero | EvenOdd deriving Eq
-type LineCap = Butt | RoundCap | Square deriving Eq
-type LineJoin = Miter | RoundJoin | Bevel deriving Eq
-type TextAnchor = AnchorStart | AnchorMiddle | AnchorEnd deriving Eq
-type DominantBaseline = BaselineAlphabetic | BaselineMiddle | BaselineCentral | BaselineHanging deriving Eq
+data FillRule = NonZero | EvenOdd deriving Eq
+data LineCap = Butt | RoundCap | Square deriving Eq
+data LineJoin = Miter | RoundJoin | Bevel deriving Eq
+data TextAnchor = AnchorStart | AnchorMiddle | AnchorEnd deriving Eq
+data DominantBaseline = BaselineAlphabetic | BaselineMiddle | BaselineCentral | BaselineHanging deriving Eq
 
-type alias Fill =
-    { paint : Paint
-    , opacity : Float
-    , rule : FillRule
+data Fill = Fill
+    { paint :: Paint
+    , opacity :: Float
+    , rule :: FillRule
     }
+    deriving Eq
 
-type alias Stroke =
-    { paint : Paint
-    , width : Float
-    , opacity : Float
-    , cap : LineCap
-    , join : LineJoin
-    , miterLimit : Float
-    , dashes : List Float
-    , dashOffset : Float
+data Stroke = Stroke
+    { paint :: Paint
+    , width :: Float
+    , opacity :: Float
+    , cap :: LineCap
+    , join :: LineJoin
+    , miterLimit :: Float
+    , dashes :: List Float
+    , dashOffset :: Float
     }
+    deriving Eq
 
-type alias Font =
-    { family : String
-    , size : Float
-    , anchor : TextAnchor
-    , baseline : DominantBaseline
+data Font = Font
+    { family :: String
+    , size :: Float
+    , anchor :: TextAnchor
+    , baseline :: DominantBaseline
     }
+    deriving Eq
 
 -- Properties every node has, shapes and containers alike.
-type alias Common =
-    { id : Maybe Id
-    , transform : Transform
-    , opacity : Float
-    , visible : Bool
+data Common = Common
+    { id :: Maybe Id
+    , transform :: Transform
+    , opacity :: Float
+    , visible :: Bool
     }
+    deriving Eq
 
-type alias Transform = List TransformOp
+type Transform = List TransformOp
 
-type TransformOp
+data TransformOp
     = Translate Float Float
     | Scale Float Float
     | Rotate Float (Maybe (Float, Float))
@@ -74,106 +78,114 @@ type TransformOp
 
 -- Shapes: each carries only the style it uses ---------------------------------
 
-type alias Point = { x : Float, y : Float }
+data Point = Point { x :: Float, y :: Float } deriving (Eq, Default)
 
-type PathCommand
+data PathCommand
     = MoveTo Float Float
     | LineTo Float Float
     | CurveTo Float Float Float Float Float Float
     | ClosePath deriving Eq
 
-type alias Rect =
-    { x : Float
-    , y : Float
-    , width : Float
-    , height : Float
-    , rx : Float
-    , ry : Float
-    , fill : Fill
-    , stroke : Stroke
+data Rect = Rect
+    { x :: Float
+    , y :: Float
+    , width :: Float
+    , height :: Float
+    , rx :: Float
+    , ry :: Float
+    , fill :: Fill
+    , stroke :: Stroke
     }
+    deriving Eq
 
-type alias Circle =
-    { cx : Float
-    , cy : Float
-    , r : Float
-    , fill : Fill
-    , stroke : Stroke
+data Circle = Circle
+    { cx :: Float
+    , cy :: Float
+    , r :: Float
+    , fill :: Fill
+    , stroke :: Stroke
     }
+    deriving Eq
 
-type alias Ellipse =
-    { cx : Float
-    , cy : Float
-    , rx : Float
-    , ry : Float
-    , fill : Fill
-    , stroke : Stroke
+data Ellipse = Ellipse
+    { cx :: Float
+    , cy :: Float
+    , rx :: Float
+    , ry :: Float
+    , fill :: Fill
+    , stroke :: Stroke
     }
+    deriving Eq
 
 -- A line never fills, so it has no fill.
-type alias Line =
-    { x1 : Float
-    , y1 : Float
-    , x2 : Float
-    , y2 : Float
-    , stroke : Stroke
+data Line = Line
+    { x1 :: Float
+    , y1 :: Float
+    , x2 :: Float
+    , y2 :: Float
+    , stroke :: Stroke
     }
+    deriving Eq
 
 -- One type for open and closed point lists: exported as <polygon> when
 -- closed, <polyline> otherwise.
-type alias Polyline =
-    { points : List Point
-    , closed : Bool
-    , fill : Fill
-    , stroke : Stroke
+data Polyline = Polyline
+    { points :: List Point
+    , closed :: Bool
+    , fill :: Fill
+    , stroke :: Stroke
     }
+    deriving Eq
 
-type alias Path =
-    { commands : List PathCommand
-    , fill : Fill
-    , stroke : Stroke
+data Path = Path
+    { commands :: List PathCommand
+    , fill :: Fill
+    , stroke :: Stroke
     }
+    deriving Eq
 
-type alias Text =
-    { x : Float
-    , y : Float
-    , content : String
-    , font : Font
-    , fill : Fill
-    , stroke : Stroke
+data Text = Text
+    { x :: Float
+    , y :: Float
+    , content :: String
+    , font :: Font
+    , fill :: Fill
+    , stroke :: Stroke
     }
+    deriving Eq
 
-type Shape
-    = Rect Rect
-    | Circle Circle
-    | Ellipse Ellipse
-    | Line Line
-    | Polyline Polyline
-    | Path Path
-    | Text Text
+data Shape
+    = RectShape Rect
+    | CircleShape Circle
+    | EllipseShape Ellipse
+    | LineShape Line
+    | PolylineShape Polyline
+    | PathShape Path
+    | TextShape Text
 
 -- Containers -------------------------------------------------------------------
 
-type alias ViewBox = { minX : Float, minY : Float, width : Float, height : Float }
+data ViewBox = ViewBox { minX :: Float, minY :: Float, width :: Float, height :: Float } deriving Eq
 
-type alias Viewport =
-    { width : Float
-    , height : Float
-    , viewBox : Maybe ViewBox
+data Viewport = Viewport
+    { width :: Float
+    , height :: Float
+    , viewBox :: Maybe ViewBox
     }
+    deriving Eq
 
 -- One container type. Its kind decides which SVG element it becomes.
-type ContainerKind
+data ContainerKind
     = Group              -- <g>
-    | Viewport Viewport  -- <svg> deriving Eq
+    | ViewportContainer Viewport  -- <svg> deriving Eq
 
-type alias Container =
-    { kind : ContainerKind
-    , common : Common
-    , children : List Node
+data Container = Container
+    { kind :: ContainerKind
+    , common :: Common
+    , children :: List Node
     }
 
-type Node
+data Node
     = ShapeNode Common Shape
     | ContainerNode Container
 
@@ -184,11 +196,11 @@ black :: Color
 black = Rgb 0 0 0
 
 defaultFill :: Fill
-defaultFill = { paint = Solid black, opacity = 1, rule = NonZero }
+defaultFill = Fill { paint = Solid black, opacity = 1, rule = NonZero }
 
 defaultStroke :: Stroke
 defaultStroke =
-    { paint = NoPaint
+    Stroke { paint = NoPaint
     , width = 1
     , opacity = 1
     , cap = Butt
@@ -200,14 +212,14 @@ defaultStroke =
 
 defaultFont :: Font
 defaultFont =
-    { family = "sans-serif"
+    Font { family = "sans-serif"
     , size = 16
     , anchor = AnchorStart
     , baseline = BaselineAlphabetic
     }
 
 defaultCommon :: Common
-defaultCommon = { id = Nothing, transform = [], opacity = 1, visible = True }
+defaultCommon = Common { id = Nothing, transform = [], opacity = 1, visible = True }
 
 defaultViewport :: Viewport
-defaultViewport = { width = 300, height = 150, viewBox = Nothing }
+defaultViewport = Viewport { width = 300, height = 150, viewBox = Nothing }

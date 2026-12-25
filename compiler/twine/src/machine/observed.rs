@@ -115,18 +115,6 @@ impl Session {
                         key.size(fields.len())?;
                         fields
                     }
-                    Value::Record(fields) => {
-                        if fields.len() > remaining.saturating_sub(pending.len()) {
-                            return None;
-                        }
-                        key.put(&[7])?;
-                        key.size(fields.len())?;
-                        for name in fields.keys() {
-                            key.text(name)?;
-                        }
-                        pending.extend(fields.values().rev().copied());
-                        return Some(());
-                    }
                     _ => return None,
                 };
                 if children.len() > remaining.saturating_sub(pending.len()) {

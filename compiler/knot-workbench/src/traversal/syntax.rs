@@ -235,6 +235,10 @@ fn render_inner(
         CExpr::Unit => "()".into(),
         CExpr::App(f, a) => format!("({} {})", child(f)?, child(a)?),
         CExpr::BinOp(r, a, b) => format!("({} {} {})", named(r)?, child(a)?, child(b)?),
+        CExpr::Section(SectionSide::Left, r, a) => format!("({} {})", named(r)?, child(a)?),
+        CExpr::Section(SectionSide::Right, r, a) => {
+            format!("(Prelude.flip {} {})", named(r)?, child(a)?)
+        }
         CExpr::Negate(a) => format!("(Prelude.negate {})", child(a)?),
         CExpr::Annotated(_, e) => child(e)?,
         CExpr::Tuple(es) => format!(
@@ -251,30 +255,21 @@ fn render_inner(
                 .collect::<Result<Vec<_>, _>>()?
                 .join(", ")
         ),
-        CExpr::Record(fs) => format!(
-            "{{ {} }}",
+        CExpr::Record(constructor, fs) => {
+            let fields = fs
+                .iter()
+                .map(|(n, e)| Ok((n.as_str(), child(e)?)))
+                .collect::<Result<Vec<_>, EditError>>()?;
+            format!("({})", records::construction(&named(constructor)?, &fields))
+        }
+        CExpr::RecordUpdate(b, fs) => format!(
+            "(({}) {{ {} }})",
+            child(b)?,
             fs.iter()
                 .map(|(n, e)| Ok(format!("{n} = {}", child(e)?)))
                 .collect::<Result<Vec<_>, EditError>>()?
                 .join(", ")
         ),
-        CExpr::RecordUpdate(b, fs) => {
-            let base = child(b)?;
-            let fields = fs
-                .iter()
-                .map(|(n, e)| Ok(format!("{n} = {}", child(e)?)))
-                .collect::<Result<Vec<_>, EditError>>()?
-                .join(", ");
-            let mut n = 0;
-            let name = loop {
-                let name = format!("twineRecord{n}");
-                if !base.contains(&name) && !fields.contains(&name) {
-                    break name;
-                }
-                n += 1;
-            };
-            format!("((\\{name} -> {{ {name} | {fields} }}) {base})")
-        }
         CExpr::FieldAccess(b, n) => format!("({}).{n}", child(b)?),
         CExpr::If(c, t, f) => format!("(if {} then {} else {})", child(c)?, child(t)?, child(f)?),
         CExpr::Lambda(ps, b) => {
@@ -387,7 +382,7 @@ pub(super) fn bind_names(p: &CPattern, names: &mut BTreeSet<String>) {
             bind_names(&a.node, names);
             bind_names(&b.node, names);
         }
-        CPattern::Record(ns) => names.extend(ns.iter().cloned()),
+        CPattern::Record(_, ns) => names.extend(ns.iter().cloned()),
         _ => {}
     }
 }
@@ -418,7 +413,11 @@ pub(super) fn pattern(p: &CPattern, module: &[String]) -> String {
         ),
         CPattern::Nil => "[]".into(),
         CPattern::Unit => "()".into(),
-        CPattern::Record(ns) => format!("{{ {} }}", ns.join(", ")),
-        CPattern::As(p, n) => format!("({} as {n})", pattern(&p.node, module)),
+        CPattern::Record(r, ns) => format!(
+            "({} {{ {} }})",
+            global_source(&reference(r, module)),
+            ns.join(", ")
+        ),
+        CPattern::As(p, n) => format!("{n}@({})", pattern(&p.node, module)),
     }
 }

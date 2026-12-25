@@ -46,7 +46,7 @@ pub(super) fn keeps_interface(old: Revision<'_>, new: Revision<'_>) -> bool {
     }
     let (old_module, new_module) = (&old_entry.canonical, &new_entry.canonical);
     if old_module.name != new_module.name
-        || old_module.exposing != new_module.exposing
+        || old_module.exports != new_module.exports
         || old_module.imports != new_module.imports
         || old_module.decls.len() != new_module.decls.len()
     {
@@ -111,10 +111,10 @@ fn text(source: &str, start: u32, end: u32) -> Option<&str> {
 mod tests {
     use super::*;
 
-    const ORIGINAL: &str = "module Main exposing (..)
+    const ORIGINAL: &str = "module Main where
 
 -- sizes
-type Size = Small | Large Int
+data Size = Small | Large Int
 
 @cleat(\"width\")
 width :: Float

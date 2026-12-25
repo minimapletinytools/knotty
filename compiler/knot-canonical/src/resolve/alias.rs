@@ -1,4 +1,4 @@
-//! Type alias expansion: a `type alias` has no identity of its own — it's
+//! Type alias expansion: a `type` has no identity of its own — it's
 //! purely a name for another type — so every reference to one is replaced
 //! with what it actually stands for. Runs as a whole-module post-pass,
 //! after ordinary name resolution (`resolve::decl`'s own `.map()` over every
@@ -8,11 +8,11 @@
 //! both share the same namespace, see `env::Env::resolve_type`) and
 //! substitute accordingly. It never needs to re-resolve a name itself.
 //!
-//! **Cycles are a hard error, unlike a recursive ADT.** `type List a = Cons
+//! **Cycles are a hard error, unlike a recursive ADT.** `data List a = Cons
 //! a (List a) | Nil` is fine — a constructor is a real level of indirection
 //! (a boxed/tagged value), so the recursion terminates at runtime, one
 //! constructor application at a time. An alias is pure substitution with no
-//! such indirection: `type alias Bad = Bad` (or a longer mutual cycle
+//! such indirection: `type Bad = Bad` (or a longer mutual cycle
 //! through several aliases) has no finite expansion at all, so it's
 //! detected and reported rather than expanded into an infinite loop.
 //!
@@ -104,7 +104,7 @@ fn expand_with_imports(
 }
 
 /// Imported interfaces contain fully expanded bodies. Seed the same expansion
-/// table used for local aliases, so e.g. ImportedRowAlias LocalRecordAlias works.
+/// table used for local aliases, so an imported alias can take a local one as its argument.
 pub fn expand_module_aliases(
     decls: &mut [Spanned<CDecl>],
     imports: &[knot_syntax::ast::decl::Import],
@@ -161,11 +161,6 @@ fn collect_alias_refs(ty: &CType, defs: &HashMap<String, AliasDef>, out: &mut Ve
         }
         CType::Tuple(ts) => {
             for t in ts {
-                collect_alias_refs(t, defs, out);
-            }
-        }
-        CType::Record(fields, _) => {
-            for (_, t) in fields {
                 collect_alias_refs(t, defs, out);
             }
         }
@@ -239,37 +234,28 @@ fn topo_order(
 
 /// Replaces every `CType::Var` named in `mapping` — an alias's own body,
 /// substituting its declared parameters for the real type arguments at one
-/// particular use site. Plain structural recursion otherwise, except for a
-/// record's own row-extension slot (see `substitute_record_ext`) — that one
-/// isn't an ordinary `CType` position, since `CType::Record`'s extension is
-/// just a variable *name*, not a nested `CType`, so substituting a concrete
-/// type into it (`type alias Selectable a = { a | isSelected : Bool }`
-/// applied to `Selectable Foo`) needs its own merge logic instead of the
-/// plain `CType::Var` case above.
+/// particular use site. Plain structural recursion otherwise.
 fn substitute_vars(
     ty: &CType,
     mapping: &HashMap<String, CType>,
-    alias_name: &str,
-    errors: &mut Vec<CanonError>,
-    span: Span,
 ) -> CType {
     match ty {
         CType::Var(v) => mapping.get(v).cloned().unwrap_or_else(|| ty.clone()),
         // `f a` where `f` is itself one of the alias's own declared
-        // parameters (e.g. `type alias Wrapper f a = { value : f a }`,
+        // parameters (e.g. `type Wrapper f a = (f a, Int)`,
         // used at `Wrapper List Int`) needs `f`'s own substitution merged
         // *into* a real application, not just swapped in as a new head
         // name -- `f -> List` then `f a` must become `List Int`, appending
         // `a`'s own substituted argument onto whatever `List` already had
         // (empty here, but not necessarily for a partially-applied head).
         // Substituting in anything else concrete for a constructor-variable
-        // position (`Fn`/`Tuple`/`Record`/`Unit`) isn't meaningful -- left
+        // position (`Fn`/`Tuple`/`Unit`) isn't meaningful -- left
         // as a best-effort no-op on the head, same philosophy as the rest
         // of this function's own fallback behavior.
         CType::VarApp(v, args) => {
             let sub_args: Vec<CType> = args
                 .iter()
-                .map(|a| substitute_vars(a, mapping, alias_name, errors, span))
+                .map(|a| substitute_vars(a, mapping))
                 .collect();
             match mapping.get(v) {
                 Some(CType::Var(name)) => CType::VarApp(name.clone(), sub_args),
@@ -284,94 +270,19 @@ fn substitute_vars(
         CType::Named(r, args) => CType::Named(
             r.clone(),
             args.iter()
-                .map(|a| substitute_vars(a, mapping, alias_name, errors, span))
+                .map(|a| substitute_vars(a, mapping))
                 .collect(),
         ),
         CType::Fn(a, b) => CType::Fn(
-            Box::new(substitute_vars(a, mapping, alias_name, errors, span)),
-            Box::new(substitute_vars(b, mapping, alias_name, errors, span)),
+            Box::new(substitute_vars(a, mapping)),
+            Box::new(substitute_vars(b, mapping)),
         ),
         CType::Tuple(ts) => CType::Tuple(
             ts.iter()
-                .map(|t| substitute_vars(t, mapping, alias_name, errors, span))
+                .map(|t| substitute_vars(t, mapping))
                 .collect(),
         ),
-        CType::Record(fields, ext) => {
-            let own_fields: Vec<(String, CType)> = fields
-                .iter()
-                .map(|(n, t)| {
-                    (
-                        n.clone(),
-                        substitute_vars(t, mapping, alias_name, errors, span),
-                    )
-                })
-                .collect();
-            substitute_record_ext(own_fields, ext, mapping, alias_name, errors, span)
-        }
         CType::Unit => CType::Unit,
-    }
-}
-
-/// Resolves a record's own row-extension slot once its declared fields
-/// (`own_fields`) are already substituted. `ext` is just a variable name —
-/// three things can happen once it's looked up in `mapping`:
-/// - not one of the alias's own parameters (or no extension at all): left
-///   untouched, exactly as before this fix existed.
-/// - substituted with another still-free variable (`CType::Var`): the
-///   extension is still genuinely open, just renamed to that variable —
-///   e.g. a wrapping alias forwarding its own parameter along.
-/// - substituted with a concrete record (`CType::Record`): the extension
-///   is resolved *now* — merge that record's own fields in and adopt its
-///   own extension (closed if it had none), so e.g. `Selectable Foo`
-///   becomes the closed `{ name : String, isSelected : Bool }` rather than
-///   staying dangling on the unsubstituted `a`. A field declared by both
-///   sides is a `RecordExtensionFieldConflict`, not silently overwritten.
-/// - substituted with anything else (a nominal type, tuple, function, unit
-///   — none of which are record-shaped): `RecordExtensionNotARecord`, and
-///   the extension is left as-is (best-effort recovery, matching this
-///   file's other error-then-proceed cases) since there's no sound record
-///   to produce instead.
-fn substitute_record_ext(
-    own_fields: Vec<(String, CType)>,
-    ext: &Option<String>,
-    mapping: &HashMap<String, CType>,
-    alias_name: &str,
-    errors: &mut Vec<CanonError>,
-    span: Span,
-) -> CType {
-    let Some(name) = ext else {
-        return CType::Record(own_fields, None);
-    };
-    match mapping.get(name) {
-        None => CType::Record(own_fields, Some(name.clone())),
-        Some(CType::Var(other)) => CType::Record(own_fields, Some(other.clone())),
-        Some(CType::Record(other_fields, other_ext)) => {
-            let mut merged = own_fields;
-            for (field_name, field_ty) in other_fields {
-                if merged.iter().any(|(n, _)| n == field_name) {
-                    errors.push(CanonError::new(
-                        CanonErrorKind::RecordExtensionFieldConflict {
-                            alias: alias_name.to_string(),
-                            field: field_name.clone(),
-                        },
-                        span,
-                    ));
-                } else {
-                    merged.push((field_name.clone(), field_ty.clone()));
-                }
-            }
-            CType::Record(merged, other_ext.clone())
-        }
-        Some(_) => {
-            errors.push(CanonError::new(
-                CanonErrorKind::RecordExtensionNotARecord {
-                    alias: alias_name.to_string(),
-                    param: name.clone(),
-                },
-                span,
-            ));
-            CType::Record(own_fields, Some(name.clone()))
-        }
     }
 }
 
@@ -413,7 +324,7 @@ fn substitute(
             }
             let mapping: HashMap<String, CType> =
                 def.params.iter().cloned().zip(sub_args).collect();
-            substitute_vars(&def.body, &mapping, &name, errors, span)
+            substitute_vars(&def.body, &mapping)
         }
         CType::Named(r, args) => CType::Named(
             r.clone(),
@@ -437,13 +348,6 @@ fn substitute(
                 .map(|t| substitute(t, expanded, errors, span))
                 .collect(),
         ),
-        CType::Record(fields, ext) => CType::Record(
-            fields
-                .iter()
-                .map(|(n, t)| (n.clone(), substitute(t, expanded, errors, span)))
-                .collect(),
-            ext.clone(),
-        ),
     }
 }
 
@@ -456,7 +360,7 @@ fn rewrite_decl(
     match decl {
         CDecl::Fn(fndef) => rewrite_fndef(fndef, expanded, errors),
         CDecl::TypeAlias(_, _, ty) => *ty = substitute(ty, expanded, errors, span),
-        CDecl::TypeDecl(_, _, variants, _) => {
+        CDecl::TypeDecl(_, _, variants, _, _) => {
             for (_, arg_types) in variants.iter_mut() {
                 for t in arg_types.iter_mut() {
                     *t = substitute(t, expanded, errors, span);
@@ -525,7 +429,7 @@ mod tests {
 
     #[test]
     fn a_non_parametric_alias_expands_to_its_own_body() {
-        let cs = decls("type alias IntPair = (Int, Int)\nswap :: IntPair -> IntPair\nswap p = p\n");
+        let cs = decls("type IntPair = (Int, Int)\nswap :: IntPair -> IntPair\nswap p = p\n");
         let ty = fn_sig_ty(&cs, "swap");
         match ty {
             CType::Fn(a, b) => {
@@ -538,7 +442,7 @@ mod tests {
 
     #[test]
     fn a_parametric_alias_substitutes_its_own_argument() {
-        let cs = decls("type alias Pair a = (a, a)\nfirst :: Pair Int -> Int\nfirst p = 1\n");
+        let cs = decls("type Pair a = (a, a)\nfirst :: Pair Int -> Int\nfirst p = 1\n");
         let ty = fn_sig_ty(&cs, "first");
         match ty {
             CType::Fn(a, _) => match *a {
@@ -565,7 +469,7 @@ mod tests {
         // Int`, not a dangling `VarApp("List", [Int])` -- see
         // substitute_vars's own VarApp arm doc comment.
         let cs = decls(
-            "type alias Wrapper f a = f a\nuseWrapper :: Wrapper List Int -> Int\nuseWrapper w = 0\n",
+            "type Wrapper f a = f a\nuseWrapper :: Wrapper List Int -> Int\nuseWrapper w = 0\n",
         );
         let ty = fn_sig_ty(&cs, "useWrapper");
         match ty {
@@ -582,7 +486,7 @@ mod tests {
 
     #[test]
     fn an_alias_referencing_another_alias_is_fully_expanded() {
-        let cs = decls("type alias B = Int\ntype alias A = B\nuseA :: A -> A\nuseA x = x\n");
+        let cs = decls("type B = Int\ntype A = B\nuseA :: A -> A\nuseA x = x\n");
         let ty = fn_sig_ty(&cs, "useA");
         match ty {
             CType::Fn(a, b) => {
@@ -595,7 +499,7 @@ mod tests {
 
     #[test]
     fn a_self_referential_alias_is_a_cyclic_error() {
-        let mut state = knot_syntax::ParseState::new("type alias Bad = Bad\n");
+        let mut state = knot_syntax::ParseState::new("type Bad = Bad\n");
         let raw = state.parse_decls().unwrap();
         let (_cdecls, errors) = resolve_decls(&raw);
         assert!(errors
@@ -606,7 +510,7 @@ mod tests {
     #[test]
     fn a_mutually_cyclic_alias_pair_is_reported_without_hanging() {
         let mut state =
-            knot_syntax::ParseState::new("type alias A = { x : B }\ntype alias B = { y : A }\n");
+            knot_syntax::ParseState::new("type A = (Int, B)\ntype B = (A, Int)\n");
         let raw = state.parse_decls().unwrap();
         let (_cdecls, errors) = resolve_decls(&raw);
         let cyclic: Vec<&str> = errors
@@ -622,7 +526,7 @@ mod tests {
     #[test]
     fn an_alias_used_with_too_few_arguments_is_an_arity_mismatch() {
         let mut state = knot_syntax::ParseState::new(
-            "type alias Pair a = (a, a)\nbad :: Pair -> Int\nbad p = 1\n",
+            "type Pair a = (a, a)\nbad :: Pair -> Int\nbad p = 1\n",
         );
         let raw = state.parse_decls().unwrap();
         let (_cdecls, errors) = resolve_decls(&raw);
@@ -635,106 +539,38 @@ mod tests {
 
     #[test]
     fn an_adts_own_variant_field_type_expands_an_alias_too() {
-        let cs = decls("type alias Point = { x : Float, y : Float }\ntype Shape = Circle Point\n");
+        let cs = decls("type Point = (Float, Float)\ndata Shape = Circle Point\n");
         let variant_ty = cs
             .iter()
             .find_map(|d| match &d.node {
-                CDecl::TypeDecl(name, _, variants, _) if name == "Shape" => {
+                CDecl::TypeDecl(name, _, variants, _, _) if name == "Shape" => {
                     Some(variants[0].1[0].clone())
                 }
                 _ => None,
             })
             .unwrap();
-        assert!(matches!(variant_ty, CType::Record(..)));
+        assert!(matches!(variant_ty, CType::Tuple(..)));
     }
 
     #[test]
-    fn an_extensible_record_alias_merges_a_concrete_records_fields() {
-        // `Selectable Foo` should become the closed `{ name : String,
-        // isSelected : Bool }`, not leave its own row variable dangling.
-        let cs = decls(
-            "type alias Foo = { name : String }\n\
-             type alias Selectable a = { a | isSelected : Bool }\n\
-             useSelectableFoo :: Selectable Foo -> Bool\n\
-             useSelectableFoo s = s.isSelected\n",
-        );
-        let ty = fn_sig_ty(&cs, "useSelectableFoo");
-        match ty {
-            CType::Fn(a, _) => match *a {
-                CType::Record(fields, ext) => {
-                    assert_eq!(ext, None, "merged result should be closed");
-                    assert!(fields.iter().any(|(n, t)| n == "isSelected"
-                        && matches!(t, CType::Named(Ref::Builtin(b), _) if b == "Bool")));
-                    assert!(fields.iter().any(|(n, t)| n == "name"
-                        && matches!(t, CType::Named(Ref::Builtin(b), _) if b == "String")));
-                    assert_eq!(fields.len(), 2);
+    fn a_record_fields_type_expands_an_alias_too() {
+        let cs = decls("type Pos = (Float, Float)\ndata Dot = Dot { at :: Pos }\n");
+        let field_ty = cs
+            .iter()
+            .find_map(|d| match &d.node {
+                CDecl::TypeDecl(name, _, variants, _, Some(_)) if name == "Dot" => {
+                    Some(variants[0].1[0].clone())
                 }
-                other => panic!("expected a merged Record, got {other:?}"),
-            },
-            other => panic!("expected a Fn shape, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn an_extensible_record_alias_forwarded_by_another_alias_stays_open() {
-        // `Wrap a = Selectable a` just forwards its own parameter along --
-        // the row stays a genuinely free variable, not merged into anything.
-        let cs = decls(
-            "type alias Selectable a = { a | isSelected : Bool }\n\
-             type alias Wrap a = Selectable a\n\
-             useWrap :: Wrap a -> Bool\n\
-             useWrap w = w.isSelected\n",
-        );
-        let ty = fn_sig_ty(&cs, "useWrap");
-        match ty {
-            CType::Fn(a, _) => match *a {
-                CType::Record(fields, ext) => {
-                    assert!(ext.is_some(), "row should still be open");
-                    assert_eq!(fields.len(), 1);
-                }
-                other => panic!("expected an open Record, got {other:?}"),
-            },
-            other => panic!("expected a Fn shape, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn extending_a_non_record_type_is_a_record_extension_error() {
-        let mut state = knot_syntax::ParseState::new(
-            "type alias Selectable a = { a | isSelected : Bool }\n\
-             bad :: Selectable Int -> Bool\n\
-             bad s = s.isSelected\n",
-        );
-        let raw = state.parse_decls().unwrap();
-        let (_cdecls, errors) = resolve_decls(&raw);
-        assert!(errors.iter().any(|e| matches!(
-            &e.kind,
-            CanonErrorKind::RecordExtensionNotARecord { alias, param }
-                if alias == "Selectable" && param == "a"
-        )));
-    }
-
-    #[test]
-    fn conflicting_field_names_between_alias_and_extension_are_reported() {
-        let mut state = knot_syntax::ParseState::new(
-            "type alias Foo = { name : String }\n\
-             type alias Selectable a = { a | name : Bool }\n\
-             bad :: Selectable Foo -> Bool\n\
-             bad s = True\n",
-        );
-        let raw = state.parse_decls().unwrap();
-        let (_cdecls, errors) = resolve_decls(&raw);
-        assert!(errors.iter().any(|e| matches!(
-            &e.kind,
-            CanonErrorKind::RecordExtensionFieldConflict { alias, field }
-                if alias == "Selectable" && field == "name"
-        )));
+                _ => None,
+            })
+            .unwrap();
+        assert!(matches!(field_ty, CType::Tuple(..)));
     }
 
     #[test]
     fn an_instances_own_target_expands_an_alias_too() {
         let cs = decls(
-            "type alias IntPair = (Int, Int)\ninstance Eq IntPair where\n  (==) a b = True\n",
+            "type IntPair = (Int, Int)\ninstance Eq IntPair where\n  (==) a b = True\n",
         );
         let target = cs
             .iter()

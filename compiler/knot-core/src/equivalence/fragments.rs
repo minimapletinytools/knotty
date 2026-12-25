@@ -113,11 +113,6 @@ pub(super) fn extend(
                 {
                     pending.extend(xs.iter().copied().zip(ys.iter().copied()))
                 }
-                (Kind::Record(xs), Kind::Record(ys)) => fields(xs, ys, &mut pending, remaining),
-                (Kind::RecordUpdate(a, xs), Kind::RecordUpdate(b, ys)) => {
-                    pending.push((*a, *b));
-                    fields(xs, ys, &mut pending, remaining);
-                }
                 (Kind::Dict(xs), Kind::Dict(ys)) => fields(xs, ys, &mut pending, remaining),
                 _ => {}
             }
@@ -229,17 +224,6 @@ pub(super) fn pattern_context(
                 if ps.len() == qs.len() && ps.len() <= *remaining =>
             {
                 pending.extend(ps.iter().zip(qs))
-            }
-            (Pattern::Record(ps), Pattern::Record(qs))
-                if ps.len() == qs.len() && ps.len() <= *remaining =>
-            {
-                *remaining -= ps.len();
-                for ((x, p), (y, q)) in ps.iter().zip(qs) {
-                    if x != y {
-                        return false;
-                    }
-                    locals.push((*p, *q));
-                }
             }
             (Pattern::Wildcard, Pattern::Wildcard) => {}
             (Pattern::Lit(x), Pattern::Lit(y)) if same_literal(x, y) => {}

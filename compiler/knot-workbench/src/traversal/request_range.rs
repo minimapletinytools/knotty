@@ -74,9 +74,10 @@ fn walk(sub: &Substitution, e: &TypedExpr) -> Result<(), EditError> {
         | TExpr::Hole
         | TExpr::Var(_)
         | TExpr::Ctor(_) => Ok(()),
-        TExpr::Lambda(_, body) | TExpr::FieldAccess(body, _) | TExpr::Annotated(_, body) => {
-            each(body)
-        }
+        TExpr::Lambda(_, body)
+        | TExpr::Section(_, _, body, _)
+        | TExpr::FieldAccess(body, _)
+        | TExpr::Annotated(_, body) => each(body),
         TExpr::App(a, b) | TExpr::BinOp(_, a, b, _) => {
             each(a)?;
             each(b)
@@ -106,7 +107,7 @@ fn walk(sub: &Substitution, e: &TypedExpr) -> Result<(), EditError> {
             each(body)
         }
         TExpr::List(items) | TExpr::Tuple(items) => items.iter().try_for_each(each),
-        TExpr::Record(fields) => fields.iter().try_for_each(|(_, e)| each(e)),
+        TExpr::Record(_, fields) => fields.iter().try_for_each(|(_, e)| each(e)),
         TExpr::RecordUpdate(base, fields) => {
             each(base)?;
             fields.iter().try_for_each(|(_, e)| each(e))

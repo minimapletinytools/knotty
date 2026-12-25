@@ -3,6 +3,8 @@
 //! This is the app's single integration point for pullbacks and undo.
 mod creation;
 pub use creation::{CreateCircleRequest, CreateShapeRequest};
+mod deletion;
+pub use deletion::DeleteRequest;
 mod graph;
 pub use graph::GraphEdit;
 mod geometry;
@@ -75,13 +77,9 @@ const PREVIEW_EDITABLE: &[&str] = &[
 ];
 
 /// Drawing policy and materialization instances are Knot declarations. This host
-/// registration attaches the custom additions rule before the standard cons rule.
+/// registration attaches the standard cons unravel and the drawing's constructor unravels.
 pub fn new_engine() -> Result<SourceEditor, EditError> {
     Ok(SourceEditor::new()?.with_constructor_rules(vec![
-        ConstructorRule {
-            constructor: knot_core::prelude(":"),
-            expression: "DrawingUnravel.unravelShapeAdditions".into(),
-        },
         ConstructorRule {
             constructor: knot_core::prelude(":"),
             expression: "Prelude.unravelListCons".into(),
@@ -96,21 +94,21 @@ pub fn new_engine() -> Result<SourceEditor, EditError> {
         ConstructorRule {
             constructor: knot_core::GlobalName {
                 module: vec!["Types".into()],
-                name: "Circle".into(),
+                name: "CircleShape".into(),
             },
             expression: "DrawingUnravel.unravelCircleShape".into(),
         },
         ConstructorRule {
             constructor: knot_core::GlobalName {
                 module: vec!["Types".into()],
-                name: "Rect".into(),
+                name: "RectShape".into(),
             },
             expression: "DrawingUnravel.unravelRectShape".into(),
         },
         ConstructorRule {
             constructor: knot_core::GlobalName {
                 module: vec!["Types".into()],
-                name: "Ellipse".into(),
+                name: "EllipseShape".into(),
             },
             expression: "DrawingUnravel.unravelEllipseShape".into(),
         },
@@ -285,6 +283,7 @@ fn edit_error(error: EditError) -> String {
         EditError::Unsupported(reason) => reason,
         EditError::OutOfBudget(reason) => format!("This edit is too large for the editor's limits ({reason}). The source was left unchanged."),
         EditError::OutOfRange(reason) => format!("This value is out of range: {reason}. The source was left unchanged."),
+        EditError::InvalidArrangement(reason) => format!("This list cannot be arranged as asked: {reason}. The source was left unchanged."),
         other => other.to_string(),
     }
 }
@@ -489,7 +488,7 @@ mod integration_tests {
         let dir = std::env::temp_dir().join(format!("knot-app-map-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("Drawing.knot");
-        let source="module Drawing exposing (..)\nimport KnottyDrawings exposing (..)\nprogram = svg 100 100 (map (\\x -> circle x 20 5 |> set_fill tomato) [10, 30])\n";
+        let source="module Drawing where\nimport KnottyDrawings\nprogram = svg 100 100 (map (\\x -> circle x 20 5 |> set_fill tomato) [10, 30])\n";
         std::fs::write(&path, source).unwrap();
         let mut drawing = Drawing::new(path.clone(), &library, None).unwrap();
         let mut editor = Editor::new(false);
@@ -527,7 +526,7 @@ mod integration_tests {
             std::env::temp_dir().join(format!("knot-app-repeat-paint-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("Drawing.knot");
-        let source="module Drawing exposing (..)\nimport KnottyDrawings exposing (..)\nimport Types exposing (..)\nprogram = svg 100 100 [circle 20 30 10 |> set_fill tomato |> set_stroke dark_red]\n";
+        let source="module Drawing where\nimport KnottyDrawings\nimport Types\nprogram = svg 100 100 [circle 20 30 10 |> set_fill tomato |> set_stroke dark_red]\n";
         std::fs::write(&path, source).unwrap();
         let mut drawing = Drawing::new(path.clone(), &library, None).unwrap();
         let mut editor = Editor::new(false);

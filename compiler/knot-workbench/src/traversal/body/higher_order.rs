@@ -30,6 +30,7 @@ impl Compiler<'_, '_> {
         let PreparedCall {
             call,
             policies,
+            companions: constructors,
             forward_only,
             generated,
             selected,
@@ -69,8 +70,14 @@ impl Compiler<'_, '_> {
             let companion = format!("{prefix}{i}");
             match policies.get(&i) {
                 Some(factory) => bindings.push_str(&format!(
-                    "{companion} = {{ forward = ({}), unravel = ({factory}) ({}) }}\n",
-                    actual, actual
+                    "{companion} = {}\n",
+                    records::construction(
+                        &global_source(&constructors[&i]),
+                        &[
+                            ("forward", format!("({actual})")),
+                            ("unravel", format!("({factory}) ({actual})")),
+                        ],
+                    )
                 )),
                 // The rule takes this callback as the plain function.
                 None => bindings.push_str(&format!("{companion} = ({actual})\n")),
@@ -106,7 +113,7 @@ fn local_helpers(source: &str, prefix: &str) -> Result<(String, String), EditErr
     if source.is_empty() {
         return Ok((String::new(), String::new()));
     }
-    let source = format!("module NestedBody exposing (..)\n{source}");
+    let source = format!("module NestedBody where\n{source}");
     let parsed = knot_syntax::parse(&source).map_err(|e| EditError::Parse(e.render(&source)))?;
     let mut locals = String::new();
     let mut identities = String::new();

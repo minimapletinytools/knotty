@@ -1,7 +1,5 @@
 //! Type shapes (`Structure`) and generalized schemes (`Scheme`).
 
-use std::collections::BTreeMap;
-
 use knot_canonical::ast::Ref;
 
 use crate::var::TypeVarId;
@@ -17,9 +15,6 @@ pub enum Structure {
     /// an internal dictionary type, never a source-level tuple/value type.
     /// Unary obligations retain their sole argument directly.
     Predicate(Vec<TypeVarId>),
-    /// Fields plus an optional row-extension variable (spec §5.4); `None`
-    /// is a closed record.
-    Record(BTreeMap<String, TypeVarId>, Option<TypeVarId>),
     Unit,
     /// A type constructor, partially applied to its leading arguments —
     /// what a constructor variable (`f` in `f a`) is bound to once
@@ -27,7 +22,7 @@ pub enum Structure {
     /// for `Result e a`. Only ever the binding of a `VarApp` head.
     Ctor(Ref, Vec<TypeVarId>),
     /// An application headed by a constructor *variable*: `f a` in
-    /// `map :: Functor f => (a -> b) -> f a -> f b`. The head is an
+    /// `fmap :: Functor f => (a -> b) -> f a -> f b`. The head is an
     /// ordinary type variable; once it's bound to a `Ctor`, the whole
     /// thing means that constructor applied to these arguments (see
     /// `Substitution::head_normal`).

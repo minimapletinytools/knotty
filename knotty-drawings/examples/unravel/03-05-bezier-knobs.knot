@@ -3,10 +3,10 @@
 -- status: works
 -- try: Select the curve and drag a round knob or a square anchor.
 -- check: edit 0 commands [["M",30,120],["C",80,40,160,40,210,120]]
-module Story exposing (..)
+module Story where
 
-import KnottyDrawings exposing (..)
-import Types exposing (..)
+import KnottyDrawings
+import Types
 
 program = svg 240 160
     [ path [MoveTo 30 120, CurveTo 80 20 160 20 210 120]

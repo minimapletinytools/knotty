@@ -106,12 +106,6 @@ impl ValueReader<'_> {
                         }
                         fields.clone()
                     }
-                    Value::Record(fields) => {
-                        if fields.len() > nodes.saturating_sub(edges) {
-                            return Ok(None);
-                        }
-                        fields.values().copied().collect()
-                    }
                     _ => return Ok(None),
                 };
                 if children.len() > nodes.saturating_sub(edges) {

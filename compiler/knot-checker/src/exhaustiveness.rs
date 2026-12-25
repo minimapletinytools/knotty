@@ -31,9 +31,9 @@ use knot_syntax::span::{Span, Spanned};
 
 /// Every constructor's sibling set (including itself), keyed by any one of
 /// them — `Ref::TopLevel("Circle")` and `Ref::TopLevel("Rectangle")` both
-/// map to the same `[(Circle, 1), (Rectangle, 2)]` list for a `type Shape =
+/// map to the same `[(Circle, 1), (Rectangle, 2)]` list for a `data Shape =
 /// Circle Float | Rectangle Float Float`. Built-in enum-shaped types
-/// (`Bool`, `Maybe`, `Result`, `Ordering`) are seeded up front; `List`
+/// (`Bool`, `Maybe`, `Either`, `Ordering`) are seeded up front; `List`
 /// isn't — its patterns are `CPattern::Cons`/`CPattern::Nil`, a distinct
 /// pattern shape entirely, not `CPattern::Ctor`, so it's handled directly
 /// in `head_kind`/`complete_signature` instead of through this table.
@@ -55,7 +55,8 @@ impl CtorTable {
             by_ctor: HashMap::new(),
         };
         let mut groups: Vec<(&str, Vec<(&str, usize)>)> = Vec::new();
-        for (name, arity, owner) in knot_canonical::prelude::builtin_constructors() {
+        for ctor in knot_canonical::prelude::builtin_constructors() {
+            let (name, arity, owner) = (ctor.name.as_str(), ctor.arity, ctor.type_name.as_str());
             match groups.iter_mut().find(|(o, _)| *o == owner) {
                 Some((_, members)) => members.push((name, arity)),
                 None => groups.push((owner, vec![(name, arity)])),
@@ -77,11 +78,11 @@ impl CtorTable {
         }
     }
 
-    /// Built-ins plus every user `type` declaration's own variants.
+    /// Built-ins plus every user `data` declaration's own variants.
     pub fn from_decls(decls: &[Spanned<CDecl>]) -> Self {
         let mut table = CtorTable::new();
         for d in decls {
-            if let CDecl::TypeDecl(_name, _params, variants, _deriving) = &d.node {
+            if let CDecl::TypeDecl(_name, _params, variants, _deriving, _) = &d.node {
                 let group: Vec<(Ref, usize)> = variants
                     .iter()
                     .map(|(ctor_name, args)| (Ref::TopLevel(ctor_name.clone()), args.len()))
@@ -136,12 +137,9 @@ fn head_kind(p: &CPattern) -> Head {
         CPattern::Tuple(_) => Head::Tuple,
         CPattern::Cons(..) => Head::Cons,
         CPattern::Nil => Head::Nil,
-        // Shorthand-only fields are always irrefutable var-binds (spec
-        // §8.1) -- a record pattern can never restrict *which* values
-        // match, only introduce bindings, so it behaves exactly like a
-        // bare wildcard for reachability purposes. Deliberately not its
-        // own `Head` case.
-        CPattern::Record(_) => Head::Wildcard,
+        // A record has one constructor and a record pattern only binds
+        // field names (spec §8.1), so it matches every value of its type.
+        CPattern::Record(..) => Head::Wildcard,
         CPattern::Unit => Head::Unit,
         CPattern::As(..) => unreachable!("unwrap_as already peeled every As"),
     }
@@ -444,7 +442,7 @@ fn walk_expr(ctors: &CtorTable, expr: &Spanned<CExpr>, warnings: &mut Vec<Warnin
             walk_expr(ctors, l, warnings);
             walk_expr(ctors, r, warnings);
         }
-        CExpr::Negate(inner) => walk_expr(ctors, inner, warnings),
+        CExpr::Negate(inner) | CExpr::Section(_, _, inner) => walk_expr(ctors, inner, warnings),
         CExpr::If(c, t, e) => {
             walk_expr(ctors, c, warnings);
             walk_expr(ctors, t, warnings);
@@ -482,7 +480,7 @@ fn walk_expr(ctors: &CtorTable, expr: &Spanned<CExpr>, warnings: &mut Vec<Warnin
                 walk_expr(ctors, e, warnings);
             }
         }
-        CExpr::Record(fields) => {
+        CExpr::Record(_, fields) => {
             for (_, e) in fields {
                 walk_expr(ctors, e, warnings);
             }
@@ -511,7 +509,7 @@ mod tests {
     }
 
     /// Pulls the arm patterns out of `src`'s one `f x = case x of ...`
-    /// binding's `CExpr::Case` -- `src` may have a preceding `type`
+    /// binding's `CExpr::Case` -- `src` may have a preceding `data`
     /// declaration too (needed for any constructor the case arms use to
     /// actually resolve), so this scans for the `Fn` decl rather than
     /// assuming it's first.
@@ -566,7 +564,7 @@ mod tests {
     #[test]
     fn user_defined_adt_exhaustiveness() {
         let shape_decl =
-            "type Shape = Circle Float | Rectangle Float Float | Triangle Float Float Float\n";
+            "data Shape = Circle Float | Rectangle Float Float | Triangle Float Float Float\n";
 
         let missing_triangle = arm_patterns(&format!(
             "{shape_decl}f x = case x of\n  Circle r -> r\n  Rectangle w h -> w\n"
@@ -622,7 +620,7 @@ mod tests {
     #[test]
     fn as_pattern_defers_to_its_inner_pattern() {
         let ctors = CtorTable::new();
-        let arms = arm_patterns("f x = case x of\n  True as t -> 0\n  False -> 1\n");
+        let arms = arm_patterns("f x = case x of\n  t@True -> 0\n  False -> 1\n");
         assert!(is_exhaustive(&ctors, &arms));
     }
 
@@ -631,7 +629,7 @@ mod tests {
     #[test]
     fn a_non_exhaustive_case_missing_a_whole_arm_is_a_warning() {
         let cs = decls(concat!(
-            "type Shape = Circle Float | Square Float | Triangle Float Float Float\n",
+            "data Shape = Circle Float | Square Float | Triangle Float Float Float\n",
             "area :: Shape -> Float\n",
             "area shape = case shape of\n",
             "  Circle r -> 3.14159 * r * r\n",
@@ -656,7 +654,7 @@ mod tests {
     #[test]
     fn an_exhaustive_case_has_no_warnings() {
         let cs = decls(concat!(
-            "type Shape = Circle Float | Square Float\n",
+            "data Shape = Circle Float | Square Float\n",
             "area :: Shape -> Float\n",
             "area shape = case shape of\n",
             "  Circle r -> 3.14159 * r * r\n",
@@ -668,7 +666,7 @@ mod tests {
     #[test]
     fn a_redundant_arm_is_its_own_warning_kind() {
         let cs = decls(concat!(
-            "type Shape = Circle Float | Square Float\n",
+            "data Shape = Circle Float | Square Float\n",
             "area :: Shape -> Float\n",
             "area shape = case shape of\n",
             "  _ -> 0.0\n",
@@ -682,8 +680,8 @@ mod tests {
     #[test]
     fn a_nested_case_inside_a_case_arm_is_still_checked() {
         let cs = decls(concat!(
-            "type Shape = Circle Float | Square Float\n",
-            "type Color = Red | Blue\n",
+            "data Shape = Circle Float | Square Float\n",
+            "data Color = Red | Blue\n",
             "describe :: Shape -> Color -> String\n",
             "describe shape color = case shape of\n",
             "  Circle r -> case color of\n",
@@ -698,7 +696,7 @@ mod tests {
     #[test]
     fn an_instance_methods_own_case_is_checked_too() {
         let cs = decls(concat!(
-            "type Shape = Circle Float | Square Float\n",
+            "data Shape = Circle Float | Square Float\n",
             "instance Show Shape where\n",
             "  show shape = case shape of\n",
             "    Circle r -> \"circle\"\n",

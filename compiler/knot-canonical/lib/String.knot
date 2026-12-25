@@ -1,4 +1,4 @@
-module String exposing (length, null, toList, fromList, concat, reverse, take, drop, takeEnd, dropEnd, splitAt, takeWhile, dropWhile, dropWhileEnd, strip, stripStart, stripEnd, isPrefixOf, isSuffixOf, isInfixOf, stripPrefix, stripSuffix, splitOn, split, breakOn, chunksOf, intercalate, intersperse, replicate, replace, count, index, map, concatMap, filter, foldr, foldl, any, all, toUpper, toLower, justifyLeft, justifyRight, center, isSpace, isDigit, isAlpha, isAlphaNum, isUpper, isLower, ord, chr, toInt, toFloat)
+module String (length, null, toList, fromList, concat, reverse, take, drop, takeEnd, dropEnd, splitAt, takeWhile, dropWhile, dropWhileEnd, strip, stripStart, stripEnd, isPrefixOf, isSuffixOf, isInfixOf, stripPrefix, stripSuffix, splitOn, split, breakOn, chunksOf, intercalate, intersperse, replicate, replace, count, index, map, concatMap, filter, foldr, foldl, any, all, toUpper, toLower, justifyLeft, justifyRight, center, isSpace, isDigit, isAlpha, isAlphaNum, isUpper, isLower, ord, chr, toInt, toFloat) where
 
 -- Text functions, used qualified (`String.length`), as Haskell uses
 -- Data.Text: the same names and behaviour, with a String of one code point

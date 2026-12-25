@@ -3,11 +3,11 @@
 -- status: needs-work
 -- try: There is no edit that removes an entry.
 -- note: Deleting an entry is the Map version of deleting a list element, and has the same gap.
-module Story exposing (..)
+module Story where
 
-import KnottyDrawings exposing (..)
-import Types exposing (..)
-import Map
+import KnottyDrawings
+import Types
+import qualified Map
 
 sizes = Map.fromList [("sun", 40), ("moon", 22)]
 

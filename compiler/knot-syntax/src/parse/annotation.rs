@@ -13,7 +13,7 @@
 //! rules from spec §13.3) is each caller's job, in `expr.rs` and `decl.rs`.
 
 use crate::ast::expr::{Annotation, Expr};
-use crate::error::ParseError;
+use crate::error::{ErrorKind, ParseError};
 use crate::span::{Span, Spanned};
 use crate::state::ParseState;
 
@@ -29,6 +29,17 @@ impl<'a> ParseState<'a> {
             if self.peek() != Some(b'@') {
                 *self = checkpoint;
                 break;
+            }
+            if self.touches_previous_token() {
+                return Err(ParseError::new(
+                    ErrorKind::Custom(
+                        "an annotation needs a space before its `@`; `name@pattern` is an \
+                         as-pattern and belongs in a pattern"
+                            .to_string(),
+                    ),
+                    Span::new(self.pos.offset, self.pos.offset + 1),
+                )
+                .fatal());
             }
             self.bump(); // '@'
             if self.peek() == Some(b'{') {

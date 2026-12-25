@@ -19,7 +19,7 @@ pub fn validate_module(module: &Module) -> Vec<ValidationError> {
 }
 
 /// Everything `validate_module` checks except the library-only rule: the
-/// prelude may declare interfaces, primitives, and opaque types.
+/// prelude may declare classes, primitives, and opaque types.
 pub fn validate_library_module(module: &Module) -> Vec<ValidationError> {
     let mut errors = Vec::new();
     check_duplicate_fn_names(module, &mut errors);
@@ -47,21 +47,21 @@ fn check_duplicate_fn_names(module: &Module, errors: &mut Vec<ValidationError>) 
     }
 }
 
-/// Interfaces, primitives (signatures with no definition), and opaque types
-/// (`type Int`) exist only in library modules: the interface set is closed
+/// Classes, primitives (signatures with no definition), and opaque types
+/// (`data Int`) exist only in library modules: the class set is closed
 /// (spec §2.3), and a primitive needs the runtime to provide it.
 fn check_library_only_decls(module: &Module, errors: &mut Vec<ValidationError>) {
     for decl in &module.decls {
         let message = match &decl.node {
             Decl::Interface(i) => format!(
-                "`interface {}`: user modules can't declare interfaces; the set is fixed by the prelude",
+                "`class {}`: user modules can't declare classes; the set is fixed by the prelude",
                 i.name
             ),
             Decl::Primitive(name, _) => {
                 format!("`{name}` has a type signature but no definition")
             }
-            Decl::TypeDecl(name, _, variants, _) if variants.is_empty() => {
-                format!("`type {name}` needs at least one constructor")
+            Decl::TypeDecl(name, _, variants, _, _) if variants.is_empty() => {
+                format!("`data {name}` needs at least one constructor")
             }
             _ => continue,
         };
@@ -116,7 +116,7 @@ mod tests {
     use super::*;
 
     fn validate_src(src: &str) -> Vec<ValidationError> {
-        let module_src = format!("module Test exposing (..)\n\n{src}");
+        let module_src = format!("module Test where\n\n{src}");
         let module = crate::ParseState::new(&module_src)
             .parse_module()
             .expect("fixture failed to parse");
@@ -138,7 +138,7 @@ mod tests {
     #[test]
     fn larger_tuples_are_valid_in_types_values_and_patterns() {
         assert!(validate_src(
-            "type alias Quad a = (a, a, a, a)\nquad :: Quad Int\nquad = (1, 2, 3, 4)\nf (a, b, c, d) = [(a, b, c, d, (a, b, c, d))]"
+            "type Quad a = (a, a, a, a)\nquad :: Quad Int\nquad = (1, 2, 3, 4)\nf (a, b, c, d) = [(a, b, c, d, (a, b, c, d))]"
         ).is_empty());
     }
 

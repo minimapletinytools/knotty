@@ -420,18 +420,7 @@ fn shape_with_globals(
                     edge(e);
                 }
             }
-            Kind::Record(fs) => {
-                for (_, e) in fs {
-                    edge(e);
-                }
-            }
             Kind::Dict(fs) => {
-                for (_, e) in fs {
-                    edge(e);
-                }
-            }
-            Kind::RecordUpdate(b, fs) => {
-                edge(b);
                 for (_, e) in fs {
                     edge(e);
                 }
@@ -462,11 +451,6 @@ fn pattern(p: &mut Pattern, local: &mut impl FnMut(&mut LocalId)) {
         Pattern::Ctor(_, ps) | Pattern::Tuple(ps) => {
             for p in ps {
                 pattern(p, local);
-            }
-        }
-        Pattern::Record(fs) => {
-            for (_, l) in fs {
-                local(l);
             }
         }
         _ => {}

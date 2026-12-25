@@ -3,10 +3,10 @@
 -- status: works
 -- try: Move the circle. The pair changes.
 -- check: edit 0 cx 140
-module Story exposing (..)
+module Story where
 
-import KnottyDrawings exposing (..)
-import Types exposing (..)
+import KnottyDrawings
+import Types
 
 centre :: (Float, Float)
 centre = (90, 80)

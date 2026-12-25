@@ -19,8 +19,6 @@ pub enum Type {
     Fn(Box<Type>, Box<Type>),
     /// Fixed arity, with at least two elements and no language-level maximum.
     Tuple(Vec<Type>),
-    /// Fields plus an optional extension row variable, e.g. `{ r | x : Float }`.
-    Record(Vec<(String, Type)>, Option<String>),
     Unit,
 }
 

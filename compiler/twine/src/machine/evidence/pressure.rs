@@ -267,7 +267,7 @@ mod tests {
         }
     }
     fn session(source: &str, limits: Limits) -> Session {
-        let parsed = knot_syntax::parse(&format!("module Test exposing (..)\n{source}")).unwrap();
+        let parsed = knot_syntax::parse(&format!("module Test where\n{source}")).unwrap();
         let canonical = knot_canonical::canonicalize_module(&parsed, None).unwrap();
         let program = knot_core::lower(&[
             knot_checker::check::check_library_program("Prelude").unwrap(),
@@ -523,7 +523,7 @@ mod tests {
     }
     #[test]
     fn evaluation_keeps_lazy_results_and_costs_and_inspection_never_reclaims() {
-        let source = "loop :: Int -> Int\nloop n = if n == 0 then 0 else 1 + loop (n - 1)\na = loop 240\nbox = { good = loop 260, bad = error \"unforced\" }\nanswer = box.good\n";
+        let source = "loop :: Int -> Int\nloop n = if n == 0 then 0 else 1 + loop (n - 1)\na = loop 240\ndata Box = Box { good :: Int, bad :: Int }\nbox = Box { good = loop 260, bad = error \"unforced\" }\nanswer = box.good\n";
         for compact in [false, true] {
             let limits = Limits {
                 dependency_records: 128,
@@ -561,7 +561,7 @@ mod tests {
                 .children(box_value, 0, 2)
                 .unwrap()
                 .into_iter()
-                .find(|c| c.field == Field::Named("bad".into()))
+                .find(|c| c.field == Field::Index(1))
                 .unwrap();
             assert!(matches!(bad.state, Inspection::Unevaluated));
             let attempts = pressured.stats.evidence_pressure_attempts;
@@ -575,7 +575,7 @@ mod tests {
     #[test]
     fn reclaimed_slots_do_not_certify_changed_inputs_or_callbacks_after_source_edits() {
         let source = |input, callback| {
-            format!("input :: Int\ninput = {input}\ncallback :: Int -> Int\ncallback x = x + {callback}\napply :: (Int -> Int) -> Int -> Int\napply f x = f x\na :: Int\na = apply callback input\nbox = {{ good = a, bad = error \"unused\" }}\n")
+            format!("input :: Int\ninput = {input}\ncallback :: Int -> Int\ncallback x = x + {callback}\napply :: (Int -> Int) -> Int -> Int\napply f x = f x\na :: Int\na = apply callback input\ndata Box = Box {{ good :: Int, bad :: Int }}\nbox = Box {{ good = a, bad = error \"unused\" }}\n")
         };
         let limits = Limits {
             dependency_records: 512,
@@ -611,7 +611,7 @@ mod tests {
                 .children(box_value, 0, 2)
                 .unwrap()
                 .into_iter()
-                .find(|c| c.field == Field::Named("bad".into()))
+                .find(|c| c.field == Field::Index(1))
                 .unwrap();
             assert!(matches!(bad.state, Inspection::Unevaluated));
         }
@@ -645,7 +645,7 @@ mod tests {
         };
         let first = hosts(1);
         let parsed = knot_syntax::parse(
-            "module Test exposing (..)\nimport Input\na :: Int\na = Input.read () + 10\nf :: Int -> Int\nf x = Input.read () + x\nten :: Int\nten = 10\n",
+            "module Test where\nimport qualified Input\na :: Int\na = Input.read () + 10\nf :: Int -> Int\nf x = Input.read () + x\nten :: Int\nten = 10\n",
         )
         .unwrap();
         let canonical =

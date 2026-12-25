@@ -182,7 +182,7 @@ impl Collector {
             }
             V::Ctor(ctor, fields) => V::Ctor(ctor, self.block(fields)),
             V::Tuple(fields) => V::Tuple(self.block(fields)),
-            V::Record(layout, fields) => V::Record(layout, self.block(fields)),
+            V::Dict(layout, fields) => V::Dict(layout, self.block(fields)),
             V::Closure(lam, env) => V::Closure(self.lam(lam), self.env(env)),
             V::Decimal(old) => V::Decimal(self.decimal(old)),
             V::Partial(old) => {
@@ -256,14 +256,6 @@ impl Collector {
                 args: self.patterns(args, len),
                 len,
             },
-            Pat::Record { fields, len } => {
-                let copy = self.code.pat_fields.len() as u32;
-                let range = fields as usize..(fields + len) as usize;
-                self.code
-                    .pat_fields
-                    .extend_from_slice(&self.old_code.pat_fields[range]);
-                Pat::Record { fields: copy, len }
-            }
         };
         self.code.pats.push(pattern);
         self.code.pats.len() as PatId - 1
@@ -401,25 +393,11 @@ impl Collector {
                 args: self.list(args, len),
                 len,
             },
-            Node::Record { layout, args } => {
+            Node::Dict { layout, args } => {
                 let len = self.code.layouts[layout as usize].fields.len() as u32;
-                Node::Record {
+                Node::Dict {
                     layout,
                     args: self.list(args, len),
-                }
-            }
-            Node::RecordUpdate { base, updates, len } => {
-                let base = self.node(base);
-                let copy = self.code.updates.len() as u32;
-                for index in updates..updates + len {
-                    let (field, value) = self.old_code.updates[index as usize];
-                    let value = self.node(value);
-                    self.code.updates.push((field, value));
-                }
-                Node::RecordUpdate {
-                    base,
-                    updates: copy,
-                    len,
                 }
             }
             Node::Let {

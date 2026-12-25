@@ -3,12 +3,12 @@
 -- status: works
 -- try: Draw a circle. A new record is added to dots, and the callback draws it.
 -- check: create circle - 160 80 25
-module Story exposing (..)
+module Story where
 
-import KnottyDrawings exposing (..)
-import Types exposing (..)
+import KnottyDrawings
+import Types
 
 dots :: List CircleInput
-dots = [{ x = 60, y = 80, radius = 22, color = tomato }]
+dots = [CircleInput { x = 60, y = 80, radius = 22, color = tomato }]
 
 program = svg 240 160 (growMap circleFromInput dots)

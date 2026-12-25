@@ -96,10 +96,10 @@ pub(super) fn request_in_frame(
         geometry.push(format!("{group} = ({})", updated(default, &fields)));
     }
     let common = updated("Common", &common);
-    let mut container = format!("let c = Constrictions.anyContainer in {{ c | common = ({common}) }}");
+    let mut container = format!("Constrictions.anyContainer {{ common = ({common}) }}");
     let mut node = if matches!(kind, "svg" | "group") {
         if !geometry.is_empty() {
-            container = format!("let c = Constrictions.anyContainer in {{ c | common = ({common}), kind = Constrictions.ViewportKind ({}) }}", updated("Viewport", &geometry));
+            container = format!("Constrictions.anyContainer {{ common = ({common}), kind = Constrictions.ViewportKind ({}) }}", updated("Viewport", &geometry));
         }
         format!("Constrictions.ContainerNodeRequest ({container})")
     } else {
@@ -128,7 +128,7 @@ pub(super) fn request_in_frame(
         for _ in 0..*index {
             children = format!("Prepend Constrictions.AnyNode ({children})");
         }
-        let mut frame_fields = vec![format!("children = {children}")];
+        let mut frame_fields = vec![format!("children = Positional ({children})")];
         if let Some(frame) = frames.get(depth) {
             let transform = decode_field("transform", &frame["props"]["transform"])?;
             frame_fields.push(format!(
@@ -153,7 +153,7 @@ pub(super) fn request_in_frame(
             }
         }
         container = format!(
-            "let c = Constrictions.anyContainer in {{ c | {} }}",
+            "Constrictions.anyContainer {{ {} }}",
             frame_fields.join(", ")
         );
         node = format!("Constrictions.ContainerNodeRequest ({container})");
@@ -169,7 +169,7 @@ fn updated(default: &str, fields: &[String]) -> String {
         format!("Constrictions.any{default}")
     } else {
         format!(
-            "let r = Constrictions.any{default} in {{ r | {} }}",
+            "Constrictions.any{default} {{ {} }}",
             fields.join(", ")
         )
     }
@@ -226,7 +226,7 @@ pub(super) fn decode_structured(field: &str, value: &Value) -> Result<FieldValue
             .ok_or_else(invalid)?;
         let n = a.iter().map(number).collect::<Result<Vec<_>, _>>()?;
         return Ok(FieldValue::Structured(format!(
-            "Just {{ minX = {}, minY = {}, width = {}, height = {} }}",
+            "Just Types.ViewBox {{ minX = {}, minY = {}, width = {}, height = {} }}",
             n[0], n[1], n[2], n[3]
         )));
     }
@@ -246,7 +246,7 @@ pub(super) fn decode_structured(field: &str, value: &Value) -> Result<FieldValue
                 return Err(invalid());
             }
             result.push(format!(
-                "{{ x = {}, y = {} }}",
+                "Types.Point {{ x = {}, y = {} }}",
                 number(&a[0])?,
                 number(&a[1])?
             ));

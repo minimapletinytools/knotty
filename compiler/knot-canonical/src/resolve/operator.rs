@@ -11,7 +11,7 @@
 //! chain is then grouped to the left so resolution can keep going.
 
 use knot_syntax::ast::decl::{Assoc, Fixity};
-use knot_syntax::ast::expr::Expr;
+use knot_syntax::ast::expr::{Expr, SectionSide};
 use knot_syntax::ast::Name;
 use knot_syntax::span::{Span, Spanned};
 use std::sync::Arc;
@@ -60,6 +60,48 @@ pub fn resolve_chain(
     let grouped = chain.group(None, first);
     errors.extend(chain.conflict);
     grouped
+}
+
+/// Resolves a section. The operand of `(e op)` or `(op e)` may be a chain of
+/// its own only if writing out the missing operand would leave that chain
+/// whole (Haskell 2010 report, §3.5): each of its operators binds tighter than
+/// `op`, or equally tight and to the operand's side.
+pub fn resolve_section(
+    env: &mut Env,
+    side: SectionSide,
+    op: &Spanned<Name>,
+    operand: &Spanned<Expr>,
+    errors: &mut Vec<CanonError>,
+) -> CExpr {
+    let reference = match env.resolve_value(&op.node) {
+        Ok(r) => r,
+        Err(kind) => unresolved_to_ref(kind, &op.node, NameKind::Value, op.span, errors),
+    };
+    let outer = env.fixity_of(&reference);
+    let toward_operand = match side {
+        SectionSide::Left => Assoc::Left,
+        SectionSide::Right => Assoc::Right,
+    };
+    for (inner, _) in operand.open_chain().map_or(&[][..], |(_, rest)| rest) {
+        // `resolve_chain` reports an operator that doesn't resolve.
+        let Ok(inner_reference) = env.resolve_value(&inner.node) else {
+            continue;
+        };
+        let fixity = env.fixity_of(&inner_reference);
+        let whole = fixity.precedence > outer.precedence
+            || (fixity == outer && fixity.assoc == toward_operand);
+        if !whole {
+            errors.push(CanonError::new(
+                CanonErrorKind::SectionOperandTooLoose {
+                    section: op.node.clone(),
+                    operand: inner.node.clone(),
+                },
+                inner.span,
+            ));
+            break;
+        }
+    }
+    CExpr::Section(side, reference, Arc::new(resolve_expr(env, operand, errors)))
 }
 
 struct Chain {
@@ -156,6 +198,38 @@ mod tests {
             CExpr::App(f, a) => format!("{} {}", show(&f.node), show(&a.node)),
             other => format!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn section_operands_must_bind_tighter_than_the_operator() {
+        for ok in [
+            "(+ a * b)", "(a * b +)", "(a + b +)", "(++ a ++ b)", "(* (a + b))", "((a + b) *)",
+            "(`div` a)", "(f . g $)", "($ a + b)",
+        ] {
+            let src = format!("it a b f g = {ok}");
+            assert!(canon(&src).is_ok(), "{ok}: {:?}", canon(&src));
+        }
+        for bad in ["(* a + b)", "(a + b *)", "(+ a + b)", "(a ++ b ++)", "(== a == b)"] {
+            let errors = canon(&format!("it a b = {bad}")).unwrap_err();
+            assert!(
+                errors
+                    .iter()
+                    .any(|e| matches!(e, CanonErrorKind::SectionOperandTooLoose { .. })),
+                "{bad}: {errors:?}"
+            );
+        }
+        assert_eq!(
+            canon("it = (<+> 1)").unwrap_err(),
+            vec![CanonErrorKind::UnboundVariable("<+>".to_string())]
+        );
+    }
+
+    #[test]
+    fn haskell_operator_precedences() {
+        assert_eq!(grouped("it f g x = f . g . f $ g $ x"), "((f . (g . f)) $ (g $ x))");
+        assert_eq!(grouped("it f x y = f <$> x <*> y"), "((f <$> x) <*> y)");
+        assert_eq!(grouped("it f x = f =<< f =<< x"), "(f =<< (f =<< x))");
+        assert_eq!(grouped("it a b c = a ++ b ++ c == a"), "((a ++ (b ++ c)) == a)");
     }
 
     #[test]

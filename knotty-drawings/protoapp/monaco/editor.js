@@ -6,8 +6,15 @@ monaco.languages.setMonarchTokensProvider("knot", {
   tokenizer: {
     root: [
       [/--.*/, "comment"], [/\{-/, "comment", "@comment"], [/"([^"\\]|\\.)*"/, "string"],
-      [/@[\w_]+/, "annotation"], [/\b(module|import|exposing|as|let|in|if|then|else|case|of|do|type|alias|interface|instance)\b/, "keyword"],
+      // `name@pattern` binds a name; only an `@` on its own starts an annotation.
+      [/^import\b/, "keyword", "@import"], [/[a-z_]\w*@/, ""], [/@[\w_]+/, "annotation"], [/\b(module|import|data|type|class|instance|deriving|where|let|in|if|then|else|case|of|do|infixl|infixr|infix)\b/, "keyword"],
       [/\b[A-Z]\w*/, "type.identifier"], [/\b(0x[\da-fA-F]+|\d+(\.\d+)?)/, "number"],
+    ],
+    // `qualified`, `as` and `hiding` are keywords only here; an import's name
+    // list may continue on indented lines.
+    import: [
+      [/^(?=\S)/, "", "@pop"], [/--.*/, "comment"], [/\b(qualified|as|hiding)\b/, "keyword"],
+      [/\b[A-Z]\w*/, "type.identifier"],
     ],
     comment: [[/\{-/, "comment", "@push"], [/-\}/, "comment", "@pop"], [/./, "comment"]],
   },

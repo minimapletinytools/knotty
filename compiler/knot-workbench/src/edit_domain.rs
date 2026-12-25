@@ -264,11 +264,12 @@ pub(crate) fn expressions(module: &CModule) -> impl Iterator<Item = &Spanned<CEx
         match &expression.node {
             CExpr::App(a, b) | CExpr::BinOp(_, a, b) => pending.extend([a.as_ref(), b.as_ref()]),
             CExpr::Negate(e)
+            | CExpr::Section(_, _, e)
             | CExpr::FieldAccess(e, _)
             | CExpr::Annotated(_, e)
             | CExpr::Lambda(_, e) => pending.push(e),
             CExpr::Tuple(es) | CExpr::List(es) => pending.extend(es),
-            CExpr::Record(fs) => pending.extend(fs.iter().map(|(_, e)| e)),
+            CExpr::Record(_, fs) => pending.extend(fs.iter().map(|(_, e)| e)),
             CExpr::RecordUpdate(base, fs) => {
                 pending.push(base);
                 pending.extend(fs.iter().map(|(_, e)| e));

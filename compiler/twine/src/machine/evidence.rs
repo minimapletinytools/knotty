@@ -573,7 +573,7 @@ mod tests {
         }
     }
     fn session(source: &str, limits: Limits) -> Session {
-        let parsed = knot_syntax::parse(&format!("module Test exposing (..)\n{source}")).unwrap();
+        let parsed = knot_syntax::parse(&format!("module Test where\n{source}")).unwrap();
         let canonical = knot_canonical::canonicalize_module(&parsed, None).unwrap();
         let program = knot_core::lower(&[
             knot_checker::check::check_library_program("Prelude").unwrap(),
@@ -647,14 +647,14 @@ mod tests {
     }
     #[test]
     fn branches_and_undemanded_fields_are_not_forced_to_record_evidence() {
-        let mut s = session("bad :: Int\nbad = error \"unforced\"\ncondition = True\nchosen :: Int\nchosen = if condition then 7 else bad\nresult = { visible = chosen, later = bad }\n", Limits::default());
+        let mut s = session("bad :: Int\nbad = error \"unforced\"\ncondition = True\nchosen :: Int\nchosen = if condition then 7 else bad\ndata Result = Result { visible :: Int, later :: Int }\nresult = Result { visible = chosen, later = bad }\n", Limits::default());
         let root = s.evaluate(&name("result")).unwrap();
         assert!(proof(&s, "result").id.is_some());
         let visible = s
             .children(root, 0, 2)
             .unwrap()
             .into_iter()
-            .find(|c| c.field == Field::Named("visible".into()))
+            .find(|c| c.field == Field::Index(0))
             .unwrap();
         s.force(visible.handle).unwrap();
         assert!(reaches(

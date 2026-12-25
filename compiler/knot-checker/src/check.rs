@@ -18,6 +18,7 @@ use knot_syntax::span::Spanned;
 use crate::constrain::decl::{constrain_program, seed_user_constructors, ConstrainedModule};
 use crate::error::TypeError;
 use crate::interface::instance::{build_instance_table, check_instance_methods};
+use crate::record::RecordTable;
 use crate::solve::{solve_module, SchemeKey};
 
 #[derive(Debug)]
@@ -81,6 +82,7 @@ pub(crate) struct CheckedModule {
     pub sub: crate::var::Substitution,
     pub env: crate::solve::SchemeEnv,
     pub table: Arc<InstanceTable>,
+    pub records: RecordTable,
     pub output: ConstrainedModule,
     pub solved: crate::solve::SolveResult,
     pub report: CheckReport,
@@ -102,7 +104,7 @@ fn check_decls(decls: &[Spanned<CDecl>], is_prelude: bool) -> CheckReport {
     let checked = check_decls_state(decls, is_prelude);
     let module = knot_canonical::ast::CModule {
         name: vec!["Main".into()],
-        exposing: knot_syntax::ast::decl::Exposing::All,
+        exports: knot_syntax::ast::decl::Exports::All,
         imports: Vec::new(),
         decls: decls.to_vec(),
     };
@@ -250,7 +252,15 @@ fn check_in_scope(
             }
         }
     }
-    let mut solved = solve_module(&mut sub, &mut env, &table, &output.constraint);
+    let records = RecordTable::for_module(decls, imports, |name| {
+        if is_prelude {
+            Ref::Builtin(name.to_string())
+        } else {
+            Ref::TopLevel(name.to_string())
+        }
+    });
+    errors.extend(crate::interface::fieldwise::check(decls, &records));
+    let mut solved = solve_module(&mut sub, &mut env, &table, &records, &output.constraint);
     errors.append(&mut solved.errors);
 
     let types = decls
@@ -281,6 +291,7 @@ fn check_in_scope(
         sub,
         env,
         table,
+        records,
         output,
         solved,
         report,
@@ -317,7 +328,7 @@ mod tests {
         let check = |source| {
             let module = knot_canonical::ast::CModule {
                 name: vec!["Example".into()],
-                exposing: knot_syntax::ast::decl::Exposing::All,
+                exports: knot_syntax::ast::decl::Exports::All,
                 imports: vec![],
                 decls: decls(source),
             };
@@ -326,9 +337,9 @@ mod tests {
         let a = check("sameInt :: Int -> Bool\nsameInt x = x == x\n").unwrap();
         let b = check("sameBool :: Bool -> Bool\nsameBool x = x == x\n").unwrap();
         assert!(Arc::ptr_eq(&a.instances_table, &b.instances_table));
-        let own = check("type Token = Token deriving (Eq)\ncompare = Token == Token\n").unwrap();
+        let own = check("data Token = Token deriving (Eq)\ncompare = Token == Token\n").unwrap();
         assert!(!Arc::ptr_eq(&a.instances_table, &own.instances_table));
-        assert!(check("type Token = Token\ncompare = Token == Token\n").is_err());
+        assert!(check("data Token = Token\ncompare = Token == Token\n").is_err());
     }
 
     #[test]
@@ -385,7 +396,7 @@ mod tests {
     #[test]
     fn a_user_defined_adt_with_a_declared_instance_type_checks_end_to_end() {
         let cs = decls(
-            "type Shape = Circle Float\n\
+            "data Shape = Circle Float\n\
              instance Eq Shape where\n  (==) a b = True\n\
              compareShapes :: Shape -> Shape -> Bool\n\
              compareShapes a b = a == b\n",
@@ -397,7 +408,7 @@ mod tests {
     #[test]
     fn a_genuinely_missing_instance_is_still_reported() {
         let cs = decls(
-            "type Shape = Circle Float\n\
+            "data Shape = Circle Float\n\
              compareShapes :: Shape -> Shape -> Bool\n\
              compareShapes a b = a == b\n",
         );
@@ -411,18 +422,20 @@ mod tests {
     fn a_user_instance_method_bodys_own_obligations_are_checked_too() {
         // An obligation that only appears inside an instance method's body must
         // still be checked.
-        let cs = decls(concat!(
-            "type alias Point = { x : Float }\n",
+        let ok = decls(concat!(
+            "data Point = Point { x :: Float }\n",
             "instance Semigroup Point where\n",
-            "  (<>) a b = { x = a.x + b.x }\n",
+            "  (<>) a b = Point { x = a.x + b.x }\n",
         ));
-        let errors = check_module(&cs);
-        // Semigroup on a Record target is the InstanceTargetNotNominal
-        // gap fixed alongside this entry point -- but the method body's
-        // own `a.x + b.x` should still type-check against `Num Float`
-        // cleanly regardless, proving check_pending reaches instance
-        // method bodies at all.
-        assert!(!errors
+        let errors = check_module(&ok);
+        assert!(errors.is_empty(), "{errors:?}");
+        let bad = decls(concat!(
+            "data Point = Point { x :: String }\n",
+            "instance Semigroup Point where\n",
+            "  (<>) a b = Point { x = a.x + b.x }\n",
+        ));
+        let errors = check_module(&bad);
+        assert!(errors
             .iter()
             .any(|e| matches!(&e.kind, crate::error::TypeErrorKind::NoInstance { interface, .. } if interface == "Num")));
     }
@@ -430,9 +443,9 @@ mod tests {
     #[test]
     fn a_functor_and_foldable_instances_methods_are_checked_through_the_real_entry_point() {
         let cs = decls(concat!(
-            "type Box a = Box a\n",
+            "data Box a = Box a\n",
             "instance Functor Box where\n",
-            "  map f b = case b of\n",
+            "  fmap f b = case b of\n",
             "    Box x -> Box (f x)\n",
             "instance Foldable Box where\n",
             "  foldl f z b = case b of\n",
@@ -454,9 +467,9 @@ mod tests {
         // against both a user-declared custom instance and the builtin
         // List.
         let cs = decls(concat!(
-            "type Box a = Box a\n",
+            "data Box a = Box a\n",
             "instance Functor Box where\n",
-            "  map f b = case b of\n",
+            "  fmap f b = case b of\n",
             "    Box x -> Box (f x)\n",
             "instance Foldable Box where\n",
             "  foldl f z b = case b of\n",
@@ -481,7 +494,7 @@ mod tests {
         // constraint is genuinely enforced, not vacuously accepted just
         // because the signature parses.
         let cs = decls(concat!(
-            "type Box a = Box a\n",
+            "data Box a = Box a\n",
             "countIt :: Foldable f => f Int -> Int\n",
             "countIt xs = length xs\n",
             "bad :: Int\n",
@@ -501,11 +514,11 @@ mod tests {
         // Monad-constrained `f` (Monad implies Applicative, §10.3, so
         // `pure` is covered by the same `given` fact), called against a
         // user-declared custom instance, a builtin Maybe, and a builtin
-        // Result.
+        // Either.
         let cs = decls(concat!(
-            "type Box a = Box a\n",
+            "data Box a = Box a\n",
             "instance Functor Box where\n",
-            "  map f b = case b of\n",
+            "  fmap f b = case b of\n",
             "    Box x -> Box (f x)\n",
             "instance Applicative Box where\n",
             "  pure x = Box x\n",
@@ -520,8 +533,8 @@ mod tests {
             "throughBox = passThrough (Box 5)\n",
             "throughMaybe :: Maybe Int\n",
             "throughMaybe = passThrough (Just 5)\n",
-            "throughResult :: Result String Int\n",
-            "throughResult = passThrough (Ok 5)\n",
+            "throughResult :: Either String Int\n",
+            "throughResult = passThrough (Right 5)\n",
         ));
         let errors = check_module(&cs);
         assert!(errors.is_empty(), "{errors:?}");
@@ -532,15 +545,15 @@ mod tests {
         // `traverse`'s own `f` (spec §10.5) is a second constructor
         // variable, distinct from `Self`/`t` (`Box` here) -- this proves
         // both that the method body type-checks against its own `f`
-        // (`map Box (f x)` needs `Functor f`, granted transitively from
+        // (`fmap Box (f x)` needs `Functor f`, granted transitively from
         // the method's own `Applicative f` given fact via the ordinary
         // Applicative-implies-Functor superclass closure, §10.3) and that
         // a real call site correctly infers `f` all the way to a concrete
         // `Maybe`.
         let cs = decls(concat!(
-            "type Box a = Box a\n",
+            "data Box a = Box a\n",
             "instance Functor Box where\n",
-            "  map f b = case b of\n",
+            "  fmap f b = case b of\n",
             "    Box x -> Box (f x)\n",
             "instance Foldable Box where\n",
             "  foldl f z b = case b of\n",
@@ -550,7 +563,7 @@ mod tests {
             "  length b = 1\n",
             "instance Traversable Box where\n",
             "  traverse f b = case b of\n",
-            "    Box x -> map Box (f x)\n",
+            "    Box x -> fmap Box (f x)\n",
             "useTraverse :: Box Int -> Maybe (Box Int)\n",
             "useTraverse b = traverse (\\x -> Just x) b\n",
         ));
@@ -562,7 +575,7 @@ mod tests {
     fn traverse_rejects_a_type_with_no_traversable_instance() {
         // `Box` has no declared `Traversable` instance at all.
         let cs = decls(concat!(
-            "type Box a = Box a\n",
+            "data Box a = Box a\n",
             "bad :: Box Int -> Maybe (Box Int)\n",
             "bad b = traverse (\\x -> Just x) b\n",
         ));
@@ -576,7 +589,7 @@ mod tests {
     #[test]
     fn a_derived_eq_ord_show_adt_type_checks_end_to_end() {
         let cs = decls(concat!(
-            "type Shape\n",
+            "data Shape\n",
             "  = Circle Float\n",
             "  | Rectangle Float Float\n",
             "  deriving (Eq, Ord, Show)\n",
@@ -596,7 +609,7 @@ mod tests {
         // Superclass checking applies to a derived instance exactly like a
         // hand-written one -- no special-casing needed in
         // build_instance_table's own two passes.
-        let cs = decls("type Shape\n  = Circle Float\n  deriving (Ord)\n");
+        let cs = decls("data Shape\n  = Circle Float\n  deriving (Ord)\n");
         let errors = check_module(&cs);
         assert!(errors.iter().any(|e| matches!(
             &e.kind,
@@ -608,7 +621,7 @@ mod tests {
     #[test]
     fn deriving_an_interface_a_hand_written_instance_already_has_is_a_duplicate() {
         let cs = decls(concat!(
-            "type Shape\n",
+            "data Shape\n",
             "  = Circle Float\n",
             "  deriving (Eq)\n",
             "instance Eq Shape where\n",
@@ -624,7 +637,7 @@ mod tests {
     #[test]
     fn a_generic_derived_eq_recurses_into_its_own_type_parameter() {
         let cs = decls(concat!(
-            "type Box a = Box a\n",
+            "data Box a = Box a\n",
             "  deriving (Eq)\n",
             "sameBox :: Box Int -> Box Int -> Bool\n",
             "sameBox a b = a == b\n",
@@ -636,8 +649,8 @@ mod tests {
     #[test]
     fn a_generic_derived_eq_rejects_a_type_argument_with_no_eq_instance() {
         let cs = decls(concat!(
-            "type NoEq = NoEq (Int -> Int)\n",
-            "type Box a = Box a\n",
+            "data NoEq = NoEq (Int -> Int)\n",
+            "data Box a = Box a\n",
             "  deriving (Eq)\n",
             "bad :: Box NoEq -> Box NoEq -> Bool\n",
             "bad a b = a == b\n",
@@ -674,7 +687,7 @@ mod tests {
         // `Max a`'s Semigroup instance requires `Ord a`; under `Ord a =>` that
         // requirement must resolve against the rigid `a`'s given interfaces.
         let cs = decls(concat!(
-            "type Max a = Max a\n",
+            "data Max a = Max a\n",
             "instance Ord a => Semigroup (Max a) where\n",
             "  (<>) x y = case (x, y) of\n",
             "    (Max a, Max b) -> if a > b then x else y\n",
@@ -693,7 +706,7 @@ mod tests {
         // Self-referential version of the above: `Show (Tree a)`'s body calls
         // `show` on child trees, resolved against the rigid, given-only `a`.
         let cs = decls(concat!(
-            "type Tree a = Leaf | Node (Tree a) a (Tree a)\n",
+            "data Tree a = Leaf | Node (Tree a) a (Tree a)\n",
             "instance Show a => Show (Tree a) where\n",
             "  show t = case t of\n",
             "    Leaf -> \".\"\n",
@@ -708,9 +721,9 @@ mod tests {
     }
 
     #[test]
-    fn a_custom_ord_instance_on_a_record_alias_is_rejected_in_v0() {
+    fn a_custom_ord_instance_on_a_record_type_checks() {
         let cs = decls(concat!(
-            "type alias Point = { x : Float, y : Float }\n",
+            "data Point = Point { x :: Float, y :: Float }\n",
             "magnitude :: Point -> Float\n",
             "magnitude p = p.x * p.x + p.y * p.y\n",
             "instance Eq Point where\n",
@@ -721,26 +734,33 @@ mod tests {
             "closerToOrigin a b = if a < b then a else b\n",
         ));
         let errors = check_module(&cs);
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    #[test]
+    fn a_record_has_no_instance_it_did_not_derive_or_declare() {
+        let cs = decls(concat!(
+            "data Point = Point { x :: Float, y :: Float }\n",
+            "same :: Point -> Point -> Bool\n",
+            "same a b = a == b\n",
+        ));
+        let errors = check_module(&cs);
         assert!(
-            errors.iter().any(|e| matches!(
-                e.kind,
-                crate::error::TypeErrorKind::InstanceTargetNotNominal { .. }
-            )),
+            errors.iter().any(|e| matches!(&e.kind, crate::error::TypeErrorKind::NoInstance { interface, .. } if interface == "Eq")),
             "{errors:?}"
         );
     }
 
     #[test]
     fn a_custom_num_instance_on_a_nominal_record_wrapper_type_checks_end_to_end() {
-        // A nominal wrapper owns custom arithmetic; its record payload
-        // still uses ordinary field access and structural typing.
+        // A record type owns custom arithmetic.
         let cs = decls(concat!(
-            "type Vector2 = Vector2 { x : Float, y : Float }\n",
+            "data Vector2 = Vector2 { x :: Float, y :: Float }\n",
             "instance Num Vector2 where\n",
-            "  (+) (Vector2 a) (Vector2 b) = Vector2 { x = a.x + b.x, y = a.y + b.y }\n",
-            "  (-) (Vector2 a) (Vector2 b) = Vector2 { x = a.x - b.x, y = a.y - b.y }\n",
-            "  (*) (Vector2 a) (Vector2 b) = Vector2 { x = a.x * b.x, y = a.y * b.y }\n",
-            "  negate (Vector2 v) = Vector2 { x = 0.0 - v.x, y = 0.0 - v.y }\n",
+            "  (+) a b = Vector2 { x = a.x + b.x, y = a.y + b.y }\n",
+            "  (-) a b = Vector2 { x = a.x - b.x, y = a.y - b.y }\n",
+            "  (*) a b = Vector2 { x = a.x * b.x, y = a.y * b.y }\n",
+            "  negate v = Vector2 { x = 0.0 - v.x, y = 0.0 - v.y }\n",
             "  abs v = v\n",
             "  signum v = v\n",
             "  fromInteger n = Vector2 { x = fromInteger n, y = fromInteger n }\n",
@@ -752,20 +772,16 @@ mod tests {
     }
 
     #[test]
-    fn an_open_row_polymorphic_record_still_cant_take_a_custom_instance() {
-        // `HasX a = { a | x : Float }` is a genuinely open row -- there's
-        // no fixed, exact shape to match a custom instance's own declared
-        // target against. Like closed records, it cannot own a custom
-        // instance in v0.
+    fn a_parameterized_record_takes_a_custom_instance() {
         let cs = decls(concat!(
-            "type alias HasX a = { a | x : Float }\n",
-            "instance Eq (HasX a) where\n",
+            "data Tagged a = Tagged { x :: Float, tag :: a }\n",
+            "instance Eq (Tagged a) where\n",
             "  (==) p q = p.x == q.x\n",
+            "same :: Tagged String -> Bool\n",
+            "same p = p == p { tag = \"other\" }\n",
         ));
         let errors = check_module(&cs);
-        assert!(errors.iter().any(
-            |e| matches!(&e.kind, crate::error::TypeErrorKind::InstanceTargetNotNominal { interface } if interface == "Eq")
-        ), "{errors:?}");
+        assert!(errors.is_empty(), "{errors:?}");
     }
 
     #[test]
@@ -802,12 +818,12 @@ mod tests {
         // A custom Num instance elsewhere in the module must not change
         // plain-Int-literal defaulting for code that never touches it.
         let cs = decls(concat!(
-            "type Vector2 = Vector2 { x : Float, y : Float }\n",
+            "data Vector2 = Vector2 { x :: Float, y :: Float }\n",
             "instance Num Vector2 where\n",
-            "  (+) (Vector2 a) (Vector2 b) = Vector2 { x = a.x + b.x, y = a.y + b.y }\n",
-            "  (-) (Vector2 a) (Vector2 b) = Vector2 { x = a.x - b.x, y = a.y - b.y }\n",
-            "  (*) (Vector2 a) (Vector2 b) = Vector2 { x = a.x * b.x, y = a.y * b.y }\n",
-            "  negate (Vector2 v) = Vector2 { x = 0.0 - v.x, y = 0.0 - v.y }\n",
+            "  (+) a b = Vector2 { x = a.x + b.x, y = a.y + b.y }\n",
+            "  (-) a b = Vector2 { x = a.x - b.x, y = a.y - b.y }\n",
+            "  (*) a b = Vector2 { x = a.x * b.x, y = a.y * b.y }\n",
+            "  negate v = Vector2 { x = 0.0 - v.x, y = 0.0 - v.y }\n",
             "  abs v = v\n",
             "  signum v = v\n",
             "  fromInteger n = Vector2 { x = fromInteger n, y = fromInteger n }\n",
@@ -847,11 +863,11 @@ mod tests {
     #[test]
     fn map_get_insert_and_empty_type_check_end_to_end() {
         // collections/word-count-attempt.knot's own motivating case:
-        // Map.get/Map.insert/Map.empty didn't exist at all.
+        // Map.lookup/Map.insert/Map.empty didn't exist at all.
         let cs = decls(concat!(
             "countWord :: String -> Map.Map String Int -> Map.Map String Int\n",
             "countWord word counts =\n",
-            "  case Map.get word counts of\n",
+            "  case Map.lookup word counts of\n",
             "    Just n -> Map.insert word (n + 1) counts\n",
             "    Nothing -> Map.insert word 1 counts\n",
             "countAll :: List String -> Map.Map String Int\n",
@@ -871,9 +887,9 @@ mod tests {
         // checked against the real instance table, reporting a plain
         // `NoInstance`, not `NoInstanceForRigid`.
         let cs = decls(concat!(
-            "type NoEqType = NoEqType Float\n",
+            "data NoEqType = NoEqType Float\n",
             "bad :: NoEqType -> Map.Map NoEqType Int -> Maybe Int\n",
-            "bad key m = Map.get key m\n",
+            "bad key m = Map.lookup key m\n",
         ));
         let errors = check_module(&cs);
         assert!(
@@ -889,9 +905,9 @@ mod tests {
         // A `let` inside an instance method body computing intermediate values
         // with `div`/`mod` must not be treated as ambiguous.
         let cs = decls(concat!(
-            "type Money a = Money { cents : a }\n",
+            "data Money a = Money { cents :: a }\n",
             "instance (Integral a, Show a) => Show (Money a) where\n",
-            "  show (Money m) =\n",
+            "  show m =\n",
             "    let\n",
             "        dollars = div m.cents 100\n",
             "        remainder = mod m.cents 100\n",
@@ -911,7 +927,7 @@ mod tests {
         // Vec<TypeError> (all ~30 of check_module's own existing callers)
         // correctly keeps seeing this as a clean type-check.
         let cs = decls(concat!(
-            "type Shape = Circle Float | Square Float | Triangle Float Float Float\n",
+            "data Shape = Circle Float | Square Float | Triangle Float Float Float\n",
             "area :: Shape -> Float\n",
             "area shape = case shape of\n",
             "  Circle r -> 3.14159 * r * r\n",

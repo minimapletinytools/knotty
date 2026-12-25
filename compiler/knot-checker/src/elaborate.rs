@@ -95,7 +95,7 @@ fn resolve_lookup(
 
 /// Walks every `TExpr` node reachable from `typed`, resolving whatever
 /// obligations it carries -- either directly on the node (`BinOp`/
-/// `Negate`) or via `obligations`, keyed by the node's own `ty` (`Var`/
+/// `Section`/`Negate`) or via `obligations`, keyed by the node's own `ty` (`Var`/
 /// `Ctor`). `TPattern` is never walked: per `ast.rs`'s own doc comment, a
 /// data constructor's scheme never has `constraints` in this language, so a
 /// pattern can never carry an obligation to resolve in the first place.
@@ -154,7 +154,7 @@ fn walk_expr(
                 errors,
             );
         }
-        TExpr::Negate(inner, op_ty) => {
+        TExpr::Negate(inner, op_ty) | TExpr::Section(_, _, inner, op_ty) => {
             recurse(inner, resolved, errors);
             resolve_lookup(
                 sub,
@@ -214,7 +214,7 @@ fn walk_expr(
                 recurse(el, resolved, errors);
             }
         }
-        TExpr::Record(fields) => {
+        TExpr::Record(_, fields) => {
             for (_, e) in fields {
                 recurse(e, resolved, errors);
             }
@@ -269,7 +269,10 @@ mod tests {
         let (mut env, table) = crate::prelude::seed(&mut sub);
         crate::constrain::decl::seed_user_constructors(&mut sub, &mut env, &cs);
         let (tree, members) = crate::constrain::decl::constrain_module(&mut sub, &cs);
-        let result = crate::solve::solve_module(&mut sub, &mut env, &table, &tree);
+        let records = crate::record::RecordTable::for_module(&cs, &[], |name| {
+            knot_canonical::ast::Ref::TopLevel(name.to_string())
+        });
+        let result = crate::solve::solve_module(&mut sub, &mut env, &table, &records, &tree);
         Solved {
             sub,
             table,

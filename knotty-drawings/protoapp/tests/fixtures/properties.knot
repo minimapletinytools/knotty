@@ -1,6 +1,6 @@
-module Drawing exposing (..)
-import KnottyDrawings exposing (..)
-import Types exposing (..)
+module Drawing where
+import KnottyDrawings
+import Types
 
 program = svg 500 400
     [ rect 20 20 80 60 |> set_fill_paint (Solid tomato) |> set_opacity 1

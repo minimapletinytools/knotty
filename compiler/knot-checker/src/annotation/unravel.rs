@@ -5,13 +5,14 @@ use crate::{
     interface::instance::{resolve, Evidence, InstanceTable},
     predicate,
     print::print_type,
+    record::RecordTable,
     solve::{free_vars, instantiate},
     ty::{Scheme, Structure},
     unify::{structure_children, unify},
     var::{Substitution, TypeVarId},
 };
 use knot_canonical::ast::Ref;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 /// Callback positions are supplied by the caller. Their functions are fixed capabilities, not
 /// editable values requiring an Eq/function-valued Constriction dictionary.
@@ -29,7 +30,7 @@ pub enum UnravelArgument {
 /// Type IDs belong to the owning registered/selected rule's substitution.
 #[derive(Clone, Debug)]
 pub struct CallbackContract {
-    /// The companion takes plain values, not `{ value, pinned }` feeds. Always
+    /// The companion takes plain values, not `Feed`s. Always
     /// so for a callback of one argument.
     pub plain: bool,
     pub argument: usize,
@@ -44,7 +45,7 @@ pub struct CallbackContract {
 
 #[derive(Debug)]
 pub struct RegisteredRule {
-    /// The rule takes plain values, not `{ value, pinned }` feeds. Always so
+    /// The rule takes plain values, not `Feed`s. Always so
     /// for a rule with one input: a single input has no other input to route
     /// around a pin to.
     pub plain: bool,
@@ -83,21 +84,39 @@ pub struct RegistrationError {
     pub message: String,
 }
 
+/// `Feed input`.
+fn feed(sub: &mut Substitution, input: TypeVarId) -> TypeVarId {
+    sub.fresh_bound(Structure::App(Ref::Builtin("Feed".into()), vec![input]))
+}
+
+fn is_feed(sub: &mut Substitution, ty: TypeVarId) -> bool {
+    matches!(sub.head_normal(ty), Some(Structure::App(head, _)) if head == Ref::Builtin("Feed".into()))
+}
+
+/// The `forward` and `unravel` field types of `ty`, if it is a companion: a
+/// record with exactly those two fields, such as the Prelude's `Unraveller`.
+pub fn companion_fields(
+    sub: &mut Substitution,
+    records: &RecordTable,
+    ty: TypeVarId,
+) -> Option<(TypeVarId, TypeVarId)> {
+    let (info, types) = records.fields_of(sub, ty)?;
+    if types.len() != 2 {
+        return None;
+    }
+    Some((types[info.index("forward")?], types[info.index("unravel")?]))
+}
+
 /// Whether a rule's first parameter is for a callback: a companion record, or
 /// the callback itself as a plain function.
-pub fn has_companion_prefix(sub: &Substitution, scheme: &Scheme) -> bool {
+pub fn has_companion_prefix(sub: &Substitution, records: &RecordTable, scheme: &Scheme) -> bool {
     let mut sub = sub.clone();
     let Some(Structure::Fn(parameter, _)) = sub.head_normal(scheme.ty) else {
         return false;
     };
-    let (fields, extension) = match sub.head_normal(parameter) {
-        Some(Structure::Record(fields, extension)) => (fields, extension),
-        // A callback taken as the plain function. Feeds are never functions.
-        Some(Structure::Fn(..)) => return true,
-        _ => return false,
-    };
-    let (fields, _) = crate::interface::instance::flatten_record(&mut sub, fields, extension);
-    fields.contains_key("forward") && fields.contains_key("unravel")
+    // A callback taken as the plain function. Feeds are never functions.
+    matches!(sub.head_normal(parameter), Some(Structure::Fn(..)))
+        || companion_fields(&mut sub, records, parameter).is_some()
 }
 
 /// All type IDs and schemes must belong to `sub`. Forward input/output and
@@ -108,12 +127,13 @@ pub fn has_companion_prefix(sub: &Substitution, scheme: &Scheme) -> bool {
 pub fn register_and_select_unary(
     sub: &Substitution,
     table: &InstanceTable,
+    records: &RecordTable,
     rules: &[Scheme],
     input: TypeVarId,
     output: TypeVarId,
     request: TypeVarId,
 ) -> Result<RuleSelection, RegistrationError> {
-    register_and_select(sub, table, rules, &[input], output, request)
+    register_and_select(sub, table, records, rules, &[input], output, request)
 }
 
 /// Arguments are explicit: a unary tuple argument is not a multiargument call.
@@ -121,6 +141,7 @@ pub fn register_and_select_unary(
 pub fn register_and_select(
     sub: &Substitution,
     table: &InstanceTable,
+    records: &RecordTable,
     rules: &[Scheme],
     inputs: &[TypeVarId],
     output: TypeVarId,
@@ -129,6 +150,7 @@ pub fn register_and_select(
     register_and_select_with_companions(
         sub,
         table,
+        records,
         rules,
         &inputs
             .iter()
@@ -140,7 +162,7 @@ pub fn register_and_select(
     )
 }
 
-/// Higher-order rules receive one leading `{ forward, unravel }` companion per
+/// Higher-order rules receive one leading companion record (`Unraveller`) per
 /// callback, in forward-argument order, then the ordinary grouped value states
 /// and output request. Explicit packages must be concrete; inferred packages
 /// specialize independently for each rule from forward types and the request.
@@ -149,6 +171,7 @@ pub fn register_and_select(
 pub fn register_and_select_with_companions(
     sub: &Substitution,
     table: &InstanceTable,
+    records: &RecordTable,
     rules: &[Scheme],
     arguments: &[UnravelArgument],
     output: TypeVarId,
@@ -164,7 +187,7 @@ pub fn register_and_select_with_companions(
                 parameters.push((index, *forward, None));
             }
             UnravelArgument::Callback { forward, companion } => {
-                check_companion(&mut base, table, index, *forward, *companion, false).map_err(
+                check_companion(&mut base, table, records, index, *forward, *companion, false).map_err(
                     |message| RegistrationError {
                         rule: None,
                         message,
@@ -182,14 +205,7 @@ pub fn register_and_select_with_companions(
     }
     let states: Vec<_> = inputs
         .iter()
-        .map(|&input| {
-            let pinned =
-                base.fresh_bound(Structure::App(Ref::Builtin("Maybe".into()), vec![input]));
-            base.fresh_bound(Structure::Record(
-                BTreeMap::from([("value".into(), input), ("pinned".into(), pinned)]),
-                None,
-            ))
-        })
+        .map(|&input| feed(&mut base, input))
         .collect();
     let group = |sub: &mut Substitution, types: &[TypeVarId]| {
         if types.len() == 1 {
@@ -215,6 +231,7 @@ pub fn register_and_select_with_companions(
         let contract = register(
             &base,
             table,
+            records,
             scheme,
             input,
             output,
@@ -259,6 +276,7 @@ pub fn register_and_select_with_companions(
                         check_companion(
                             &mut matched,
                             table,
+                            records,
                             callback.argument,
                             forward,
                             callback.companion,
@@ -294,9 +312,11 @@ pub fn register_and_select_with_companions(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn register(
     sub: &Substitution,
     table: &InstanceTable,
+    records: &RecordTable,
     scheme: &Scheme,
     input: TypeVarId,
     output: TypeVarId,
@@ -324,14 +344,10 @@ fn register(
             unify(&mut sub, parameter, companion)
                 .map_err(|_| format!("incompatible unravel companion for argument {argument}"))?;
         }
-        let Some(Structure::Record(fields, extension)) = sub.head_normal(parameter) else {
+        let Some((package_forward, _)) = companion_fields(&mut sub, records, parameter) else {
             return Err("unravel rule must accept a companion for each inferred callback; use explicit callback registration to disambiguate positions".into());
         };
-        let (fields, _) = crate::interface::instance::flatten_record(&mut sub, fields, extension);
-        let Some(package_forward) = fields.get("forward") else {
-            return Err("unravel rule is missing a callback companion; use explicit callback registration to disambiguate positions".into());
-        };
-        unify(&mut sub, *package_forward, forward)
+        unify(&mut sub, package_forward, forward)
             .map_err(|_| format!("incompatible unravel companion for argument {argument}"))?;
         callbacks.push((argument, forward, parameter));
         body = rest;
@@ -359,17 +375,14 @@ fn register(
         // Decide by how the rule is written, before unifying: a type
         // variable would unify with a feed as readily as with a value.
         let written_as_feeds = match sub.head_normal(state) {
-            Some(Structure::Tuple(parts)) => parts.iter().all(|part| {
-                matches!(sub.head_normal(*part), Some(Structure::Record(fields, _))
-                    if fields.contains_key("value") && fields.contains_key("pinned"))
-            }),
+            Some(Structure::Tuple(parts)) => parts.iter().all(|part| is_feed(&mut sub, *part)),
             // Not written out at all (a rule that ignores its inputs).
             None => true,
             _ => false,
         };
         let wanted = if written_as_feeds { expected_state } else { input };
         unify(&mut sub, state, wanted).map_err(|_| {
-            "rule input must be a tuple with one value, or one { value : a, pinned : Maybe a } feed, per forward argument"
+            "rule input must be a tuple with one value, or one `Feed a`, per forward argument"
                 .to_string()
         })?;
         !written_as_feeds
@@ -383,13 +396,8 @@ fn register(
             .find(|(index, _, _)| index == argument)
             .and_then(|(_, _, explicit)| *explicit);
         if explicit.is_none() {
-            if let Some(Structure::Record(fields, _)) = sub.head_normal(*companion) {
-                default_callback_requests(
-                    &mut sub,
-                    *forward,
-                    fields.get("unravel").copied(),
-                    &request_vars,
-                )?;
+            if let Some((_, unravel)) = companion_fields(&mut sub, records, *companion) {
+                default_callback_requests(&mut sub, *forward, Some(unravel), &request_vars)?;
             }
         }
     }
@@ -419,7 +427,7 @@ fn register(
     let callbacks = callbacks
         .into_iter()
         .map(|(argument, forward, companion)| {
-            check_companion(&mut sub, table, argument, forward, companion, true)
+            check_companion(&mut sub, table, records, argument, forward, companion, true)
         })
         .collect::<Result<Vec<_>, _>>()?;
     // Validation is a protocol requirement, even when the rule's own body
@@ -501,6 +509,7 @@ fn default_callback_requests(
 fn check_companion(
     sub: &mut Substitution,
     table: &InstanceTable,
+    records: &RecordTable,
     argument: usize,
     forward: TypeVarId,
     companion: TypeVarId,
@@ -509,20 +518,17 @@ fn check_companion(
     if !closed(sub, forward) || (!generic && !closed(sub, companion)) {
         return Err("callback and companion types must be known before unravel dispatch".into());
     }
-    let Some(Structure::Record(fields, extension)) = sub.head_normal(companion) else {
-        return Err("a companion must be a closed { forward, unravel } record".into());
+    let Some((companion_forward, companion_unravel)) = companion_fields(sub, records, companion)
+    else {
+        return Err(
+            "a companion must be a record with exactly forward and unravel fields, such as Unraveller"
+                .into(),
+        );
     };
-    let (fields, extension) = crate::interface::instance::flatten_record(sub, fields, extension);
-    if extension.is_some() {
-        return Err("a companion must have a closed record type".into());
-    }
-    if fields.len() != 2 || !fields.contains_key("forward") || !fields.contains_key("unravel") {
-        return Err("a companion must have exactly forward and unravel fields".into());
-    }
-    if !predicate::same(sub, fields["forward"], forward) {
+    if !predicate::same(sub, companion_forward, forward) {
         return Err("companion forward type does not match the callback argument".into());
     }
-    let Some(Structure::Fn(state, rest)) = sub.head_normal(fields["unravel"]) else {
+    let Some(Structure::Fn(state, rest)) = sub.head_normal(companion_unravel) else {
         return Err("companion unravel field must accept the callback's inputs".into());
     };
     // The callback's own type says how many arguments one call takes.
@@ -546,11 +552,7 @@ fn check_companion(
             return Err("callbacks that accept functions are not supported yet".into());
         }
         inputs.push(input);
-        let pinned = sub.fresh_bound(Structure::App(Ref::Builtin("Maybe".into()), vec![input]));
-        states.push(sub.fresh_bound(Structure::Record(
-            BTreeMap::from([("value".into(), input), ("pinned".into(), pinned)]),
-            None,
-        )));
+        states.push(feed(sub, input));
         output = rest;
     }
     if matches!(sub.head_normal(output), Some(Structure::Fn(..))) {

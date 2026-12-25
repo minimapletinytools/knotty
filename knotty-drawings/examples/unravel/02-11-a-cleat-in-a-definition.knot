@@ -5,10 +5,10 @@
 --   cleat is in dot, so the set_stroke_width is added there and both circles get it.
 -- check: edit 0 stroke.width 4
 -- source: dot = @cleat (circle 0 0 24 |> set_fill tomato) |> set_stroke_width (4.0)
-module Story exposing (..)
+module Story where
 
-import KnottyDrawings exposing (..)
-import Types exposing (..)
+import KnottyDrawings
+import Types
 
 dot :: Node
 dot = @cleat (circle 0 0 24 |> set_fill tomato)

@@ -71,9 +71,10 @@ fn normalized_key(
                 pending.push(a);
                 pending.push(b);
             }
-            CExpr::Lambda(_, body) | CExpr::Negate(body) | CExpr::FieldAccess(body, _) => {
-                pending.push(body)
-            }
+            CExpr::Lambda(_, body)
+            | CExpr::Negate(body)
+            | CExpr::Section(_, _, body)
+            | CExpr::FieldAccess(body, _) => pending.push(body),
             CExpr::If(c, a, b) => {
                 pending.push(c);
                 pending.push(a);
@@ -97,7 +98,7 @@ fn normalized_key(
                 }
             }
             CExpr::List(values) | CExpr::Tuple(values) => pending.extend(values),
-            CExpr::Record(fields) => pending.extend(fields.iter().map(|(_, e)| e)),
+            CExpr::Record(_, fields) => pending.extend(fields.iter().map(|(_, e)| e)),
             CExpr::RecordUpdate(base, fields) => {
                 pending.push(base);
                 pending.extend(fields.iter().map(|(_, e)| e));

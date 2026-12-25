@@ -66,17 +66,6 @@ pub fn build(
             let elems = elems.iter().map(|e| build(sub, e, vars, make)).collect();
             sub.fresh_bound(Structure::Tuple(elems))
         }
-        Type::Record(fields, ext) => {
-            let fields = fields
-                .iter()
-                .map(|(n, t)| (n.clone(), build(sub, t, vars, make)))
-                .collect();
-            let ext = ext.as_ref().map(|n| match lookup(sub, n, vars, make) {
-                VarBinding::Ty(id) => id,
-                VarBinding::Ctor(..) => unreachable!("a row variable is never a constructor"),
-            });
-            sub.fresh_bound(Structure::Record(fields, ext))
-        }
         Type::Unit => sub.fresh_bound(Structure::Unit),
     }
 }

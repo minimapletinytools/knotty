@@ -40,7 +40,7 @@ pub(super) enum V {
     Decimal(u32),
     Tuple(Block),
     /// A layout of `Code::layouts` and one cell per field of the layout.
-    Record(u32, Block),
+    Dict(u32, Block),
     /// A lambda of `Code::lams` and the frame it closes over.
     Closure(u32, Env),
     /// An index into `Heap::partials`.

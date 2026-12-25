@@ -3,9 +3,9 @@
 -- status: works
 -- try: Move the first circle. The last number in the list changes. take and drop work the same way.
 -- check: edit 0 cx 200
-module Story exposing (..)
+module Story where
 
-import KnottyDrawings exposing (..)
-import Types exposing (..)
+import KnottyDrawings
+import Types
 
 program = svg 240 160 (map (\x -> circle x 80 18 |> set_fill tomato) (reverse [50, 120, 190]))

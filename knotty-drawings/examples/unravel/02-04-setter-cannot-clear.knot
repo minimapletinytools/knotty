@@ -6,9 +6,9 @@
 --   the request would reach set_fill, snag there, and be refused.
 -- check: edit 0 fill.paint null
 -- source: |> set_fill tomato |> set_stroke dark_gray |> cleat |> set_no_fill]
-module Story exposing (..)
+module Story where
 
-import KnottyDrawings exposing (..)
-import Types exposing (..)
+import KnottyDrawings
+import Types
 
 program = svg 240 160 [circle 120 80 45 |> set_fill tomato |> set_stroke dark_gray |> cleat]

@@ -3,11 +3,13 @@
 -- status: works
 -- try: Move the circle. The field in the record changes.
 -- check: edit 0 cx 140
-module Story exposing (..)
+module Story where
 
-import KnottyDrawings exposing (..)
-import Types exposing (..)
+import KnottyDrawings
+import Types
 
-dot = { x = 80, y = 80, radius = 30 }
+data Dot = Dot { x :: Float, y :: Float, radius :: Float } deriving Eq
+
+dot = Dot { x = 80, y = 80, radius = 30 }
 
 program = svg 240 160 [circle dot.x dot.y dot.radius |> set_fill tomato]

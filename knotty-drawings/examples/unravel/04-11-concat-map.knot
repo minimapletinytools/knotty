@@ -3,10 +3,10 @@
 -- status: works
 -- try: Move a top circle. Its partner below moves too: both come from one number.
 -- check: edit 2 cx 100
-module Story exposing (..)
+module Story where
 
-import KnottyDrawings exposing (..)
-import Types exposing (..)
+import KnottyDrawings
+import Types
 
 program = svg 240 160
     (concatMap

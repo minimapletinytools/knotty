@@ -8,8 +8,8 @@ const { chromium } = require('playwright');
 const app = path.resolve(__dirname, '..'), library = path.dirname(app);
 const temp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'do-bands-')));
 const file = path.join(temp, 'DoBands.knot');
-const original = `module DoBands exposing (..)
-import KnottyDrawings exposing (..)
+const original = `module DoBands where
+import KnottyDrawings
 
 steps :: Maybe Int -> Maybe Int
 steps mx = do

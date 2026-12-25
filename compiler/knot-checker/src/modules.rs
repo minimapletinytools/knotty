@@ -12,7 +12,7 @@ use knot_canonical::{
     ast::{CDecl, CType, Ref},
     env::{CtorInfo, ModuleInterface},
 };
-use knot_syntax::ast::decl::{Decl, ExposedItem, Exposing, Fixity, Module};
+use knot_syntax::ast::decl::{Decl, ExposedItem, Exports, Fixity, Module};
 use std::collections::{HashMap, HashSet};
 
 #[derive(Debug)]
@@ -22,6 +22,8 @@ pub struct CheckedInterface {
     pub aliases: HashMap<String, (Vec<String>, CType)>,
     pub fixities: HashMap<String, Fixity>,
     pub constructors: HashMap<String, CtorInfo>,
+    /// The records whose constructor is exported, as an importer names them.
+    pub records: Vec<crate::record::RecordInfo>,
     pub(crate) kinds: HashMap<Ref, Kind>,
     pub(crate) instances: Vec<(String, Ref, InstanceEntry)>,
     substitution: Substitution,
@@ -42,7 +44,7 @@ pub fn exported_names(raw: &Module) -> Result<ModuleInterface, String> {
             Decl::TypeAlias(n, _, _) => {
                 all.types.insert(n.clone());
             }
-            Decl::TypeDecl(n, _, variants, _) => {
+            Decl::TypeDecl(n, _, variants, _, _) => {
                 all.types.insert(n.clone());
                 all.constructors
                     .insert(n.clone(), variants.iter().map(|(n, _)| n.clone()).collect());
@@ -53,15 +55,17 @@ pub fn exported_names(raw: &Module) -> Result<ModuleInterface, String> {
             _ => {}
         }
     }
-    select_exports(&all, &raw.exposing)
+    select_exports(&all, &raw.exports)
 }
 
-/// Also used to validate an import's exposing list, even if a name is never used.
+/// Return the exports that `list` names, or an error for a name that isn't
+/// among them or is listed twice. Import and `hiding` lists are checked with
+/// this too, even if a name is never used.
 pub fn select_exports(
     all: &ModuleInterface,
-    exposing: &Exposing,
+    list: &Exports,
 ) -> Result<ModuleInterface, String> {
-    let Exposing::Some(items) = exposing else {
+    let Exports::Some(items) = list else {
         return Ok(all.clone());
     };
     let mut result = ModuleInterface::default();
@@ -72,7 +76,7 @@ pub fn select_exports(
             ExposedItem::TypeOnly(n) | ExposedItem::TypeWithVariants(n) => ("type", n),
         };
         if !seen.insert((space, name)) {
-            return Err(format!("duplicate exposed {space} {name}"));
+            return Err(format!("duplicate {space} {name}"));
         }
         match item {
             ExposedItem::Value(n) if all.values.contains(n) => {
@@ -117,12 +121,6 @@ fn qualify_type(ty: &CType, module: &[String]) -> CType {
             Box::new(qualify_type(b, module)),
         ),
         CType::Tuple(ts) => CType::Tuple(ts.iter().map(|t| qualify_type(t, module)).collect()),
-        CType::Record(fs, ext) => CType::Record(
-            fs.iter()
-                .map(|(n, t)| (n.clone(), qualify_type(t, module)))
-                .collect(),
-            ext.clone(),
-        ),
         CType::VarApp(n, ts) => CType::VarApp(
             n.clone(),
             ts.iter().map(|t| qualify_type(t, module)).collect(),
@@ -139,12 +137,35 @@ impl CheckedInterface {
         let exports = exported_names(raw)?;
         let mut aliases = HashMap::new();
         let mut constructors = HashMap::new();
+        let mut records = Vec::new();
         for d in &program.canonical.decls {
             match &d.node {
                 CDecl::TypeAlias(n, ps, body) if exports.types.contains(n) => {
                     aliases.insert(n.clone(), (ps.clone(), qualify_type(body, &raw.name)));
                 }
-                CDecl::TypeDecl(n, _, variants, _) => {
+                CDecl::TypeDecl(n, params, variants, _, record) => {
+                    let imported = |name: &str| Ref::Imported {
+                        module: raw.name.clone(),
+                        name: name.to_string(),
+                    };
+                    if let (Some(names), Some(true)) = (
+                        record,
+                        exports
+                            .constructors
+                            .get(n)
+                            .map(|cs| cs.contains(&variants[0].0)),
+                    ) {
+                        records.push(crate::record::RecordInfo {
+                            ty: imported(n),
+                            ctor: imported(&variants[0].0),
+                            params: params.clone(),
+                            fields: names
+                                .iter()
+                                .cloned()
+                                .zip(variants[0].1.iter().map(|t| qualify_type(t, &raw.name)))
+                                .collect(),
+                        });
+                    }
                     for (ctor, fields) in variants {
                         if exports
                             .constructors
@@ -156,6 +177,7 @@ impl CheckedInterface {
                                 CtorInfo {
                                     arity: fields.len(),
                                     type_name: n.clone(),
+                                    fields: record.clone(),
                                 },
                             );
                         }
@@ -238,6 +260,7 @@ impl CheckedInterface {
             aliases,
             fixities,
             constructors,
+            records,
             instances,
             kinds: program
                 .kinds
@@ -320,10 +343,6 @@ fn copy_type(
                 Structure::Predicate(xs.iter().copied().map(&mut child).collect())
             }
             Structure::Tuple(xs) => Structure::Tuple(xs.iter().copied().map(&mut child).collect()),
-            Structure::Record(fs, ext) => Structure::Record(
-                fs.iter().map(|(n, t)| (n.clone(), child(*t))).collect(),
-                ext.map(&mut child),
-            ),
             Structure::VarApp(f, xs) => {
                 Structure::VarApp(child(*f), xs.iter().copied().map(&mut child).collect())
             }

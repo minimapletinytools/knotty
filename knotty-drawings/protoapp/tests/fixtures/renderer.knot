@@ -1,9 +1,9 @@
-module Drawing exposing (..)
-import KnottyDrawings exposing (..)
-import Types exposing (..)
+module Drawing where
+import KnottyDrawings
+import Types
 
 program :: Container
-program = { kind = Group, common = { defaultCommon | opacity = 0.75 }, children =
+program = Container { kind = Group, common = defaultCommon { opacity = 0.75 }, children =
     [ rect 0.000001 2 30 40 |> set_fill (rgb 0 0 0) |> set_stroke blue
         |> set_fill_opacity 0.05 |> set_fill_rule EvenOdd
         |> set_stroke_width 2 |> set_stroke_opacity 0.4 |> set_stroke_linecap Square

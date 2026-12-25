@@ -1,69 +1,74 @@
-module DrawingUnravel exposing (..)
+module DrawingUnravel where
 
-import Types exposing (..)
-import Constrictions exposing (..)
+import Types
+import Constrictions
 
-type alias Feed a = { value : a, pinned : Maybe a }
-
--- A distinct request type makes creation an explicit editableShapes policy.
--- Registering its constructor recipe does not enable growth on every Node list.
-type ShapeAdditions = ShapeAdditions (ListConstriction NodeConstriction)
 
 finiteCoordinate :: Float -> Bool
 finiteCoordinate n = not (isNaN n || isInfinite n)
 
-instance Constriction ShapeAdditions (List Node) where
-  fits (ShapeAdditions request) actual = fits request actual
-  materialize (ShapeAdditions request) = case request of
-    Prepend (ShapeNodeRequest _ (RequestRect box)) ExactEnd -> do
-      x <- box.x
-      y <- box.y
-      width <- box.width
-      height <- box.height
-      if width > 0 && height > 0 && all finiteCoordinate [x, y, width, height]
-      then pure [ShapeNode defaultCommon (Rect { x = x, y = y, width = width, height = height, rx = 0, ry = 0, fill = defaultFill, stroke = defaultStroke })] else Nothing
-    Prepend (ShapeNodeRequest _ (RequestEllipse oval)) ExactEnd -> do
-      cx <- oval.cx
-      cy <- oval.cy
-      rx <- oval.rx
-      ry <- oval.ry
-      if rx > 0 && ry > 0 && all finiteCoordinate [cx, cy, rx, ry]
-      then pure [ShapeNode defaultCommon (Ellipse { cx = cx, cy = cy, rx = rx, ry = ry, fill = defaultFill, stroke = defaultStroke })] else Nothing
-    _ -> do
-      (cx, cy, r) <- circleAdditionArguments { value = [], pinned = Nothing } (ShapeAdditions request)
-      pure [ShapeNode defaultCommon (Circle { cx = cx, cy = cy, r = r, fill = defaultFill, stroke = defaultStroke })]
+-- The node a creation request asks for: a rectangle, an ellipse or a circle
+-- with default style. Nothing for any other request.
+makeNodeFromNodeConstriction :: NodeConstriction -> Maybe Node
+makeNodeFromNodeConstriction request = case request of
+  ShapeNodeRequest _ (RequestRect box) -> do
+    x <- box.x
+    y <- box.y
+    width <- box.width
+    height <- box.height
+    if width > 0 && height > 0 && all finiteCoordinate [x, y, width, height]
+    then pure (ShapeNode defaultCommon (RectShape Rect { x = x, y = y, width = width, height = height, rx = 0, ry = 0, fill = defaultFill, stroke = defaultStroke })) else Nothing
+  ShapeNodeRequest _ (RequestEllipse oval) -> do
+    cx <- oval.cx
+    cy <- oval.cy
+    rx <- oval.rx
+    ry <- oval.ry
+    if rx > 0 && ry > 0 && all finiteCoordinate [cx, cy, rx, ry]
+    then pure (ShapeNode defaultCommon (EllipseShape Ellipse { cx = cx, cy = cy, rx = rx, ry = ry, fill = defaultFill, stroke = defaultStroke })) else Nothing
+  _ -> do
+    (cx, cy, r) <- circleAdditionArguments request
+    pure (ShapeNode defaultCommon (CircleShape Circle { cx = cx, cy = cy, r = r, fill = defaultFill, stroke = defaultStroke }))
 
-🧶editableShapes :: (Feed (List Node), Feed (List Node)) -> ListConstriction NodeConstriction -> Unravelled (ListConstriction NodeConstriction, ShapeAdditions)
-🧶editableShapes (generated, additions) request = do
-  (left, right) <- orSnag (splitListRequest (effectiveFeed generated) request)
-  let wanted = ShapeAdditions right
-  if pinAllows generated left && pinAllows additions wanted
-  then Unravel (left, wanted) else Snag
+-- Creation is an explicit editableShapes policy: a request for exactly one
+-- element past the end of `additions` becomes a `NewNode`, which the list
+-- literal can write. Every other request is passed on as it is, so a list
+-- of nodes anywhere else does not grow.
+makeAdditionsRequestFromSimpleListConstriction :: List Node -> SimpleListConstriction NodeConstriction -> SimpleListConstriction NodeConstriction
+makeAdditionsRequestFromSimpleListConstriction additions request = case request of
+  AnyRemainder -> AnyRemainder
+  ExactEnd -> ExactEnd
+  Prepend wanted more -> case additions of
+    _ : rest -> Prepend wanted (makeAdditionsRequestFromSimpleListConstriction rest more)
+    [] -> case more of
+      ExactEnd -> case makeNodeFromNodeConstriction wanted of
+        Just node -> Prepend (NewNode wanted node) ExactEnd
+        Nothing -> request
+      _ -> request
 
-unravelShapeAdditions :: (Feed Node, Feed (List Node)) -> ShapeAdditions -> Unravelled (FieldConstriction NodeConstriction, FieldConstriction ShapeAdditions)
-unravelShapeAdditions _ (ShapeAdditions request) = case request of
-  AnyRemainder -> Unravel (NoRequest, NoRequest)
-  ExactEnd -> Snag
-  Prepend head tail -> Unravel (RequestField head, RequestField (ShapeAdditions tail))
+-- New slots go to `additions`; existing shapes keep their routes. A request
+-- that deletes or moves a shape splits by old index, as it does for `<>`.
+🧶editableShapes :: (Feed (List Node), Feed (List Node)) -> ListConstriction NodeConstriction -> Unravelled (ListConstriction NodeConstriction, ListConstriction NodeConstriction)
+🧶editableShapes (generated, additions) request = case classifyListConstriction (generated.value <> additions.value) request of
+  Rearranged _ _ -> 🧶appendList (generated, additions) request
+  KeepsShape simple -> do
+    (left, right) <- orSnag (splitListRequest (effectiveFeed generated) simple)
+    let wanted = makeAdditionsRequestFromSimpleListConstriction (effectiveFeed additions) right
+    if pinAllows generated left && pinAllows additions wanted
+    then Unravel (makeListConstrictionFromSimpleListConstriction left, makeListConstrictionFromSimpleListConstriction wanted) else Snag
 
--- One new circle per creation transaction. Existing slots are decomposed above;
--- only an empty suffix is materialized. Reuse the circle's normal reverse rule
--- with a fixed factory seed, then materialize the resulting constructor value.
-circleAdditionArguments :: Feed (List Node) -> ShapeAdditions -> Maybe (Float, Float, Float)
-circleAdditionArguments input (ShapeAdditions request) = case input.value of
-  _ : _ -> Nothing
-  [] -> case request of
-    Prepend wanted ExactEnd -> do
-      let x = { value = 0.0, pinned = Nothing }
-      let y = { value = 0.0, pinned = Nothing }
-      let radius = { value = 10.0, pinned = Nothing }
-      (rx, ry, rr) <- unravelledToMaybe (🧶circle (x, y, radius) wanted)
-      cx <- chooseExact x rx
-      cy <- chooseExact y ry
-      r <- chooseExact radius rr
-      if r > 0 && all finiteCoordinate [cx, cy, r]
-      then Just (cx, cy, r) else Nothing
-    _ -> Nothing
+-- The centre and radius of a new circle. Reuse the circle's own unravel with
+-- a fixed starting circle, then take the values it asks for.
+circleAdditionArguments :: NodeConstriction -> Maybe (Float, Float, Float)
+circleAdditionArguments wanted = do
+  let x = Feed { value = 0.0, pinned = Nothing }
+  let y = Feed { value = 0.0, pinned = Nothing }
+  let radius = Feed { value = 10.0, pinned = Nothing }
+  (rx, ry, rr) <- unravelledToMaybe (🧶circle (x, y, radius) wanted)
+  cx <- chooseExact x rx
+  cy <- chooseExact y ry
+  r <- chooseExact radius rr
+  if r > 0 && all finiteCoordinate [cx, cy, r]
+  then Just (cx, cy, r) else Nothing
 
 -- A colour back to hue, saturation and lightness. A grey has no hue, so the
 -- hue is left as it is and the saturation becomes zero.
@@ -126,7 +131,7 @@ plainEnough common rest plain = fits (ShapeNodeRequest common rest) (ShapeNode d
   ShapeNodeRequest common geometry -> case geometry of
     AnyShape -> Unravel (Nothing, Nothing, Nothing, Nothing)
     RequestRect r ->
-      if plainEnough common (RequestRect { r | x = Nothing, y = Nothing, width = Nothing, height = Nothing }) (Rect { x = 0, y = 0, width = 0, height = 0, rx = 0, ry = 0, fill = defaultFill, stroke = defaultStroke })
+      if plainEnough common (RequestRect r { x = Nothing, y = Nothing, width = Nothing, height = Nothing }) (RectShape Rect { x = 0, y = 0, width = 0, height = 0, rx = 0, ry = 0, fill = defaultFill, stroke = defaultStroke })
       then Unravel (r.x, r.y, r.width, r.height) else Snag
     _ -> Snag
   _ -> Snag
@@ -148,7 +153,7 @@ plainEnough common rest plain = fits (ShapeNodeRequest common rest) (ShapeNode d
   ShapeNodeRequest common geometry -> case geometry of
     AnyShape -> Unravel (Nothing, Nothing, Nothing)
     RequestCircle r ->
-      if plainEnough common (RequestCircle { r | cx = Nothing, cy = Nothing, r = Nothing }) (Circle { cx = 0, cy = 0, r = 0, fill = defaultFill, stroke = defaultStroke })
+      if plainEnough common (RequestCircle r { cx = Nothing, cy = Nothing, r = Nothing }) (CircleShape Circle { cx = 0, cy = 0, r = 0, fill = defaultFill, stroke = defaultStroke })
       then Unravel (r.cx, r.cy, r.r) else Snag
     _ -> Snag
   _ -> Snag
@@ -159,7 +164,7 @@ plainEnough common rest plain = fits (ShapeNodeRequest common rest) (ShapeNode d
   ShapeNodeRequest common geometry -> case geometry of
     AnyShape -> Unravel (Nothing, Nothing, Nothing, Nothing)
     RequestEllipse r ->
-      if plainEnough common (RequestEllipse { r | cx = Nothing, cy = Nothing, rx = Nothing, ry = Nothing }) (Ellipse { cx = 0, cy = 0, rx = 0, ry = 0, fill = defaultFill, stroke = defaultStroke })
+      if plainEnough common (RequestEllipse r { cx = Nothing, cy = Nothing, rx = Nothing, ry = Nothing }) (EllipseShape Ellipse { cx = 0, cy = 0, rx = 0, ry = 0, fill = defaultFill, stroke = defaultStroke })
       then Unravel (r.cx, r.cy, r.rx, r.ry) else Snag
     _ -> Snag
   _ -> Snag
@@ -170,7 +175,7 @@ plainEnough common rest plain = fits (ShapeNodeRequest common rest) (ShapeNode d
   ShapeNodeRequest common geometry -> case geometry of
     AnyShape -> Unravel (Nothing, Nothing, Nothing, Nothing)
     RequestLine r ->
-      if plainEnough common (RequestLine { r | x1 = Nothing, y1 = Nothing, x2 = Nothing, y2 = Nothing }) (Line { x1 = 0, y1 = 0, x2 = 0, y2 = 0, stroke = defaultStroke })
+      if plainEnough common (RequestLine r { x1 = Nothing, y1 = Nothing, x2 = Nothing, y2 = Nothing }) (LineShape Line { x1 = 0, y1 = 0, x2 = 0, y2 = 0, stroke = defaultStroke })
       then Unravel (r.x1, r.y1, r.x2, r.y2) else Snag
     _ -> Snag
   _ -> Snag
@@ -181,7 +186,7 @@ plainEnough common rest plain = fits (ShapeNodeRequest common rest) (ShapeNode d
   ShapeNodeRequest common geometry -> case geometry of
     AnyShape -> Unravel (Nothing, Nothing, Nothing)
     RequestText r ->
-      if plainEnough common (RequestText { r | x = Nothing, y = Nothing, content = Nothing }) (Text { x = 0, y = 0, content = "", font = defaultFont, fill = defaultFill, stroke = defaultStroke })
+      if plainEnough common (RequestText r { x = Nothing, y = Nothing, content = Nothing }) (TextShape Text { x = 0, y = 0, content = "", font = defaultFont, fill = defaultFill, stroke = defaultStroke })
       then Unravel (r.x, r.y, r.content) else Snag
     _ -> Snag
   _ -> Snag
@@ -189,56 +194,58 @@ plainEnough common rest plain = fits (ShapeNodeRequest common rest) (ShapeNode d
 -- Exact list requests preserve the original number of source elements. Growth
 -- still needs the engine's prepared-draft protocol; it is not silently invented.
 exactList :: Maybe (List a) -> ListConstriction (Maybe a)
-exactList request = case request of
+exactList request = makeListConstrictionFromSimpleListConstriction (case request of
   Nothing -> AnyRemainder
-  Just values -> exactItems values
+  Just values -> exactItems values)
 
-exactItems :: List a -> ListConstriction (Maybe a)
+exactItems :: List a -> SimpleListConstriction (Maybe a)
 exactItems values = case values of
   [] -> ExactEnd
   x : xs -> Prepend (Just x) (exactItems xs)
 
-type alias PointConstriction = { x : Maybe Float, y : Maybe Float }
-pointList :: Maybe (List Point) -> ListConstriction PointConstriction
-pointList request = case request of
-  Nothing -> AnyRemainder
-  Just values -> pointItems values
+data PointConstriction = PointConstriction { x :: Maybe Float, y :: Maybe Float }
+instance Constriction PointConstriction Point
 
-pointItems :: List Point -> ListConstriction PointConstriction
+pointList :: Maybe (List Point) -> ListConstriction PointConstriction
+pointList request = makeListConstrictionFromSimpleListConstriction (case request of
+  Nothing -> AnyRemainder
+  Just values -> pointItems values)
+
+pointItems :: List Point -> SimpleListConstriction PointConstriction
 pointItems values = case values of
   [] -> ExactEnd
-  p : ps -> Prepend { x = Just p.x, y = Just p.y } (pointItems ps)
+  p : ps -> Prepend PointConstriction { x = Just p.x, y = Just p.y } (pointItems ps)
 
 🧶polyline :: List Point -> NodeConstriction -> Unravelled (ListConstriction PointConstriction)
 🧶polyline _ request = case request of
-  AnyNode -> Unravel AnyRemainder
+  AnyNode -> Unravel (Positional AnyRemainder)
   ShapeNodeRequest _ geometry -> case geometry of
-    AnyShape -> Unravel AnyRemainder
+    AnyShape -> Unravel (Positional AnyRemainder)
     RequestPolyline r -> Unravel (pointList r.points)
     _ -> Snag
   _ -> Snag
 
 🧶polygon :: List Point -> NodeConstriction -> Unravelled (ListConstriction PointConstriction)
 🧶polygon _ request = case request of
-  AnyNode -> Unravel AnyRemainder
+  AnyNode -> Unravel (Positional AnyRemainder)
   ShapeNodeRequest _ geometry -> case geometry of
-    AnyShape -> Unravel AnyRemainder
+    AnyShape -> Unravel (Positional AnyRemainder)
     RequestPolyline r -> Unravel (pointList r.points)
     _ -> Snag
   _ -> Snag
 
 🧶path :: List PathCommand -> NodeConstriction -> Unravelled (ListConstriction (Maybe PathCommand))
 🧶path _ request = case request of
-  AnyNode -> Unravel AnyRemainder
+  AnyNode -> Unravel (Positional AnyRemainder)
   ShapeNodeRequest _ geometry -> case geometry of
-    AnyShape -> Unravel AnyRemainder
+    AnyShape -> Unravel (Positional AnyRemainder)
     RequestPath r -> Unravel (exactList r.commands)
     _ -> Snag
   _ -> Snag
 
 🧶group :: List Node -> NodeConstriction -> Unravelled (ListConstriction NodeConstriction)
 🧶group _ request = case request of
-  AnyNode -> Unravel AnyRemainder
+  AnyNode -> Unravel (Positional AnyRemainder)
   ContainerNodeRequest r -> Unravel r.children
   _ -> Snag
 
@@ -250,14 +257,14 @@ pointItems values = case values of
 
 🧶nested_svg :: (Feed Float, Feed Float, Feed (List Node)) -> NodeConstriction -> Unravelled (Maybe Float, Maybe Float, ListConstriction NodeConstriction)
 🧶nested_svg inputs request = case request of
-  AnyNode -> Unravel (Nothing, Nothing, AnyRemainder)
+  AnyNode -> Unravel (Nothing, Nothing, Positional AnyRemainder)
   ContainerNodeRequest r -> 🧶svg inputs r
   _ -> Snag
 
 🧶set_view_box :: (Feed Float, Feed Float, Feed Float, Feed Float, Feed Container) -> ContainerConstriction -> Unravelled (Maybe Float, Maybe Float, Maybe Float, Maybe Float, ContainerConstriction)
 🧶set_view_box _ request = case request.kind of
   ViewportKind r -> case r.viewBox of
-    Just (Just b) -> Unravel (Just b.minX, Just b.minY, Just b.width, Just b.height, { request | kind = ViewportKind { r | viewBox = Nothing } })
+    Just (Just b) -> Unravel (Just b.minX, Just b.minY, Just b.width, Just b.height, request { kind = ViewportKind r { viewBox = Nothing } })
     Just Nothing -> Snag
     Nothing -> Unravel (Nothing, Nothing, Nothing, Nothing, request)
   _ -> Unravel (Nothing, Nothing, Nothing, Nothing, request)
@@ -277,13 +284,36 @@ extract take request = case request of
     let (value, rest) = take geometry in Just (value, ShapeNodeRequest common rest)
   ContainerNodeRequest container -> case extractChildren take container.children of
     Nothing -> Nothing
-    Just (value, children) -> Just (value, ContainerNodeRequest { container | children = children })
+    Just (value, children) -> Just (value, ContainerNodeRequest container { children = children })
+  -- A new node is written as a list element. No setter is applied to it.
+  NewNode _ _ -> Nothing
 
 extractChildren :: Eq a => (ShapeConstriction -> (Maybe a, ShapeConstriction)) -> ListConstriction NodeConstriction -> Maybe (Maybe a, ListConstriction NodeConstriction)
 extractChildren take children = case children of
+  Positional simple -> do
+    (value, rest) <- extractSimpleChildren take simple
+    pure (value, Positional rest)
+  Arranged entries tail -> do
+    (value, rest) <- extractPlacedChildren take entries
+    pure (value, Arranged rest tail)
+
+extractPlacedChildren :: Eq a => (ShapeConstriction -> (Maybe a, ShapeConstriction)) -> List (Placed NodeConstriction) -> Maybe (Maybe a, List (Placed NodeConstriction))
+extractPlacedChildren take entries = case entries of
+  [] -> Just (Nothing, [])
+  placed : more -> do
+    (a, nodeRest) <- extract take (placedRequest placed)
+    (b, others) <- extractPlacedChildren take more
+    value <- merge a b
+    let kept = case placed of
+          From index _ -> From index nodeRest
+          New _ -> New nodeRest
+    pure (value, kept : others)
+
+extractSimpleChildren :: Eq a => (ShapeConstriction -> (Maybe a, ShapeConstriction)) -> SimpleListConstriction NodeConstriction -> Maybe (Maybe a, SimpleListConstriction NodeConstriction)
+extractSimpleChildren take children = case children of
   AnyRemainder -> Just (Nothing, AnyRemainder)
   ExactEnd -> Just (Nothing, ExactEnd)
-  Prepend node rest -> case (extract take node, extractChildren take rest) of
+  Prepend node rest -> case (extract take node, extractSimpleChildren take rest) of
     (Just (a, nodeRest), Just (b, tailRest)) -> case merge a b of
       Nothing -> Nothing
       Just value -> Just (value, Prepend nodeRest tailRest)
@@ -291,12 +321,12 @@ extractChildren take children = case children of
 
 fillPaint :: ShapeConstriction -> (Maybe (Paint), ShapeConstriction)
 fillPaint geometry = case geometry of
-  RequestRect r -> (r.fill.paint, RequestRect { r | fill = (let s = r.fill in { s | paint = Nothing }) })
-  RequestCircle r -> (r.fill.paint, RequestCircle { r | fill = (let s = r.fill in { s | paint = Nothing }) })
-  RequestEllipse r -> (r.fill.paint, RequestEllipse { r | fill = (let s = r.fill in { s | paint = Nothing }) })
-  RequestPolyline r -> (r.fill.paint, RequestPolyline { r | fill = (let s = r.fill in { s | paint = Nothing }) })
-  RequestPath r -> (r.fill.paint, RequestPath { r | fill = (let s = r.fill in { s | paint = Nothing }) })
-  RequestText r -> (r.fill.paint, RequestText { r | fill = (let s = r.fill in { s | paint = Nothing }) })
+  RequestRect r -> (r.fill.paint, RequestRect r { fill.paint = Nothing })
+  RequestCircle r -> (r.fill.paint, RequestCircle r { fill.paint = Nothing })
+  RequestEllipse r -> (r.fill.paint, RequestEllipse r { fill.paint = Nothing })
+  RequestPolyline r -> (r.fill.paint, RequestPolyline r { fill.paint = Nothing })
+  RequestPath r -> (r.fill.paint, RequestPath r { fill.paint = Nothing })
+  RequestText r -> (r.fill.paint, RequestText r { fill.paint = Nothing })
   _ -> (Nothing, geometry)
 
 🧶set_fill :: (Feed (Color), Feed Node) -> NodeConstriction -> Unravelled (Maybe (Color), NodeConstriction)
@@ -307,13 +337,13 @@ fillPaint geometry = case geometry of
 
 strokePaint :: ShapeConstriction -> (Maybe (Paint), ShapeConstriction)
 strokePaint geometry = case geometry of
-  RequestRect r -> (r.stroke.paint, RequestRect { r | stroke = (let s = r.stroke in { s | paint = Nothing }) })
-  RequestCircle r -> (r.stroke.paint, RequestCircle { r | stroke = (let s = r.stroke in { s | paint = Nothing }) })
-  RequestEllipse r -> (r.stroke.paint, RequestEllipse { r | stroke = (let s = r.stroke in { s | paint = Nothing }) })
-  RequestLine r -> (r.stroke.paint, RequestLine { r | stroke = (let s = r.stroke in { s | paint = Nothing }) })
-  RequestPolyline r -> (r.stroke.paint, RequestPolyline { r | stroke = (let s = r.stroke in { s | paint = Nothing }) })
-  RequestPath r -> (r.stroke.paint, RequestPath { r | stroke = (let s = r.stroke in { s | paint = Nothing }) })
-  RequestText r -> (r.stroke.paint, RequestText { r | stroke = (let s = r.stroke in { s | paint = Nothing }) })
+  RequestRect r -> (r.stroke.paint, RequestRect r { stroke.paint = Nothing })
+  RequestCircle r -> (r.stroke.paint, RequestCircle r { stroke.paint = Nothing })
+  RequestEllipse r -> (r.stroke.paint, RequestEllipse r { stroke.paint = Nothing })
+  RequestLine r -> (r.stroke.paint, RequestLine r { stroke.paint = Nothing })
+  RequestPolyline r -> (r.stroke.paint, RequestPolyline r { stroke.paint = Nothing })
+  RequestPath r -> (r.stroke.paint, RequestPath r { stroke.paint = Nothing })
+  RequestText r -> (r.stroke.paint, RequestText r { stroke.paint = Nothing })
   _ -> (Nothing, geometry)
 
 🧶set_stroke :: (Feed (Color), Feed Node) -> NodeConstriction -> Unravelled (Maybe (Color), NodeConstriction)
@@ -330,12 +360,12 @@ strokePaint geometry = case geometry of
 
 fillOpacity :: ShapeConstriction -> (Maybe (Float), ShapeConstriction)
 fillOpacity geometry = case geometry of
-  RequestRect r -> (r.fill.opacity, RequestRect { r | fill = (let s = r.fill in { s | opacity = Nothing }) })
-  RequestCircle r -> (r.fill.opacity, RequestCircle { r | fill = (let s = r.fill in { s | opacity = Nothing }) })
-  RequestEllipse r -> (r.fill.opacity, RequestEllipse { r | fill = (let s = r.fill in { s | opacity = Nothing }) })
-  RequestPolyline r -> (r.fill.opacity, RequestPolyline { r | fill = (let s = r.fill in { s | opacity = Nothing }) })
-  RequestPath r -> (r.fill.opacity, RequestPath { r | fill = (let s = r.fill in { s | opacity = Nothing }) })
-  RequestText r -> (r.fill.opacity, RequestText { r | fill = (let s = r.fill in { s | opacity = Nothing }) })
+  RequestRect r -> (r.fill.opacity, RequestRect r { fill.opacity = Nothing })
+  RequestCircle r -> (r.fill.opacity, RequestCircle r { fill.opacity = Nothing })
+  RequestEllipse r -> (r.fill.opacity, RequestEllipse r { fill.opacity = Nothing })
+  RequestPolyline r -> (r.fill.opacity, RequestPolyline r { fill.opacity = Nothing })
+  RequestPath r -> (r.fill.opacity, RequestPath r { fill.opacity = Nothing })
+  RequestText r -> (r.fill.opacity, RequestText r { fill.opacity = Nothing })
   _ -> (Nothing, geometry)
 
 🧶set_fill_opacity :: (Feed (Float), Feed Node) -> NodeConstriction -> Unravelled (Maybe (Float), NodeConstriction)
@@ -343,12 +373,12 @@ fillOpacity geometry = case geometry of
 
 fillRule :: ShapeConstriction -> (Maybe (FillRule), ShapeConstriction)
 fillRule geometry = case geometry of
-  RequestRect r -> (r.fill.rule, RequestRect { r | fill = (let s = r.fill in { s | rule = Nothing }) })
-  RequestCircle r -> (r.fill.rule, RequestCircle { r | fill = (let s = r.fill in { s | rule = Nothing }) })
-  RequestEllipse r -> (r.fill.rule, RequestEllipse { r | fill = (let s = r.fill in { s | rule = Nothing }) })
-  RequestPolyline r -> (r.fill.rule, RequestPolyline { r | fill = (let s = r.fill in { s | rule = Nothing }) })
-  RequestPath r -> (r.fill.rule, RequestPath { r | fill = (let s = r.fill in { s | rule = Nothing }) })
-  RequestText r -> (r.fill.rule, RequestText { r | fill = (let s = r.fill in { s | rule = Nothing }) })
+  RequestRect r -> (r.fill.rule, RequestRect r { fill.rule = Nothing })
+  RequestCircle r -> (r.fill.rule, RequestCircle r { fill.rule = Nothing })
+  RequestEllipse r -> (r.fill.rule, RequestEllipse r { fill.rule = Nothing })
+  RequestPolyline r -> (r.fill.rule, RequestPolyline r { fill.rule = Nothing })
+  RequestPath r -> (r.fill.rule, RequestPath r { fill.rule = Nothing })
+  RequestText r -> (r.fill.rule, RequestText r { fill.rule = Nothing })
   _ -> (Nothing, geometry)
 
 🧶set_fill_rule :: (Feed (FillRule), Feed Node) -> NodeConstriction -> Unravelled (Maybe (FillRule), NodeConstriction)
@@ -356,13 +386,13 @@ fillRule geometry = case geometry of
 
 strokeWidth :: ShapeConstriction -> (Maybe (Float), ShapeConstriction)
 strokeWidth geometry = case geometry of
-  RequestRect r -> (r.stroke.width, RequestRect { r | stroke = (let s = r.stroke in { s | width = Nothing }) })
-  RequestCircle r -> (r.stroke.width, RequestCircle { r | stroke = (let s = r.stroke in { s | width = Nothing }) })
-  RequestEllipse r -> (r.stroke.width, RequestEllipse { r | stroke = (let s = r.stroke in { s | width = Nothing }) })
-  RequestLine r -> (r.stroke.width, RequestLine { r | stroke = (let s = r.stroke in { s | width = Nothing }) })
-  RequestPolyline r -> (r.stroke.width, RequestPolyline { r | stroke = (let s = r.stroke in { s | width = Nothing }) })
-  RequestPath r -> (r.stroke.width, RequestPath { r | stroke = (let s = r.stroke in { s | width = Nothing }) })
-  RequestText r -> (r.stroke.width, RequestText { r | stroke = (let s = r.stroke in { s | width = Nothing }) })
+  RequestRect r -> (r.stroke.width, RequestRect r { stroke.width = Nothing })
+  RequestCircle r -> (r.stroke.width, RequestCircle r { stroke.width = Nothing })
+  RequestEllipse r -> (r.stroke.width, RequestEllipse r { stroke.width = Nothing })
+  RequestLine r -> (r.stroke.width, RequestLine r { stroke.width = Nothing })
+  RequestPolyline r -> (r.stroke.width, RequestPolyline r { stroke.width = Nothing })
+  RequestPath r -> (r.stroke.width, RequestPath r { stroke.width = Nothing })
+  RequestText r -> (r.stroke.width, RequestText r { stroke.width = Nothing })
   _ -> (Nothing, geometry)
 
 🧶set_stroke_width :: (Feed (Float), Feed Node) -> NodeConstriction -> Unravelled (Maybe (Float), NodeConstriction)
@@ -370,13 +400,13 @@ strokeWidth geometry = case geometry of
 
 strokeOpacity :: ShapeConstriction -> (Maybe (Float), ShapeConstriction)
 strokeOpacity geometry = case geometry of
-  RequestRect r -> (r.stroke.opacity, RequestRect { r | stroke = (let s = r.stroke in { s | opacity = Nothing }) })
-  RequestCircle r -> (r.stroke.opacity, RequestCircle { r | stroke = (let s = r.stroke in { s | opacity = Nothing }) })
-  RequestEllipse r -> (r.stroke.opacity, RequestEllipse { r | stroke = (let s = r.stroke in { s | opacity = Nothing }) })
-  RequestLine r -> (r.stroke.opacity, RequestLine { r | stroke = (let s = r.stroke in { s | opacity = Nothing }) })
-  RequestPolyline r -> (r.stroke.opacity, RequestPolyline { r | stroke = (let s = r.stroke in { s | opacity = Nothing }) })
-  RequestPath r -> (r.stroke.opacity, RequestPath { r | stroke = (let s = r.stroke in { s | opacity = Nothing }) })
-  RequestText r -> (r.stroke.opacity, RequestText { r | stroke = (let s = r.stroke in { s | opacity = Nothing }) })
+  RequestRect r -> (r.stroke.opacity, RequestRect r { stroke.opacity = Nothing })
+  RequestCircle r -> (r.stroke.opacity, RequestCircle r { stroke.opacity = Nothing })
+  RequestEllipse r -> (r.stroke.opacity, RequestEllipse r { stroke.opacity = Nothing })
+  RequestLine r -> (r.stroke.opacity, RequestLine r { stroke.opacity = Nothing })
+  RequestPolyline r -> (r.stroke.opacity, RequestPolyline r { stroke.opacity = Nothing })
+  RequestPath r -> (r.stroke.opacity, RequestPath r { stroke.opacity = Nothing })
+  RequestText r -> (r.stroke.opacity, RequestText r { stroke.opacity = Nothing })
   _ -> (Nothing, geometry)
 
 🧶set_stroke_opacity :: (Feed (Float), Feed Node) -> NodeConstriction -> Unravelled (Maybe (Float), NodeConstriction)
@@ -384,13 +414,13 @@ strokeOpacity geometry = case geometry of
 
 strokeCap :: ShapeConstriction -> (Maybe (LineCap), ShapeConstriction)
 strokeCap geometry = case geometry of
-  RequestRect r -> (r.stroke.cap, RequestRect { r | stroke = (let s = r.stroke in { s | cap = Nothing }) })
-  RequestCircle r -> (r.stroke.cap, RequestCircle { r | stroke = (let s = r.stroke in { s | cap = Nothing }) })
-  RequestEllipse r -> (r.stroke.cap, RequestEllipse { r | stroke = (let s = r.stroke in { s | cap = Nothing }) })
-  RequestLine r -> (r.stroke.cap, RequestLine { r | stroke = (let s = r.stroke in { s | cap = Nothing }) })
-  RequestPolyline r -> (r.stroke.cap, RequestPolyline { r | stroke = (let s = r.stroke in { s | cap = Nothing }) })
-  RequestPath r -> (r.stroke.cap, RequestPath { r | stroke = (let s = r.stroke in { s | cap = Nothing }) })
-  RequestText r -> (r.stroke.cap, RequestText { r | stroke = (let s = r.stroke in { s | cap = Nothing }) })
+  RequestRect r -> (r.stroke.cap, RequestRect r { stroke.cap = Nothing })
+  RequestCircle r -> (r.stroke.cap, RequestCircle r { stroke.cap = Nothing })
+  RequestEllipse r -> (r.stroke.cap, RequestEllipse r { stroke.cap = Nothing })
+  RequestLine r -> (r.stroke.cap, RequestLine r { stroke.cap = Nothing })
+  RequestPolyline r -> (r.stroke.cap, RequestPolyline r { stroke.cap = Nothing })
+  RequestPath r -> (r.stroke.cap, RequestPath r { stroke.cap = Nothing })
+  RequestText r -> (r.stroke.cap, RequestText r { stroke.cap = Nothing })
   _ -> (Nothing, geometry)
 
 🧶set_stroke_linecap :: (Feed (LineCap), Feed Node) -> NodeConstriction -> Unravelled (Maybe (LineCap), NodeConstriction)
@@ -398,13 +428,13 @@ strokeCap geometry = case geometry of
 
 strokeJoin :: ShapeConstriction -> (Maybe (LineJoin), ShapeConstriction)
 strokeJoin geometry = case geometry of
-  RequestRect r -> (r.stroke.join, RequestRect { r | stroke = (let s = r.stroke in { s | join = Nothing }) })
-  RequestCircle r -> (r.stroke.join, RequestCircle { r | stroke = (let s = r.stroke in { s | join = Nothing }) })
-  RequestEllipse r -> (r.stroke.join, RequestEllipse { r | stroke = (let s = r.stroke in { s | join = Nothing }) })
-  RequestLine r -> (r.stroke.join, RequestLine { r | stroke = (let s = r.stroke in { s | join = Nothing }) })
-  RequestPolyline r -> (r.stroke.join, RequestPolyline { r | stroke = (let s = r.stroke in { s | join = Nothing }) })
-  RequestPath r -> (r.stroke.join, RequestPath { r | stroke = (let s = r.stroke in { s | join = Nothing }) })
-  RequestText r -> (r.stroke.join, RequestText { r | stroke = (let s = r.stroke in { s | join = Nothing }) })
+  RequestRect r -> (r.stroke.join, RequestRect r { stroke.join = Nothing })
+  RequestCircle r -> (r.stroke.join, RequestCircle r { stroke.join = Nothing })
+  RequestEllipse r -> (r.stroke.join, RequestEllipse r { stroke.join = Nothing })
+  RequestLine r -> (r.stroke.join, RequestLine r { stroke.join = Nothing })
+  RequestPolyline r -> (r.stroke.join, RequestPolyline r { stroke.join = Nothing })
+  RequestPath r -> (r.stroke.join, RequestPath r { stroke.join = Nothing })
+  RequestText r -> (r.stroke.join, RequestText r { stroke.join = Nothing })
   _ -> (Nothing, geometry)
 
 🧶set_stroke_linejoin :: (Feed (LineJoin), Feed Node) -> NodeConstriction -> Unravelled (Maybe (LineJoin), NodeConstriction)
@@ -412,13 +442,13 @@ strokeJoin geometry = case geometry of
 
 strokeDashes :: ShapeConstriction -> (Maybe (List Float), ShapeConstriction)
 strokeDashes geometry = case geometry of
-  RequestRect r -> (r.stroke.dashes, RequestRect { r | stroke = (let s = r.stroke in { s | dashes = Nothing }) })
-  RequestCircle r -> (r.stroke.dashes, RequestCircle { r | stroke = (let s = r.stroke in { s | dashes = Nothing }) })
-  RequestEllipse r -> (r.stroke.dashes, RequestEllipse { r | stroke = (let s = r.stroke in { s | dashes = Nothing }) })
-  RequestLine r -> (r.stroke.dashes, RequestLine { r | stroke = (let s = r.stroke in { s | dashes = Nothing }) })
-  RequestPolyline r -> (r.stroke.dashes, RequestPolyline { r | stroke = (let s = r.stroke in { s | dashes = Nothing }) })
-  RequestPath r -> (r.stroke.dashes, RequestPath { r | stroke = (let s = r.stroke in { s | dashes = Nothing }) })
-  RequestText r -> (r.stroke.dashes, RequestText { r | stroke = (let s = r.stroke in { s | dashes = Nothing }) })
+  RequestRect r -> (r.stroke.dashes, RequestRect r { stroke.dashes = Nothing })
+  RequestCircle r -> (r.stroke.dashes, RequestCircle r { stroke.dashes = Nothing })
+  RequestEllipse r -> (r.stroke.dashes, RequestEllipse r { stroke.dashes = Nothing })
+  RequestLine r -> (r.stroke.dashes, RequestLine r { stroke.dashes = Nothing })
+  RequestPolyline r -> (r.stroke.dashes, RequestPolyline r { stroke.dashes = Nothing })
+  RequestPath r -> (r.stroke.dashes, RequestPath r { stroke.dashes = Nothing })
+  RequestText r -> (r.stroke.dashes, RequestText r { stroke.dashes = Nothing })
   _ -> (Nothing, geometry)
 
 🧶set_stroke_dasharray :: (Feed (List Float), Feed Node) -> NodeConstriction -> Unravelled (ListConstriction (Maybe Float), NodeConstriction)
@@ -428,13 +458,13 @@ strokeDashes geometry = case geometry of
 
 strokeDashOffset :: ShapeConstriction -> (Maybe (Float), ShapeConstriction)
 strokeDashOffset geometry = case geometry of
-  RequestRect r -> (r.stroke.dashOffset, RequestRect { r | stroke = (let s = r.stroke in { s | dashOffset = Nothing }) })
-  RequestCircle r -> (r.stroke.dashOffset, RequestCircle { r | stroke = (let s = r.stroke in { s | dashOffset = Nothing }) })
-  RequestEllipse r -> (r.stroke.dashOffset, RequestEllipse { r | stroke = (let s = r.stroke in { s | dashOffset = Nothing }) })
-  RequestLine r -> (r.stroke.dashOffset, RequestLine { r | stroke = (let s = r.stroke in { s | dashOffset = Nothing }) })
-  RequestPolyline r -> (r.stroke.dashOffset, RequestPolyline { r | stroke = (let s = r.stroke in { s | dashOffset = Nothing }) })
-  RequestPath r -> (r.stroke.dashOffset, RequestPath { r | stroke = (let s = r.stroke in { s | dashOffset = Nothing }) })
-  RequestText r -> (r.stroke.dashOffset, RequestText { r | stroke = (let s = r.stroke in { s | dashOffset = Nothing }) })
+  RequestRect r -> (r.stroke.dashOffset, RequestRect r { stroke.dashOffset = Nothing })
+  RequestCircle r -> (r.stroke.dashOffset, RequestCircle r { stroke.dashOffset = Nothing })
+  RequestEllipse r -> (r.stroke.dashOffset, RequestEllipse r { stroke.dashOffset = Nothing })
+  RequestLine r -> (r.stroke.dashOffset, RequestLine r { stroke.dashOffset = Nothing })
+  RequestPolyline r -> (r.stroke.dashOffset, RequestPolyline r { stroke.dashOffset = Nothing })
+  RequestPath r -> (r.stroke.dashOffset, RequestPath r { stroke.dashOffset = Nothing })
+  RequestText r -> (r.stroke.dashOffset, RequestText r { stroke.dashOffset = Nothing })
   _ -> (Nothing, geometry)
 
 🧶set_stroke_dashoffset :: (Feed (Float), Feed Node) -> NodeConstriction -> Unravelled (Maybe (Float), NodeConstriction)
@@ -442,13 +472,13 @@ strokeDashOffset geometry = case geometry of
 
 strokeMiterLimit :: ShapeConstriction -> (Maybe (Float), ShapeConstriction)
 strokeMiterLimit geometry = case geometry of
-  RequestRect r -> (r.stroke.miterLimit, RequestRect { r | stroke = (let s = r.stroke in { s | miterLimit = Nothing }) })
-  RequestCircle r -> (r.stroke.miterLimit, RequestCircle { r | stroke = (let s = r.stroke in { s | miterLimit = Nothing }) })
-  RequestEllipse r -> (r.stroke.miterLimit, RequestEllipse { r | stroke = (let s = r.stroke in { s | miterLimit = Nothing }) })
-  RequestLine r -> (r.stroke.miterLimit, RequestLine { r | stroke = (let s = r.stroke in { s | miterLimit = Nothing }) })
-  RequestPolyline r -> (r.stroke.miterLimit, RequestPolyline { r | stroke = (let s = r.stroke in { s | miterLimit = Nothing }) })
-  RequestPath r -> (r.stroke.miterLimit, RequestPath { r | stroke = (let s = r.stroke in { s | miterLimit = Nothing }) })
-  RequestText r -> (r.stroke.miterLimit, RequestText { r | stroke = (let s = r.stroke in { s | miterLimit = Nothing }) })
+  RequestRect r -> (r.stroke.miterLimit, RequestRect r { stroke.miterLimit = Nothing })
+  RequestCircle r -> (r.stroke.miterLimit, RequestCircle r { stroke.miterLimit = Nothing })
+  RequestEllipse r -> (r.stroke.miterLimit, RequestEllipse r { stroke.miterLimit = Nothing })
+  RequestLine r -> (r.stroke.miterLimit, RequestLine r { stroke.miterLimit = Nothing })
+  RequestPolyline r -> (r.stroke.miterLimit, RequestPolyline r { stroke.miterLimit = Nothing })
+  RequestPath r -> (r.stroke.miterLimit, RequestPath r { stroke.miterLimit = Nothing })
+  RequestText r -> (r.stroke.miterLimit, RequestText r { stroke.miterLimit = Nothing })
   _ -> (Nothing, geometry)
 
 🧶set_stroke_miterlimit :: (Feed (Float), Feed Node) -> NodeConstriction -> Unravelled (Maybe (Float), NodeConstriction)
@@ -456,7 +486,7 @@ strokeMiterLimit geometry = case geometry of
 
 fontFamily :: ShapeConstriction -> (Maybe (String), ShapeConstriction)
 fontFamily geometry = case geometry of
-  RequestText r -> (r.font.family, RequestText { r | font = (let s = r.font in { s | family = Nothing }) })
+  RequestText r -> (r.font.family, RequestText r { font.family = Nothing })
   _ -> (Nothing, geometry)
 
 🧶set_font_family :: (Feed (String), Feed Node) -> NodeConstriction -> Unravelled (Maybe (String), NodeConstriction)
@@ -464,7 +494,7 @@ fontFamily geometry = case geometry of
 
 fontSize :: ShapeConstriction -> (Maybe (Float), ShapeConstriction)
 fontSize geometry = case geometry of
-  RequestText r -> (r.font.size, RequestText { r | font = (let s = r.font in { s | size = Nothing }) })
+  RequestText r -> (r.font.size, RequestText r { font.size = Nothing })
   _ -> (Nothing, geometry)
 
 🧶set_font_size :: (Feed (Float), Feed Node) -> NodeConstriction -> Unravelled (Maybe (Float), NodeConstriction)
@@ -472,7 +502,7 @@ fontSize geometry = case geometry of
 
 fontAnchor :: ShapeConstriction -> (Maybe (TextAnchor), ShapeConstriction)
 fontAnchor geometry = case geometry of
-  RequestText r -> (r.font.anchor, RequestText { r | font = (let s = r.font in { s | anchor = Nothing }) })
+  RequestText r -> (r.font.anchor, RequestText r { font.anchor = Nothing })
   _ -> (Nothing, geometry)
 
 🧶set_text_anchor :: (Feed (TextAnchor), Feed Node) -> NodeConstriction -> Unravelled (Maybe (TextAnchor), NodeConstriction)
@@ -480,7 +510,7 @@ fontAnchor geometry = case geometry of
 
 fontBaseline :: ShapeConstriction -> (Maybe (DominantBaseline), ShapeConstriction)
 fontBaseline geometry = case geometry of
-  RequestText r -> (r.font.baseline, RequestText { r | font = (let s = r.font in { s | baseline = Nothing }) })
+  RequestText r -> (r.font.baseline, RequestText r { font.baseline = Nothing })
   _ -> (Nothing, geometry)
 
 🧶set_dominant_baseline :: (Feed (DominantBaseline), Feed Node) -> NodeConstriction -> Unravelled (Maybe (DominantBaseline), NodeConstriction)
@@ -504,48 +534,50 @@ commonRequest request = case request of
   ShapeNodeRequest common _ -> common
   ContainerNodeRequest c -> c.common
   AnyNode -> anyCommon
+  NewNode wanted _ -> commonRequest wanted
 
 withCommon :: CommonConstriction -> NodeConstriction -> NodeConstriction
 withCommon common request = case request of
   ShapeNodeRequest _ shape -> ShapeNodeRequest common shape
-  ContainerNodeRequest c -> ContainerNodeRequest { c | common = common }
+  ContainerNodeRequest c -> ContainerNodeRequest c { common = common }
   AnyNode -> AnyNode
+  NewNode wanted node -> NewNode (withCommon common wanted) node
 
 🧶set_id :: (Feed Id, Feed Node) -> NodeConstriction -> Unravelled (Maybe Id, NodeConstriction)
 🧶set_id _ request =
   let r = commonRequest request in
   case r.id of
     Just Nothing -> Snag
-    Just (Just value) -> Unravel (Just value, withCommon { r | id = Nothing } request)
+    Just (Just value) -> Unravel (Just value, withCommon r { id = Nothing } request)
     Nothing -> Unravel (Nothing, request)
 
 🧶set_opacity :: (Feed Float, Feed Node) -> NodeConstriction -> Unravelled (Maybe Float, NodeConstriction)
 🧶set_opacity _ request =
   let r = commonRequest request in
-  Unravel (r.opacity, withCommon { r | opacity = Nothing } request)
+  Unravel (r.opacity, withCommon r { opacity = Nothing } request)
 
 🧶set_visible :: (Feed Bool, Feed Node) -> NodeConstriction -> Unravelled (Maybe Bool, NodeConstriction)
 🧶set_visible _ request =
   let r = commonRequest request in
-  Unravel (r.visible, withCommon { r | visible = Nothing } request)
+  Unravel (r.visible, withCommon r { visible = Nothing } request)
 
 🧶set_transform :: (Feed Transform, Feed Node) -> NodeConstriction -> Unravelled (ListConstriction (Maybe TransformOp), NodeConstriction)
 🧶set_transform _ request =
   let r = commonRequest request in
-  Unravel (exactList r.transform, withCommon { r | transform = Nothing } request)
+  Unravel (exactList r.transform, withCommon r { transform = Nothing } request)
 
 🧶set_closed :: (Feed Bool, Feed Node) -> NodeConstriction -> Unravelled (Maybe Bool, NodeConstriction)
 🧶set_closed _ request = orSnag (extract takeClosed request)
 
 takeClosed :: ShapeConstriction -> (Maybe Bool, ShapeConstriction)
 takeClosed geometry = case geometry of
-  RequestPolyline r -> (r.closed, RequestPolyline { r | closed = Nothing })
+  RequestPolyline r -> (r.closed, RequestPolyline r { closed = Nothing })
   _ -> (Nothing, geometry)
 
 🧶set_optional_id :: (Feed (Maybe Id), Feed Node) -> NodeConstriction -> Unravelled (Maybe (Maybe Id), NodeConstriction)
 🧶set_optional_id _ request =
   let r = commonRequest request in
-  Unravel (r.id, withCommon { r | id = Nothing } request)
+  Unravel (r.id, withCommon r { id = Nothing } request)
 
 🧶add_transform :: (Feed TransformOp, Feed Node) -> NodeConstriction -> Unravelled (Maybe TransformOp, NodeConstriction)
 🧶add_transform _ request =
@@ -553,9 +585,9 @@ takeClosed geometry = case geometry of
   case r.transform of
     Nothing -> Unravel (Nothing, request)
     Just [] -> Snag
-    Just (operation : rest) -> Unravel (Just operation, withCommon { r | transform = Just rest } request)
+    Just (operation : rest) -> Unravel (Just operation, withCommon r { transform = Just rest } request)
 
 🧶set_optional_view_box :: (Feed (Maybe ViewBox), Feed Container) -> ContainerConstriction -> Unravelled (Maybe (Maybe ViewBox), ContainerConstriction)
 🧶set_optional_view_box _ request = case request.kind of
-  ViewportKind r -> Unravel (r.viewBox, { request | kind = ViewportKind { r | viewBox = Nothing } })
+  ViewportKind r -> Unravel (r.viewBox, request { kind = ViewportKind r { viewBox = Nothing } })
   _ -> Unravel (Nothing, request)

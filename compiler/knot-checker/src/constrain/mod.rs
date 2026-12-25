@@ -56,6 +56,25 @@ pub enum Constraint {
     /// before its own group, and its own recursive calls) instantiate the
     /// signature instead of sharing one monomorphic type.
     Install(Vec<(crate::solve::SchemeKey, crate::ty::Scheme)>),
+    /// `record` is a record type with a field `field` of type `result`.
+    /// Solved once the type of `record` is known; see `solve.rs`.
+    Field {
+        span: Span,
+        record: TypeVarId,
+        field: String,
+        result: TypeVarId,
+    },
+    /// The named fields of a record construction or pattern. `ctor_ty` is
+    /// the constructor's instantiated type, `result` the record's type.
+    /// `complete` requires every declared field, as construction does.
+    RecordFields {
+        span: Span,
+        ctor: Ref,
+        ctor_ty: TypeVarId,
+        fields: Vec<(String, TypeVarId)>,
+        result: TypeVarId,
+        complete: bool,
+    },
     /// A typed hole: always an error, reported with its solved type.
     Hole {
         span: Span,
@@ -126,6 +145,8 @@ impl Constraint {
                 | Self::Lookup { .. }
                 | Self::LookupLocal { .. }
                 | Self::Install(_)
+                | Self::Field { .. }
+                | Self::RecordFields { .. }
                 | Self::Hole { .. } => {}
             }
         }

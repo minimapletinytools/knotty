@@ -388,17 +388,6 @@ fn normalized(
                     edge(e);
                 }
             }
-            Kind::Record(fs) => {
-                for (_, e) in fs {
-                    edge(e);
-                }
-            }
-            Kind::RecordUpdate(e, fs) => {
-                edge(e);
-                for (_, e) in fs {
-                    edge(e);
-                }
-            }
             Kind::Dict(fs) => {
                 for (_, e) in fs {
                     edge(e);
@@ -425,11 +414,6 @@ fn pattern_locals(p: &mut Pattern, local: &mut impl FnMut(&mut LocalId)) {
         Pattern::Ctor(_, ps) | Pattern::Tuple(ps) => {
             for p in ps {
                 pattern_locals(p, local);
-            }
-        }
-        Pattern::Record(fs) => {
-            for (_, l) in fs {
-                local(l);
             }
         }
         _ => {}
@@ -460,7 +444,6 @@ enum AbiType {
     Fn(usize, usize),
     Tuple(Vec<usize>),
     Predicate(Vec<usize>),
-    Record(BTreeMap<String, usize>, Option<usize>),
     Unit,
     VarApp(usize, Vec<usize>),
 }
@@ -500,10 +483,6 @@ fn scheme_key(
                     AbiType::Predicate(ts.into_iter().map(&mut child).collect())
                 }
                 Structure::Tuple(ts) => AbiType::Tuple(ts.into_iter().map(&mut child).collect()),
-                Structure::Record(fs, e) => AbiType::Record(
-                    fs.into_iter().map(|(n, t)| (n, child(t))).collect(),
-                    e.map(&mut child),
-                ),
                 Structure::VarApp(f, args) => {
                     AbiType::VarApp(child(f), args.into_iter().map(&mut child).collect())
                 }
@@ -555,12 +534,6 @@ fn canonical_type(t: &CType, module: &[String]) -> String {
                 .map(|t| canonical_type(t, module))
                 .collect::<Vec<_>>()
         ),
-        CType::Record(fs, ext) => format!(
-            "Record({:?},{ext:?})",
-            fs.iter()
-                .map(|(n, t)| (n, canonical_type(t, module)))
-                .collect::<Vec<_>>()
-        ),
         CType::Unit => "Unit".into(),
     }
 }
@@ -599,10 +572,10 @@ fn abi(
         }
         for decl in &p.canonical.decls {
             let (name, shape) = match &decl.node {
-                CDecl::TypeDecl(name, params, variants, _) => (
+                CDecl::TypeDecl(name, params, variants, _, fields) => (
                     name,
                     format!(
-                        "ADT({params:?},{:?})",
+                        "ADT({params:?},{fields:?},{:?})",
                         variants
                             .iter()
                             .map(|(n, fs)| (

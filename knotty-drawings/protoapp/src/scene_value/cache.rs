@@ -198,7 +198,7 @@ mod tests {
         let app = Path::new(env!("CARGO_MANIFEST_DIR"));
         let snapshot = ProjectSnapshot::load(
             &app.join("tests/fixtures/demo.knot"), &[app.join("..")], &Default::default(),
-            Some("module Main exposing (..)\nimport Scene\nexported = Scene.JsonObject [(\"kind\", Scene.JsonString \"circle\"), (\"props\", Scene.JsonObject [(\"id\", Scene.JsonString \"hello\")]), (\"children\", Scene.JsonArray [])]\n".into()),
+            Some("module Main where\nimport qualified Scene\nexported = Scene.JsonObject [(\"kind\", Scene.JsonString \"circle\"), (\"props\", Scene.JsonObject [(\"id\", Scene.JsonString \"hello\")]), (\"children\", Scene.JsonArray [])]\n".into()),
             &Default::default(),
         ).unwrap();
         let modules = snapshot

@@ -6,7 +6,7 @@
 //!
 //! - A local is a frame depth and a slot index. A chain of lambdas is one
 //!   function with an arity, and a saturated call fills one frame.
-//! - A record or dictionary is a layout and a block of cells. A selection
+//! - A dictionary is a layout and a block of cells. A selection
 //!   remembers the index it found for the layout it last saw.
 //! - `Float` and `Int` values are unboxed in `heap::V`, which is `Copy`.
 //! - A cell, a frame and a block of fields are indexes into the vectors of

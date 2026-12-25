@@ -4,10 +4,10 @@
 -- try: Drag a corner of the rect. All four of its numbers reach unit, some by several routes.
 --   Each is settled in turn: unit from x, rise from y, pad from the width and tall from the height.
 -- check: geometry 0 {"x":40,"y":60,"width":130,"height":90}
-module Story exposing (..)
+module Story where
 
-import KnottyDrawings exposing (..)
-import Types exposing (..)
+import KnottyDrawings
+import Types
 
 unit :: Float
 unit = 30

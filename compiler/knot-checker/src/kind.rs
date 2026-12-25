@@ -1,11 +1,10 @@
 //! Kind checking: every type expression must be well-formed before its
-//! values are type-checked. Kinds are `Type` (the kind of values' types),
-//! `Row` (a record's extension variable), and `k -> k` (a type constructor
-//! awaiting arguments).
+//! values are type-checked. Kinds are `Type` (the kind of values' types)
+//! and `k -> k` (a type constructor awaiting arguments).
 //!
 //! Builtin types take `Type` arguments (`Map : Type -> Type -> Type`). A
-//! user `type` declaration's parameters are inferred from how its
-//! constructors' fields use them (`type Wrap f a = Wrap (f a)` gives `f :
+//! user `data` declaration's parameters are inferred from how its
+//! constructors' fields use them (`data Wrap f a = Wrap (f a)` gives `f :
 //! Type -> Type`), all declarations together so mutual recursion works;
 //! anything left undetermined defaults to `Type`. Signatures, aliases, and
 //! instance heads are then checked against those kinds: an interface's own
@@ -23,7 +22,6 @@ use crate::interface::table::{interface, parameter_arity};
 #[derive(Debug, Clone, PartialEq)]
 pub enum Kind {
     Type,
-    Row,
     Arrow(Box<Kind>, Box<Kind>),
     Var(usize),
 }
@@ -86,7 +84,6 @@ impl Kinds {
     fn show(&self, k: &Kind) -> String {
         match self.resolve(k) {
             Kind::Type | Kind::Var(_) => "Type".to_string(),
-            Kind::Row => "Row".to_string(),
             Kind::Arrow(a, b) => {
                 let left = match self.resolve(&a) {
                     Kind::Arrow(..) => format!("({})", self.show(&a)),
@@ -147,16 +144,6 @@ impl Kinds {
             CType::Tuple(elems) => {
                 for e in elems {
                     self.check_type(span, e, vars, context);
-                }
-                Kind::Type
-            }
-            CType::Record(fields, ext) => {
-                for (_, t) in fields {
-                    self.check_type(span, t, vars, context);
-                }
-                if let Some(r) = ext {
-                    let k = self.var(r, vars);
-                    self.expect(span, &k, &Kind::Row, context);
                 }
                 Kind::Type
             }
@@ -276,9 +263,6 @@ fn check_constrained_vars_used(
             CType::VarApp(v, args) => v == var || args.iter().any(|a| mentions(a, var)),
             CType::Named(_, args) | CType::Tuple(args) => args.iter().any(|a| mentions(a, var)),
             CType::Fn(a, b) => mentions(a, var) || mentions(b, var),
-            CType::Record(fields, ext) => {
-                ext.as_deref() == Some(var) || fields.iter().any(|(_, t)| mentions(t, var))
-            }
             CType::Unit => false,
         }
     }
@@ -340,7 +324,7 @@ pub(crate) fn check_kinds_with_imports(
     // User type declarations: infer parameter kinds together.
     let mut params_of: Vec<(usize, HashMap<String, Kind>)> = Vec::new();
     for (i, d) in decls.iter().enumerate() {
-        if let CDecl::TypeDecl(name, params, _, _) = &d.node {
+        if let CDecl::TypeDecl(name, params, _, _, _) = &d.node {
             let vars: HashMap<String, Kind> =
                 params.iter().map(|p| (p.clone(), kinds.fresh())).collect();
             let kind = params.iter().rev().fold(Kind::Type, |acc, p| {
@@ -352,8 +336,8 @@ pub(crate) fn check_kinds_with_imports(
     }
     for (i, mut vars) in params_of {
         let d = &decls[i];
-        if let CDecl::TypeDecl(name, _, variants, _) = &d.node {
-            let context = format!("type {name}");
+        if let CDecl::TypeDecl(name, _, variants, _, _) = &d.node {
+            let context = format!("data {name}");
             for (_, fields) in variants {
                 for f in fields {
                     kinds.check_type(d.span, f, &mut vars, &context);
@@ -366,7 +350,7 @@ pub(crate) fn check_kinds_with_imports(
     for d in decls {
         match &d.node {
             CDecl::TypeAlias(name, _, body) => {
-                let context = format!("type alias {name}");
+                let context = format!("type {name}");
                 kinds.check_type(d.span, body, &mut HashMap::new(), &context);
             }
             CDecl::Fn(f) => {

@@ -22,7 +22,7 @@ impl Walker<'_> {
             if arg.synthetic && arg.projections.is_empty() {
                 let empty = match &arg.expr.node {
                     CExpr::List(parts) | CExpr::Tuple(parts) => parts.is_empty(),
-                    CExpr::Record(fields) => fields.is_empty(),
+                    CExpr::Record(_, fields) => fields.is_empty(),
                     _ => false,
                 };
                 if empty {
@@ -76,9 +76,12 @@ impl Walker<'_> {
         let pinned = |e: &Spanned<CExpr>| self.is_pinned(&s.child(e), depth + 1);
         match &s.expr.node {
             CExpr::App(a, b) | CExpr::BinOp(_, a, b) => pinned(a) && pinned(b),
-            CExpr::Annotated(_, e) | CExpr::Negate(e) | CExpr::FieldAccess(e, _) => pinned(e),
+            CExpr::Annotated(_, e)
+            | CExpr::Negate(e)
+            | CExpr::Section(_, _, e)
+            | CExpr::FieldAccess(e, _) => pinned(e),
             CExpr::List(es) | CExpr::Tuple(es) => es.iter().all(pinned),
-            CExpr::Record(fs) => fs.iter().all(|(_, e)| pinned(e)),
+            CExpr::Record(_, fs) => fs.iter().all(|(_, e)| pinned(e)),
             CExpr::RecordUpdate(b, fs) => pinned(b) && fs.iter().all(|(_, e)| pinned(e)),
             // Skip the condition, as `all_decided` does: unravelling goes
             // into the branch that ran and sends the condition no request.
@@ -183,6 +186,16 @@ impl Walker<'_> {
                     prefix.extend(args);
                     fun = f;
                     args = prefix;
+                }
+                CExpr::Section(side, op, operand) if !args.is_empty() => {
+                    let mut operand = fun.child(operand);
+                    operand.fixed |= fun.locked;
+                    args.insert(usize::from(*side == SectionSide::Right), operand);
+                    fun = Site {
+                        expr: Arc::new(Spanned::new(fun.expr.span, CExpr::Var(op.clone()))),
+                        ty: None,
+                        ..fun
+                    };
                 }
                 CExpr::Lambda(params, body) if args.len() > params.len() => {
                     fun = self.enter_callable_body(
@@ -309,8 +322,7 @@ impl Walker<'_> {
             let (value, helpers) =
                 self.render_site_typed(arg, &format!("twineProjectedArg{i}Type"))?;
             declarations.push_str(&helpers);
-            declarations.push_str(&format!("provided{i} =\n{}", indent(&value)));
-            names.push(format!("provided{i}"));
+            names.push(super::call_frame::inline(&value));
         }
         if let Some(output) = &context.ty {
             declarations.push_str(&format!(

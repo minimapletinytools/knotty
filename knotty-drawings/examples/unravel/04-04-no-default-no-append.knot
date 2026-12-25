@@ -1,19 +1,19 @@
 -- story: A type with no default cannot be created
 -- group: 4. Lists
 -- status: works
--- try: Draw a circle. It is refused: Tag has no Default instance, so there is nothing to start a
---   new record from.
+-- try: Draw a circle. It is refused: Tag has no Default instance, so Dot cannot derive one, and
+--   there is nothing to start a new record from.
 -- reject: create circle - 160 80 25
-module Story exposing (..)
+module Story where
 
-import KnottyDrawings exposing (..)
-import Types exposing (..)
+import KnottyDrawings
+import Types
 
-type Tag = Tag String deriving Eq
+data Tag = Tag String deriving Eq
 
-type alias Dot = { x : Float, y : Float, radius : Float, tag : Tag }
+data Dot = Dot { x :: Float, y :: Float, radius :: Float, tag :: Tag } deriving Eq
 
 dots :: List Dot
-dots = [{ x = 60, y = 80, radius = 22, tag = Tag "first" }]
+dots = [Dot { x = 60, y = 80, radius = 22, tag = Tag "first" }]
 
 program = svg 240 160 (growMap (\d -> circle d.x d.y d.radius |> set_fill tomato) dots)

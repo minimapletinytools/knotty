@@ -52,7 +52,6 @@ pub fn parameter_arity(name: &str, position: usize) -> usize {
                 args.iter().find_map(|a| arity_in(a, var))
             }
             Type::Fn(a, b) => arity_in(a, var).or_else(|| arity_in(b, var)),
-            Type::Record(fields, _) => fields.iter().find_map(|(_, t)| arity_in(t, var)),
             Type::Var(_) | Type::Unit => None,
         }
     }

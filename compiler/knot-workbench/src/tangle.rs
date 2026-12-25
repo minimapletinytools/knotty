@@ -16,6 +16,7 @@ use knot_checker::{
     ty::Structure,
     var::{Substitution, TypeVarId},
 };
+use knot_syntax::ast::expr::SectionSide;
 use knot_syntax::{ParseState, Span};
 use serde::{Deserialize, Serialize};
 
@@ -101,7 +102,7 @@ struct PatternShape {
     /// `as` names for the whole of this pattern, outermost last.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     aliases: Vec<String>,
-    /// A named data constructor, as opposed to tuple, record or list structure.
+    /// A named data constructor, as opposed to tuple or list structure.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     constructor: bool,
     children: Vec<PatternShape>,
@@ -136,10 +137,13 @@ fn pattern_shape(p: &TypedPattern, source: &str) -> PatternShape {
             format!("({})", ",".repeat(parts.len() - 1)),
             parts.iter().map(child).collect(),
         ),
-        TPattern::Record(fields) => shape(
-            "{ }".into(),
-            fields.iter().map(|(name, _)| leaf(name)).collect(),
-        ),
+        TPattern::Record(r, fields) => PatternShape {
+            constructor: true,
+            ..shape(
+                knot_checker::print::ref_name(r),
+                fields.iter().map(|(name, _)| leaf(name)).collect(),
+            )
+        },
         TPattern::Nil => shape("[]".into(), vec![]),
         TPattern::Cons(head, tail) => shape(":".into(), vec![child(head), child(tail)]),
         _ => shape(
@@ -248,6 +252,16 @@ pub enum Change {
 fn number(text: &str) -> bool {
     let mut parser = ParseState::new(text);
     parser.number_literal().is_ok() && parser.is_eof()
+}
+
+fn ref_name(r: &Ref) -> &str {
+    match r {
+        Ref::Imported { name, .. }
+        | Ref::Builtin(name)
+        | Ref::Local(name)
+        | Ref::TopLevel(name)
+        | Ref::Unresolved(name) => name,
+    }
 }
 
 fn backticked_name(gap: &str) -> Option<&str> {
@@ -479,6 +493,7 @@ impl Projection<'_> {
         let mut steps = Vec::new();
         let mut labels = Vec::new();
         let mut visible = Vec::new();
+        let record_label;
         let (kind, label) = match &e.node {
             TExpr::Lambda(patterns, body) => {
                 scope = Some(self.scope(patterns, body));
@@ -574,17 +589,31 @@ impl Projection<'_> {
                 callable = self.callable(&Ref::Builtin("negate".into()), e.id, *op_ty);
                 ("call", "negate")
             }
+            // The operator, with one operand connected. The other one is the
+            // node's open input.
+            TExpr::Section(side, op, operand, op_ty) => {
+                callable = self.callable(op, e.id, *op_ty);
+                callee_port = self.binding_port(e.id);
+                inputs.push(self.expr(operand));
+                let gap = match side {
+                    SectionSide::Left => operand.span.end..e.span.end,
+                    SectionSide::Right => e.span.start + 1..operand.span.start,
+                };
+                let label = self
+                    .source
+                    .get(gap.start as usize..gap.end as usize)
+                    .and_then(backticked_name)
+                    .unwrap_or(ref_name(op));
+                match side {
+                    SectionSide::Left => ("section-left", label),
+                    SectionSide::Right => ("section-right", label),
+                }
+            }
             TExpr::Unit => ("value", "()"),
             TExpr::BinOp(op, left, right, op_ty) => {
                 callable = self.callable(op, e.id, *op_ty);
                 inputs.extend([self.expr(left), self.expr(right)]);
-                let name = match op {
-                    Ref::Imported { name, .. }
-                    | Ref::Builtin(name)
-                    | Ref::Local(name)
-                    | Ref::TopLevel(name)
-                    | Ref::Unresolved(name) => name,
-                };
+                let name = ref_name(op);
                 let kind = match op {
                     Ref::Builtin(n) if n == "|>" => "pipe",
                     Ref::Builtin(n) if n == "|>>" => "composition",
@@ -602,19 +631,22 @@ impl Projection<'_> {
                     .unwrap_or(name);
                 (kind, label)
             }
-            TExpr::Record(fields) | TExpr::RecordUpdate(_, fields) => {
-                let (kind, label) = if let TExpr::RecordUpdate(base, _) = &e.node {
-                    inputs.push(self.expr(base));
-                    labels.push("record".into());
-                    ("record-update", "Update record")
-                } else {
-                    ("record", "Record")
-                };
+            TExpr::Record(constructor, fields) => {
                 for (field, value) in fields {
                     labels.push(field.clone());
                     inputs.push(self.expr(value));
                 }
-                (kind, label)
+                record_label = knot_checker::print::ref_name(constructor);
+                ("record", record_label.as_str())
+            }
+            TExpr::RecordUpdate(base, fields) => {
+                inputs.push(self.expr(base));
+                labels.push("record".into());
+                for (field, value) in fields {
+                    labels.push(field.clone());
+                    inputs.push(self.expr(value));
+                }
+                ("record-update", "Update record")
             }
             TExpr::FieldAccess(base, field) => {
                 inputs.push(self.expr(base));

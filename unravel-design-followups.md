@@ -1,7 +1,7 @@
 <!-- 🤖🤖🤖🤖🤖🤖 -->
 # Unravel design follow-ups
 
-Updated 2026-11-26 · Open work only.
+Updated 2026-12-25 · Open work only.
 
 The design itself is in [unravel-design.md](unravel-design.md). What works
 today, and what does not, is shown one case at a time by the
@@ -15,9 +15,11 @@ requests for one or several arguments, and `BodyRequest`, `@materialize` and
 the decomposer registrations are removed. Those sections are deleted from this
 file.
 
-`Feed a` and `Unraveller a b sIn sOut` below are shorthand for the records in
-unravel-design.md. The Prelude writes those records out in full; it has no such
-aliases yet.
+`Feed a` and `Unraveller a b sIn sOut` below are the record types in
+unravel-design.md, declared once in the Prelude. The Prelude's `Unraveller`
+takes the plain value for its one input (`unravel :: a -> sOut -> Unravelled
+sIn`), as every rule with one input does; `Unraveller2` takes a tuple of two
+`Feed`s.
 
 ## 0. Splice, snag and lash
 
@@ -201,6 +203,109 @@ there, and the first two need a decision:
 
 Not covered by the audit: inputs supplied by the host, and `IO` programs.
 
+### Candidate, P0: granular pins, and `Sensitivity` built for real
+
+Priority: P0. This is the first candidate to build. Nothing below is built;
+the list rearrangement of §6 works on the pins the engine has today.
+
+**The problem.** An unravel with several inputs sees each input as
+`Feed a`, so an input is pinned as a whole or not at
+all. The engine's own pins are finer: it pins source nodes. A list whose
+second element is decided, or whose spine (which elements it has, in what
+order) is decided while its elements are free, has `pinned = Nothing` for the
+unravel. This cannot cause a wrong edit, because the engine enforces its pins
+after the unravel answers: a request that reaches a pinned source value it
+does not fit is a snag or a failed validation. What it costs is routing. An
+unravel such as `<>` cannot send a request away from the part of an input that
+is pinned, because it cannot see that part. It finds out only when the request
+it sent snags, and then the whole input is pinned.
+
+**What the code does today.**
+
+- A pin is an assignment of a value to a source node. Its key is
+  `Identity { node, activation, projection, ty }` in
+  `compiler/knot-workbench/src/traversal/solver_pins.rs`: the checked source
+  node, the call activation it was reached in, and a projection path. There
+  are four sources of pins: a value a pass decided (`Pins::assignments`), a
+  binding the application locked (`Pins::user`), an input pinned after a snag
+  (`Walker::snag_pins`), and read-only source, which is never editable.
+- A list literal has a source node of its own, and each element expression has
+  one. A pin on the literal's node holds the whole list. A pin on an element's
+  node holds that element's value. No pin holds the spine alone. An aggregate
+  whose parts were decided separately is recorded in `Pins::partial`, which
+  says only that the whole value must not be replaced.
+- The spine of a literal is decided by the first request that rearranges it.
+  That decision is not a pin: it is an entry in `Walker::arrangements`
+  (`traversal/list_arrangement.rs`), keyed by the literal's span, kept for one
+  traversal and cleared by `restart_attempt`.
+- `Walker::is_pinned` (`traversal/callbacks.rs`) turns all of this into the
+  one answer an unravel gets. An input is pinned when it has a pin of its own,
+  when it is read-only source whose every part is pinned, or, in a pass, when
+  `all_decided` (`traversal/passes.rs`) finds every source value in it decided.
+  The last rule counts a list literal as pinned once its elements are, though
+  nothing decided its spine. This is read from the code and not tested.
+- Deletion relies on four things, all in `arrange_list`
+  (`traversal/list_arrangement.rs`) and the walk that leads to it
+  (`walk_expansion` in `traversal/mod.rs`). The literal must be editable and
+  not pinned as a whole: a pass's pin on it fails validation, a snag pin or
+  read-only source is a snag. A deleted element is never visited, so no pin on
+  it is consulted and nothing it refers to is touched. A source change already
+  made inside a deleted element is a conflict when the literal is written. The
+  final validation checks every request against the new list.
+
+**The proposal.** `pinned` becomes a description of what is fixed, of type
+`Sensitivity a`. `pinned : Maybe a` stays available for an unravel that does
+not need the detail, as today an unravel may take plain values and ignore pins
+altogether. For a list the description is a `SimpleListConstriction`:
+`Prepend Nothing (Prepend (Just 5) ExactEnd)` says the list has two elements
+and the second is fixed at 5. A tail of `AnyRemainder` says the spine is free.
+
+**What it needs.**
+
+- `Sensitivity` does not exist. `type Sensitivity a` is declared in
+  `compiler/knot-canonical/lib/Prelude.knot` with no constructors, and the
+  checker treats it as an ordinary built-in type name with one argument (tests
+  in `compiler/knot-canonical/src/resolve/ty.rs` and
+  `compiler/knot-checker/src/unify.rs`). No type is generated from it. The
+  classes `ToSensitivity` and `FromSensitivity` of unravel-design.md §5 are
+  not declared in the Prelude and the engine has no code for them. So the
+  generated type and the conversions of §5 have to be built first (§2 below).
+- The engine's check changes. Today a request `s` sent to an input pinned at
+  `p` must satisfy `fits s p`. With a description `d` in place of `p` the
+  check is "one value can satisfy both `s` and `d`", which is the convergence
+  of two requests. The engine has no function that computes it. Two requests
+  on one source value converge today by running: passes decide one value, pin
+  it and unravel again, and two requests for one list element are both
+  unravelled into it and both checked at the end. unravel-design.md says why
+  there is no general test: `fits` is an arbitrary predicate. The new check
+  therefore needs a way to combine two requests of one type, written per
+  request type, as the drawing library's `merge` does for `Maybe`. That
+  machinery would be new.
+
+**Open questions.**
+
+- How the simple `Maybe a` view is derived from the description. One answer:
+  `Just` only when the description fixes the whole value.
+- Whether an unravel with one input then needs a `Feed`. The spec's existing
+  TODO says so: with a partial pin the request no longer either fits or fails
+  as a whole.
+- The cost on an ordinary edit, where nothing is pinned. The description
+  should not be built until an unravel reads it.
+- The order to build in. Lists first, since the spine is the case that has no
+  pin at all today.
+
+### Candidate: a snag that carries a reason
+
+An unravel answers `Snag` with nothing attached, and the engine reports every
+snag that reaches the top as `RuleFailed`. So an application cannot tell "this
+list is read-only" from "this function keeps the list's shape" from "this
+element cannot be created here". The drawing app works around it by asking a
+second question before it offers a deletion. A `Snag` that carries a reason,
+which the engine passes on when the snag reaches the top and drops when a
+caller routes around it, would let the application say why. Open: the type of
+the reason (a string, or a type the library owns), and which reason is
+reported when several inputs snag.
+
 ### Candidate: better handling of `if` and `case` branches
 
 Today the engine unravels into the branch that ran, never sends a request to
@@ -234,6 +339,126 @@ Ideas, none decided:
   0`, unravelling into the `then` branch would know that `x` must stay above
   5 and snag early. This needs requests that combine, which arbitrary `fits`
   functions do not allow.
+
+### Candidate: removing and replacing a lash
+
+The engine can add a call to a pipeline with a lash. It cannot remove a call
+from a pipeline, and it cannot swap one call for another.
+
+```knot
+program = @cleat (circle 120 80 30) |> set_stroke blue |> rotate 30
+
+-- removing the stroke
+program = @cleat (circle 120 80 30) |> rotate 30
+
+-- replacing the stroke with a dash
+program = @cleat (circle 120 80 30) |> set_dash 4 |> rotate 30
+```
+
+Replacing a lash is removing it and then lashing a different lasher at the
+same cleat, so removal is the missing piece.
+
+What works today:
+
+| Request | Result |
+| --- | --- |
+| A different argument for a call that is already there, e.g. a red stroke | The engine unravels through `set_stroke` and writes `set_stroke red` |
+| A value in place of the call, when the call's unravel returns `Splice` or its definition is `@splice` | The engine replaces the call and everything before it in the pipeline with a literal. `f |> g |> h` becomes `<literal> |> h`, so `f` is lost |
+| A different call in the same place, e.g. `set_dash 4` in place of `set_stroke blue` | Not supported |
+| No call in that place | Not supported |
+
+Questions to answer before designing it:
+
+- **How a request says "remove".** A constriction describes a value. Removing
+  `set_stroke blue` asks for a node with no stroke, and a node with the
+  default stroke fits that request as well. The request needs a way to ask for
+  the call to go, or the engine needs to decide that a call whose result
+  equals its last argument can go.
+- **Which calls may be removed.** A candidate: only a call to a function
+  marked `@lasher`, directly after a cleat, whose last argument has the type
+  of its result. That is exactly what a lash writes, so the engine removes
+  only what it could have added.
+- **Whether a lasher that now does nothing is removed without being asked.**
+  The engine already declines to keep a new lasher that takes nothing. An
+  existing `set_stroke` asked for the default stroke could be removed in the
+  same way, or kept because the author wrote it.
+- **Order of attempts at a cleat for a replace.** Today the engine tries the
+  lashers and then unravels into the cleat. A replace has to remove first, or
+  the new lasher lands next to the old one.
+- **Two lashers that set the same property.** `e |> set_stroke blue |>
+  set_stroke red` is legal source. Removing the stroke has to remove both, or
+  the first one shows through.
+- **Removal elsewhere.** Deleting a list element is covered by the list
+  arrangement in §6. Deleting the last use of a definition, and whether the
+  definition goes with it, is not covered anywhere.
+
+### Candidate: `alreadyFits`, so a request says when nothing needs editing
+
+Before the engine unravels a request, it checks whether the current value
+already fits it. If the value fits, the engine edits nothing. That check
+calls `fits`, and `fits` answers a question about a value: does this value
+satisfy the request?
+
+Some requests describe an action on the source and not only the resulting
+value. For those, a value that fits does not mean that nothing needs editing:
+
+- A list request that swaps two elements and constrains neither fits every
+  list of two or more elements, including the list before the swap.
+- A request to remove a lash (see the candidate above) asks for a node with no
+  stroke. A node whose lash sets the default stroke fits it already.
+
+The engine handles the list case by name. It looks through the type of each
+request for the Prelude's arranged list request and asks a Prelude function
+whether the request moves, deletes or inserts an element. No other type can
+take part.
+
+The proposal is one more method on `Constriction`, with a default:
+
+```knot
+class Constriction s t where
+  fits :: s -> t -> Bool
+  materialize :: s -> Maybe t
+  materialize _ = Nothing
+  alreadyFits :: s -> t -> Bool
+  alreadyFits = fits
+```
+
+- `alreadyFits request current` is True if the engine has nothing to edit:
+  `current` is the value before the edit, it fits `request`, and `request`
+  asks for no change to the source beyond that.
+- The engine calls `alreadyFits` in place of `fits` for the check before an
+  unravel. It still calls `fits` to validate a candidate.
+- `alreadyFits request current` must imply `fits request current`.
+- The list request that names element origins defines it: True for a
+  positional request that fits, and for an arrangement that keeps every
+  element in place and fits; False for any arrangement that moves, deletes
+  or inserts an element.
+- A request type that holds other requests passes the question to its parts:
+  a record, a tuple, `Maybe`, `FieldConstriction`, a list of requests. Each
+  of those instances defines `alreadyFits` from the `alreadyFits` of its
+  parts.
+
+What the engine drops: the search through request types for the arranged
+list request, and the call to the Prelude function that classifies it. The
+engine still rebuilds a list literal and `head : tail` itself, because no
+unravel is written for that syntax.
+
+Questions to answer before building it:
+
+- **An instance that forgets.** An instance for a type that holds other
+  requests and keeps the default answers with `fits`, and a swap nested
+  inside it becomes an edit that does nothing. The engine's search through
+  the type cannot forget. A checker warning for an instance whose request
+  type holds another request type and does not define `alreadyFits` would
+  cover it.
+- **Generated request types.** A `Sensitivity` type that the compiler
+  generates (see the granular pins follow-up) needs a generated
+  `alreadyFits` as well.
+- **Whether lash removal needs it.** Lash removal is the second case. Design
+  the two together, and add the method only if both use it.
+- **Cost.** The check runs at every call an unravel reaches. `alreadyFits`
+  does the work of `fits` plus the test for an action, so the cost of an
+  ordinary edit has to be measured.
 
 ### Candidate: pins that go into function bodies
 
@@ -305,7 +530,7 @@ Open:
 - **Requests the passes drop.** Only pinned source values and branch guards
   carry from one pass to the next. A demand the first traversal placed on a value
   the request never mentioned is not carried. `(make shared).x` asked for 10
-  with `make x = { x = x * 2, keep = x }` used to be refused because `keep`
+  with `make x = Pair { x = x * 2, keep = x }` used to be refused because `keep`
   would change; it is accepted now, since `keep` is not in the output.
 - **An unravel's wrong proposal can be made up for.** An unravel that proposes
   a bad value for one input is not accepted as it stands, but the passes pin
@@ -317,9 +542,8 @@ Open:
   call it when that input is pinned; it still does, and holds the pin
   afterwards, which gives the same result.
 - **Plain or feeds is decided by how the rule is written.** For several
-  inputs, a tuple of `{ value, pinned }` records means feeds and anything else
-  means plain values. A rule over plain values whose inputs are themselves
-  such records would be misread.
+  inputs, a tuple of `Feed` values means feeds and anything else means plain
+  values.
 - **One pin for each call that reaches a source value.** The engine pins a
   source value by its source node together with the call that reached it. A
   literal in a function body that two calls reach is one node with two pins,
@@ -362,7 +586,8 @@ to a different constructor is replacement by the engine (§0).
 ## 2. Sensitivity
 
 `Sensitivity a` is a stub type in the Prelude and the checker. Nothing is
-generated from it.
+generated from it. Building it is part of the P0 candidate in §0, "granular
+pins, and `Sensitivity` built for real".
 
 - Generate recursive `Sensitivity` request types and validators for records,
   tuples of any length and ADTs; use `ListConstriction` for lists. Specify the
@@ -425,9 +650,9 @@ rule recursively.
 For a callback of type `(a -> b) -> c -> d`:
 
 ```knot
-type alias HigherUnraveler a b c d sA sB sC sD =
-  { forward : (a -> b) -> c -> d
-  , unravel : Unraveller a b sA sB -> Feed c -> sD -> Maybe sC
+data HigherUnraveler a b c d sA sB sC sD = HigherUnraveler
+  { forward :: (a -> b) -> c -> d
+  , unravel :: Unraveller a b sA sB -> Feed c -> sD -> Maybe sC
   }
 ```
 
@@ -525,8 +750,9 @@ Open:
   default spelling, and a naming scheme for "same function, different unravel".
   Making plain `map` grow needs the engine to look up `Default` optionally, so
   that element types without one still unravel.
-- **Insertion, deletion and reordering** (`04-05-insert-in-the-middle`,
-  `04-06-delete-an-element`, `04-07-reorder-elements`). See the proposal below.
+- **Insertion and reordering in the editor** (`04-05-insert-in-the-middle`,
+  `04-07-reorder-elements`). The request and the engine handle both; the
+  drawing app has no gesture for them. See the open items below.
 - **Branch choice** (`08-04-create-the-other-branch`). The default value fixes
   which branch of a callback runs, so creation only reaches outputs on that
   branch. Lifting this needs the engine to try other branches, not a different
@@ -539,52 +765,65 @@ Open:
   such as `\d -> f d` loses the inner function's stock; what the expression may
   refer to on a local lambda; several arguments take a tuple.
 
-### Proposal: a list request that says where each element came from
+### List requests that rearrange: what is still open
 
-A `ListConstriction` describes the new list position by position. That is
-enough to say what the list should be, and `fits` only needs that. It is not
-enough to edit source well: asking `[a, b, c]` to become `[a, c]` reads as
-"change `b` into `c`, then drop the last element", so `b`'s expression is
-rewritten to look like `c` and `c`'s own expression is thrown away.
+The general list request, `ListConstriction`, is in the
+[design](unravel-design.md) (§7, List requests) and built: deletion,
+reordering and insertion at a list literal and through `map`, `growMap`, `<>`,
+`filter` and `reverse`. Each list function has one unravel, on the general
+request, and the engine converts nothing. What remains:
 
-Keep `ListConstriction` as it is and add a second request type that names the
-origin of each element:
-
-```knot
-type Placed s = From Int s | New s
-type ListArrangement s = Arranged (List (Placed s)) | Unarranged
-```
-
-- `From i s` is the element that was at index `i`, now fitting `s`.
-- `New s` is an element that did not exist.
-- An old index that appears nowhere is deleted. An index may appear once.
-- `fits` checks only the result: the new list has one element per entry, each
-  fitting its `s`. So it is an ordinary `Constriction`.
-
-`[a, b, c]` to `[a, c]` is `Arranged [From 0 any, From 2 any]`. Swapping two
-elements is `Arranged [From 1 any, From 0 any]`. Inserting in the middle is
-`Arranged [From 0 any, New s, From 1 any]`.
-
-What each piece does with it:
-
-| Where | Behaviour |
-| --- | --- |
-| A list literal | The engine rebuilds the literal: each `From i` keeps expression `i` and unravels `s` into it; each `New s` is created (with a lasher, §0); the rest are removed. |
-| `map` | `From i s` runs the callback's rule on element `i`; the arrangement of the input is the same shape. `New s` needs growth, so plain `map` snags and `growMap` creates from `default`. |
-| `<>` | Split by old index: entries from the left list stay left. A `New` between the two goes to the side the rule prefers, informed by pins. |
-| `filter` | `From i` maps back to the input index it came from. Deleting removes the input element. `New` snags: the rule cannot know the element would pass. |
-| A range or other computed list | Snags, as now. |
-
-Open questions:
-
-- Whether `ListArrangement` replaces `ListConstriction` or sits beside it with
-  a conversion. Positional requests are still the natural thing for "the third
-  element's radius is 6".
-- How the application identifies elements. The drawing app keys nodes by
-  position today, which is what makes a reorder look like two edits.
-- `Map`: deleting or inserting a key is the same idea keyed by key instead of
-  index. Decide lists first.
-- Editor gestures: delete, reorder in the layers view, insert at a position.
+- **A `Drop` entry.** Deletion is said by leaving an index out under `ThenEnd`,
+  so deleting one element of a long list names every other element. An entry
+  that names the deleted index would make the request as small as the change
+  and let `ThenRest` delete too. It also gives an unravel a place to refuse one
+  deletion.
+- **Duplicates.** An index may appear once. Naming it twice would copy an
+  element's source, and it is refused as an invalid arrangement today. Decide
+  whether a copy is an arrangement or a `New` with a value.
+- **`Map` keys.** Deleting or inserting a key is the same idea keyed by key
+  instead of index. Lists came first.
+- **Makers for `New`.** A `New` element is written from `materialize` only. A
+  lasher or maker (§0) should be asked first, as it is for growth at the end.
+- **Passes and several candidate values.** A rearrangement is refused as
+  unsupported in a pass and when the edit has more than one candidate value,
+  because its indices name the list before the edit. Rewriting the indices
+  between passes would lift this. Until then a request that needs passes for
+  another reason cannot rearrange, and a rearrangement after the first output
+  of a request with several outputs is refused the same way.
+- **More unravels.** `take`, `drop`, `zipWith` and `concatMap` keep the list's
+  shape and snag on a rearrangement, as `:` does. `take` and `drop` can shift
+  indices; `concatMap` needs each output index traced to the input that
+  produced it.
+- **Callbacks.** The unravel generated for a callback answers with a new input
+  value. A list literal in a callback body takes a request that keeps the
+  list's shape, and a rearrangement inside the request for a callback's value
+  snags before the callback runs.
+- **An in-order arrangement that deletes or appends, inside a request for a
+  callback.** The engine snags before it runs a callback on a request that
+  holds a rearrangement. It tells by the entries alone, without the list: an
+  arrangement that names `From 0`, `From 1`, ... in order passes, and any
+  other snags, including one that only appends a `New` at the end.
+- **Deleting every element of a list with no type annotation** is refused as
+  a candidate that does not type check, because `[]` alone changes the
+  inferred type of the definition. It should be a snag.
+- **The cost of the general request.** A `Positional` request converts
+  without the old output: evaluation is lazy and the conversion returns before
+  it reads the list. What an edit pays, measured with `knot-bench` on the
+  pull request that made the change:
+  - Two more checked queries for an edit that reaches a list literal: one
+    unwraps `Positional`, and `fits` is checked at `SimpleListConstriction`
+    for the tail of the literal as well as at `ListConstriction`. A cons
+    unravel on the general request would remove both.
+  - Every edit pays for every global of the loaded libraries, in session setup
+    and in the linking of each query, whether or not the edit uses it. The
+    Prelude gained 48 globals, which adds about 0.1 ms to an edit of 0.6 ms
+    that touches no list. 60 unused functions added to the Prelude of `main`
+    add 0.07 ms to the same edit. Making setup and linking independent of the library's size is
+    engine work, not a change to the list request.
+- **Editor gestures.** The drawing app deletes the selected node. Reordering in
+  the layers view and inserting at a position are not built, and the app still
+  keys nodes by position.
 
 ## 7. Source edits
 
@@ -607,7 +846,7 @@ Open questions:
 The engine generates the default rules for records and tuples because Knot
 cannot write a transformation over an arbitrary record's fields, or a tuple of
 any length, that produces the matching request shape. That needs type-level
-mapping over rows. Prefer Knot-authored definitions if the language gains it.
+mapping over a type's fields. Prefer Knot-authored definitions if the language gains it.
 
 ## 9. Editor work the stories asked for
 

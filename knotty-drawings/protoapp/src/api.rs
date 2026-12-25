@@ -118,6 +118,13 @@ pub(super) fn dispatch(
                 Err(e) => json!({"ok":false,"reason":format!("bad creation request: {e}")}),
             }
         }
+        ("POST", "/api/delete" | "/api/delete/check") => {
+            let check_only = path.ends_with("/check");
+            match serde_json::from_str::<edit::DeleteRequest>(body) {
+                Ok(edit) => editor.delete_node(drawing, &edit, check_only),
+                Err(e) => json!({"ok":false,"reason":format!("bad delete request: {e}")}),
+            }
+        }
         ("POST", "/api/whip") => match serde_json::from_str::<whips::WhipEdit>(body) {
             Ok(edit) => editor.apply_whip(drawing, &edit),
             Err(e) => json!({"ok":false,"reason":format!("bad whip request: {e}")}),

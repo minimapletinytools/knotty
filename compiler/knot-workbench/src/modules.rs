@@ -8,14 +8,15 @@ use knot_checker::{
     modules::{exported_names, select_exports, CheckedInterface},
     program::TypedProgram,
 };
-use knot_syntax::ast::decl::{Decl, Fixity, Import, Module};
+use knot_syntax::ast::decl::{Decl, Exports, Fixity, Import, ImportNames, Module};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     path::{Path, PathBuf},
     sync::Arc,
 };
 
-/// Extra imports are added to the AST; suffix declarations are appended verbatim.
+/// Extra imports, each a module and its qualifier, are added to the AST as
+/// qualified imports; suffix declarations are appended verbatim.
 /// Original source bytes and their offsets never move.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct EntryExtension {
@@ -31,7 +32,7 @@ pub struct LoadedModule {
     pub interface: Arc<CheckedInterface>,
     // The import header is sufficient to re-resolve byte-identical dependency sources.
     imports: Arc<[Import]>,
-    pub(crate) exposes_all: bool,
+    pub(crate) exports_all: bool,
     /// Transitive user dependencies, in deterministic dependency order.
     pub dependencies: Vec<Vec<String>>,
 }
@@ -126,10 +127,11 @@ impl ModuleGraph {
         let source = source + &extension.suffix;
         let mut raw = parse(&entry, &source)?;
         for (module, alias) in &extension.imports {
-            raw.imports.push(knot_syntax::ast::decl::Import {
+            raw.imports.push(Import {
                 module: module.clone(),
+                qualified: true,
                 alias: Some(alias.clone()),
-                exposing: None,
+                names: ImportNames::All,
             });
         }
         let mut loader = Loader {
@@ -182,12 +184,16 @@ impl ModuleGraph {
             target,
             expression,
             &self.hosts,
-            &Registry {
-                modules: &self.modules,
-                hosts: &self.hosts,
-            },
+            &self.registry(),
             &imports,
         )
+    }
+
+    pub(crate) fn registry(&self) -> Registry<'_> {
+        Registry {
+            modules: &self.modules,
+            hosts: &self.hosts,
+        }
     }
 
     pub fn entry(&self) -> &LoadedModule {
@@ -324,20 +330,9 @@ impl Loader<'_> {
             ModuleInput::Checked(old) => (&old.interface.name, old.imports.as_ref()),
         };
         self.stack.push(name.clone());
-        let mut qualifiers = BTreeSet::new();
         for import in imports {
-            let qualifier = import
-                .alias
-                .clone()
-                .unwrap_or_else(|| import.module.join("."));
-            if !qualifiers.insert(qualifier.clone()) {
-                return Err(format!(
-                    "{}: duplicate import qualifier {qualifier}",
-                    path.display()
-                ));
-            }
             self.dependency(&import.module)?;
-            if let Some(exposing) = &import.exposing {
+            if let ImportNames::Only(names) | ImportNames::Hiding(names) = &import.names {
                 select_exports(
                     &Registry {
                         modules: &self.modules,
@@ -345,7 +340,7 @@ impl Loader<'_> {
                     }
                     .exports(&import.module)
                     .expect("loaded import"),
-                    exposing,
+                    &Exports::Some(names.clone()),
                 )
                 .map_err(|e| {
                     format!(
@@ -427,7 +422,7 @@ impl Loader<'_> {
             program: Arc::new(program),
             interface: Arc::new(interface),
             imports: raw.imports.into(),
-            exposes_all: matches!(raw.exposing, knot_syntax::ast::decl::Exposing::All),
+            exports_all: raw.exports == Exports::All,
             dependencies,
         });
         Ok(())
@@ -445,7 +440,7 @@ fn diagnostic(path: &Path, source: &str, span: knot_syntax::span::Span, message:
         excerpt.chars().take(160).collect::<String>()
     )
 }
-struct Registry<'a> {
+pub(crate) struct Registry<'a> {
     modules: &'a [LoadedModule],
     hosts: &'a HostDeclarations,
 }
@@ -493,11 +488,12 @@ impl ModuleRegistry for Registry<'_> {
                     .iter()
                     .find(|(_, m)| m.name == module)?;
                 for d in &raw.decls {
-                    if let Decl::TypeDecl(n, _, variants, _) = &d.node {
+                    if let Decl::TypeDecl(n, _, variants, _, names) = &d.node {
                         if let Some((_, fields)) = variants.iter().find(|(c, _)| c == name) {
                             return Some(CtorInfo {
                                 arity: fields.len(),
                                 type_name: n.clone(),
+                                fields: names.clone(),
                             });
                         }
                     }

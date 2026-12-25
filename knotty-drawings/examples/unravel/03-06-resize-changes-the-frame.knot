@@ -8,10 +8,10 @@
 --   nothing to the page while the circle changes size. The edge could never follow the pointer, so
 --   the canvas refuses. The properties pane can still change the width. The fix is a gizmo that
 --   draws both the box that was asked for and the box that resulted.
-module Story exposing (..)
+module Story where
 
-import KnottyDrawings exposing (..)
-import Types exposing (..)
+import KnottyDrawings
+import Types
 
 pageWidth :: Float
 pageWidth = 240

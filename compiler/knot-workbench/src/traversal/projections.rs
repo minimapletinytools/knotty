@@ -87,7 +87,7 @@ pub(super) fn render(
                 "({})",
                 constructor_rules::constructor_pattern(ctor, &slots(*arity, *index))
             ),
-            ProjectionKind::Match { .. } => format!("({pattern_text} as {name})"),
+            ProjectionKind::Match { .. } => format!("{name}@({pattern_text})"),
             ProjectionKind::Field(_) => unreachable!(),
         };
         value = format!("(case {value} of\n  {pattern} -> {name}\n  _ -> error \"source projection pattern failed\")");
@@ -179,12 +179,12 @@ impl Walker<'_> {
                     );
                 }
             }
-            CPattern::Record(fields) => {
+            CPattern::Record(_, fields) => {
                 for name in fields {
-                    let ty = match &value.ty {
-                        Some(Ty::Record(ts)) => ts.get(name).cloned(),
-                        _ => None,
-                    };
+                    let ty = value
+                        .ty
+                        .as_ref()
+                        .and_then(|ty| self.probes.records().field_type(ty, name));
                     self.scopes[scope].insert(
                         name.clone(),
                         value.projected(ProjectionKind::Field(name.clone()), ty),
@@ -348,7 +348,7 @@ impl Walker<'_> {
                 }
                 continue;
             }
-            if let Some(mut next) = direct(&site, projection) {
+            if let Some(mut next) = direct(self.probes.records(), &site, projection) {
                 if read_only {
                     next.fixed |= site.fixed;
                 }
@@ -460,7 +460,7 @@ impl Walker<'_> {
                     _ => break,
                 }
             }
-            let Some(next) = direct(&base, &projection.kind) else {
+            let Some(next) = direct(self.probes.records(), &base, &projection.kind) else {
                 return self.is_pinned(&base, depth + 1);
             };
             base = next;
@@ -469,12 +469,36 @@ impl Walker<'_> {
     }
 }
 /// Structural source metadata only; no constraint values or library policies.
-pub(super) fn direct(site: &Site, projection: &ProjectionKind) -> Option<Site> {
+pub(super) fn direct(
+    records: &records::RecordIndex,
+    site: &Site,
+    projection: &ProjectionKind,
+) -> Option<Site> {
     match (&site.expr.node, projection) {
-        (CExpr::Record(fields), ProjectionKind::Field(name)) => fields
+        (CExpr::Record(_, fields), ProjectionKind::Field(name)) => fields
             .iter()
             .find(|(n, _)| n == name)
             .map(|(_, e)| site.child(e)),
+        // A positional pattern on a record written with braces.
+        (
+            CExpr::Record(..) | CExpr::RecordUpdate(..),
+            ProjectionKind::Constructor { name, index, .. },
+        ) => {
+            let field = records.of_ctor(name)?.fields.get(*index)?;
+            direct(records, site, &ProjectionKind::Field(field.clone()))
+        }
+        // A field of a record built positionally.
+        (CExpr::App(_, _), ProjectionKind::Field(field)) => {
+            let (fun, args) = flatten(site);
+            let CExpr::Ctor(constructor) = &fun.expr.node else {
+                return None;
+            };
+            let shape = records.of_ctor(&reference(constructor, &fun.module))?;
+            if args.len() != shape.fields.len() {
+                return None;
+            }
+            args.get(shape.index(field)?).cloned()
+        }
         (CExpr::RecordUpdate(base, fields), ProjectionKind::Field(name)) => Some(
             fields
                 .iter()

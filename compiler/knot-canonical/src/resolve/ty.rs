@@ -1,9 +1,9 @@
 //! `Type` -> `CType`: resolves every `Named` type reference (built-in, local
-//! `type`/`type alias`, or imported) and a signature's interface constraints.
+//! `data`/`type`, or imported) and a signature's interface constraints.
 //! Type *variables* need no lookup at all here — they're implicitly,
-//! freely universally quantified wherever a signature or record extension row
-//! uses one (matches Elm/Haskell), so `Type::Var` passes straight through.
-//! The one place a type variable name gets checked is `type`/`type alias`
+//! freely universally quantified wherever a signature uses one
+//! (as in Haskell), so `Type::Var` passes straight through.
+//! The one place a type variable name gets checked is `data`/`type`
 //! declarations, in `resolve::decl`, since a variant/body using a variable
 //! absent from the declaration's own parameter list is unambiguously wrong.
 
@@ -54,13 +54,6 @@ pub fn resolve_type(env: &Env, ty: &Type, span: Span, errors: &mut Vec<CanonErro
                 .map(|t| resolve_type(env, t, span, errors))
                 .collect(),
         ),
-        Type::Record(fields, ext) => CType::Record(
-            fields
-                .iter()
-                .map(|(name, t)| (name.clone(), resolve_type(env, t, span, errors)))
-                .collect(),
-            ext.clone(),
-        ),
         Type::Unit => CType::Unit,
     }
 }
@@ -98,8 +91,8 @@ pub fn resolve_signature(
     }
 }
 
-/// Every `Type::Var` name appearing anywhere in `ty`, for the `type`/`type
-/// alias` unbound-type-variable check in `resolve::decl`.
+/// Every `Type::Var` name appearing anywhere in `ty`, for the unbound type
+/// variable check of `data` and `type` declarations in `resolve::decl`.
 pub fn collect_type_vars(ty: &Type, out: &mut HashSet<String>) {
     match ty {
         Type::Var(v) => {
@@ -123,14 +116,6 @@ pub fn collect_type_vars(ty: &Type, out: &mut HashSet<String>) {
         Type::Tuple(ts) => {
             for t in ts {
                 collect_type_vars(t, out);
-            }
-        }
-        Type::Record(fields, ext) => {
-            for (_, t) in fields {
-                collect_type_vars(t, out);
-            }
-            if let Some(row_var) = ext {
-                out.insert(row_var.clone());
             }
         }
         Type::Unit => {}

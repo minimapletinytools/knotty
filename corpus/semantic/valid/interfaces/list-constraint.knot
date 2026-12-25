@@ -1,11 +1,11 @@
 -- expect: An author-chosen structural constraint uses Constriction on both types.
 -- type: validate :: Constriction a b => a -> b -> Bool
--- type: rule :: ListConstriction (Maybe Bool)
+-- type: rule :: SimpleListConstriction (Maybe Bool)
 -- type: result :: Bool
 
-type ListConstriction s = AnyRemainder | ExactEnd | Prepend s (ListConstriction s)
+data SimpleListConstriction s = AnyRemainder | ExactEnd | Prepend s (SimpleListConstriction s)
 
-instance Constriction s t => Constriction (ListConstriction s) (List t) where
+instance Constriction s t => Constriction (SimpleListConstriction s) (List t) where
   fits constraint xs = case constraint of
     AnyRemainder -> True
     ExactEnd -> case xs of

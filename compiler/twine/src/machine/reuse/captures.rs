@@ -112,7 +112,7 @@ mod tests {
     #[test]
     fn observations_describe_owners_not_each_source_use() {
         let parsed =
-            knot_syntax::parse("module Test exposing (..)\nanswer :: Int\nanswer = 1\n").unwrap();
+            knot_syntax::parse("module Test where\nanswer :: Int\nanswer = 1\n").unwrap();
         let canonical = knot_canonical::canonicalize_module(&parsed, None).unwrap();
         let checked = knot_checker::check::check_program(&canonical).unwrap();
         let mut s = Session::new(Arc::new(knot_core::lower(&[checked])), Limits::default());

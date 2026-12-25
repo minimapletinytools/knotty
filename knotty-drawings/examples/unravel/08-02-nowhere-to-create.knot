@@ -4,9 +4,9 @@
 -- try: Draw a circle. It is refused: an ordinary list keeps its length, and nothing here says where
 --   a new shape may go.
 -- reject: create circle - 150 90 25
-module Story exposing (..)
+module Story where
 
-import KnottyDrawings exposing (..)
-import Types exposing (..)
+import KnottyDrawings
+import Types
 
 program = svg 240 160 [rect 20 20 60 40 |> set_fill slate_gray]

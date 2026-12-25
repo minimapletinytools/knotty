@@ -68,7 +68,7 @@ fn resolve_module_in(
     (
         CModule {
             name: module.name.clone(),
-            exposing: module.exposing.clone(),
+            exports: module.exports.clone(),
             imports: module.imports.clone(),
             decls,
         },
@@ -95,10 +95,10 @@ fn collect_top_level(env: &mut Env, decls: &[Spanned<Decl>]) {
         match &decl.node {
             Decl::Fn(fndef) => env.declare_top_level_value(&fndef.name),
             Decl::TypeAlias(name, _, _) => env.declare_top_level_type(name),
-            Decl::TypeDecl(name, _, variants, _) => {
+            Decl::TypeDecl(name, _, variants, _, fields) => {
                 env.declare_top_level_type(name);
                 for (ctor_name, arg_types) in variants {
-                    env.declare_ctor(ctor_name, arg_types.len(), name);
+                    env.declare_ctor(ctor_name, arg_types.len(), name, fields.clone());
                 }
             }
             // An instance declaration introduces no new top-level name of its
@@ -139,7 +139,16 @@ fn resolve_decl(
             let cty = ty::resolve_type(env, ty, span, errors);
             CDecl::TypeAlias(name.clone(), params.clone(), cty)
         }
-        Decl::TypeDecl(name, params, variants, deriving) => {
+        Decl::TypeDecl(name, params, variants, deriving, fields) => {
+            let mut seen = HashSet::new();
+            for field in fields.iter().flatten() {
+                if !seen.insert(field) {
+                    errors.push(CanonError::new(
+                        CanonErrorKind::DuplicateField(field.clone()),
+                        span,
+                    ));
+                }
+            }
             let mut used = HashSet::new();
             for (_, arg_types) in variants {
                 for t in arg_types {
@@ -169,7 +178,13 @@ fn resolve_decl(
                     ));
                 }
             }
-            CDecl::TypeDecl(name.clone(), params.clone(), cvariants, deriving.clone())
+            CDecl::TypeDecl(
+                name.clone(),
+                params.clone(),
+                cvariants,
+                deriving.clone(),
+                fields.clone(),
+            )
         }
         Decl::Instance(inst) => CDecl::Instance(resolve_instance(env, inst, span, errors)),
         Decl::Fixity(_) => return None,
@@ -307,7 +322,7 @@ fn resolve_instance(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use knot_syntax::ast::decl::Exposing;
+    use knot_syntax::ast::decl::Exports;
 
     fn parse(src: &str) -> Vec<Spanned<Decl>> {
         let mut state = knot_syntax::ParseState::new(src);
@@ -319,7 +334,7 @@ mod tests {
     #[test]
     fn self_contained_module_resolves_cleanly() {
         let src = "\
-type Shape
+data Shape
   = Circle Float
   | Rectangle Float Float
 
@@ -350,7 +365,7 @@ isEven n = if n == 0 then True else isOdd (n - 1)
         let src = "\
 originShape = Circle 1.0
 
-type Shape = Circle Float
+data Shape = Circle Float
 ";
         let decls = parse(src);
         let (_cdecls, errors) = resolve_decls(&decls);
@@ -359,7 +374,7 @@ type Shape = Circle Float
 
     #[test]
     fn unbound_type_variable_in_adt_is_an_error() {
-        let src = "type Option a\n  = Some b\n  | None\n";
+        let src = "data Option a\n  = Some b\n  | None\n";
         let decls = parse(src);
         let (_cdecls, errors) = resolve_decls(&decls);
         assert_eq!(errors.len(), 1);
@@ -371,11 +386,11 @@ type Shape = Circle Float
 
     #[test]
     fn a_deriving_clauses_interface_names_pass_through_to_the_cdecl() {
-        let src = "type Shape\n  = Circle Float\n  deriving (Eq, Show)\n";
+        let src = "data Shape\n  = Circle Float\n  deriving (Eq, Show)\n";
         let decls = parse(src);
         let (cdecls, errors) = resolve_decls(&decls);
         assert!(errors.is_empty(), "{errors:?}");
-        let CDecl::TypeDecl(_, _, _, deriving) = &cdecls[0].node else {
+        let CDecl::TypeDecl(_, _, _, deriving, _) = &cdecls[0].node else {
             panic!("expected TypeDecl")
         };
         assert_eq!(deriving, &vec!["Eq".to_string(), "Show".to_string()]);
@@ -383,7 +398,7 @@ type Shape = Circle Float
 
     #[test]
     fn an_unknown_interface_in_a_deriving_clause_is_an_error() {
-        let src = "type Shape\n  = Circle Float\n  deriving Frobnicable\n";
+        let src = "data Shape\n  = Circle Float\n  deriving Frobnicable\n";
         let decls = parse(src);
         let (_cdecls, errors) = resolve_decls(&decls);
         assert!(errors.iter().any(
@@ -393,7 +408,7 @@ type Shape = Circle Float
 
     #[test]
     fn unbound_type_variable_in_alias_is_an_error() {
-        let src = "type alias Box a = { value : b }\n";
+        let src = "type Box a = (a, b)\n";
         let decls = parse(src);
         let (_cdecls, errors) = resolve_decls(&decls);
         assert_eq!(errors.len(), 1);
@@ -406,7 +421,7 @@ type Shape = Circle Float
     #[test]
     fn instance_declaration_resolves_and_checks_interface_name() {
         let src = "\
-type Shape = Circle Float
+data Shape = Circle Float
 
 instance Eq Shape where
   (==) a b =
@@ -421,7 +436,7 @@ instance Eq Shape where
     #[test]
     fn instance_with_unknown_interface_is_an_error() {
         let src = "\
-type Shape = Circle Float
+data Shape = Circle Float
 
 instance Frobnicable Shape where
   frob a = a
@@ -471,9 +486,9 @@ myCustomUnraveler = 0
     #[test]
     fn full_module_checks_qualifier_against_real_imports() {
         let src = "\
-module Example exposing (..)
+module Example where
 
-import List
+import qualified List
 
 double xs = List.map (\\x -> x * 2) xs
 ";
@@ -485,9 +500,9 @@ double xs = List.map (\\x -> x * 2) xs
     #[test]
     fn full_module_rejects_an_unknown_qualifier() {
         let src = "\
-module Example exposing (..)
+module Example where
 
-import List
+import qualified List
 
 double xs = Sting.reverse xs
 ";
@@ -499,20 +514,19 @@ double xs = Sting.reverse xs
     }
 
     #[test]
-    fn full_module_resolves_unqualified_exposed_name() {
+    fn full_module_resolves_unqualified_imported_name() {
         let src = "\
-module Example exposing (..)
+module Example where
 
-import String exposing (length, concat)
+import String (strip, length)
 
-shout s = length s
+tidy s = strip s
 ";
         let module = knot_syntax::parse(src).unwrap();
         let (cmodule, errors) = resolve_module(&module, None);
         assert!(errors.is_empty(), "{errors:?}");
-        // The import wins over the prelude's own `length`.
         let CDecl::Fn(f) = &cmodule.decls[0].node else {
-            panic!("expected shout")
+            panic!("expected tidy")
         };
         let crate::ast::CExpr::App(head, _) = &f.body.node else {
             panic!("expected an application, got {:?}", f.body.node)
@@ -521,18 +535,39 @@ shout s = length s
             head.node,
             crate::ast::CExpr::Var(crate::ast::Ref::Imported {
                 module: vec!["String".to_string()],
-                name: "length".to_string()
+                name: "strip".to_string()
             })
         );
+    }
+
+    #[test]
+    fn a_name_from_an_import_and_the_prelude_is_ambiguous_where_it_is_used() {
+        let errors = |imports: &str| {
+            let src = format!("module Example where\n{imports}\n\nsize s = length s\n");
+            let module = knot_syntax::parse(&src).unwrap();
+            let errors = resolve_module(&module, None).1;
+            errors.into_iter().map(|e| e.kind).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            errors("import String (length)"),
+            [CanonErrorKind::AmbiguousImport {
+                name: "length".to_string(),
+                modules: vec![vec!["String".to_string()], vec!["Prelude".to_string()]],
+            }]
+        );
+        assert_eq!(errors("import String hiding (length)"), []);
+        assert_eq!(errors("import qualified String"), []);
+        assert_eq!(errors("import Prelude hiding (length)\nimport String"), []);
     }
 
     #[test]
     fn map_is_imported_like_haskells_data_map() {
         use crate::ast::{CType, Ref};
         let src = "\
-module Example exposing (..)
+module Example where
 
-import Map exposing (Map)
+import Map (Map)
+import qualified Map
 
 ages :: Map String Int
 ages = Map.empty
@@ -554,18 +589,19 @@ ages = Map.empty
             }
         );
         // Without the import, `Map.empty` has no qualifier to resolve against.
-        let module = knot_syntax::parse("module Example exposing (..)\n\nx = Map.empty\n").unwrap();
+        let module = knot_syntax::parse("module Example where\n\nx = Map.empty\n").unwrap();
         assert!(!resolve_module(&module, None).1.is_empty());
     }
 
     #[test]
-    fn full_module_permissively_resolves_via_wildcard_exposing_with_no_registry() {
+    fn an_import_of_an_unknown_module_provides_otherwise_unbound_names() {
         let src = "\
-module Example exposing (..)
+module Example where
 
-import String exposing (..)
+import Geometry
+import Drawing (circle)
 
-shout s = length (reverse s)
+picture s = circle (scale (length s))
 ";
         let module = knot_syntax::parse(src).unwrap();
         let (_cmodule, errors) = resolve_module(&module, None);
@@ -573,12 +609,12 @@ shout s = length (reverse s)
     }
 
     #[test]
-    fn module_name_and_exposing_survive_unchanged() {
-        let src = "module Geometry exposing (..)\n\ntype alias Point = { x : Float, y : Float }\n";
+    fn module_name_and_exports_survive_unchanged() {
+        let src = "module Geometry where\n\ndata Point = Point { x :: Float, y :: Float }\n";
         let module = knot_syntax::parse(src).unwrap();
         let (cmodule, errors) = resolve_module(&module, None);
         assert!(errors.is_empty(), "{errors:?}");
         assert_eq!(cmodule.name, vec!["Geometry".to_string()]);
-        assert_eq!(cmodule.exposing, Exposing::All);
+        assert_eq!(cmodule.exports, Exports::All);
     }
 }

@@ -1,5 +1,5 @@
-//! Type-expression grammar: arrows, application, tuples, records (incl.
-//! extensible), and constrained signatures (`Ord a => ...`).
+//! Type-expression grammar: arrows, application, tuples, the field list of
+//! a record declaration, and constrained signatures (`Ord a => ...`).
 //!
 //! Scope note: unlike the expression grammar, this one doesn't thread layout
 //! (`check_indent`) through multi-line type expressions yet — every fixture in the
@@ -100,7 +100,7 @@ impl<'a> ParseState<'a> {
     /// One or more atoms in a row: `Int`, `List a`, `Map k v`, or (spec
     /// §10.5) `f a`, `f a b` for a lowercase constructor-*variable* head --
     /// only these two head shapes can take arguments this way, since a
-    /// tuple, record, or `Unit` is always an atom on its own (`a b` where
+    /// tuple or `Unit` is always an atom on its own (`a b` where
     /// `a` isn't the *head* of anything is not valid Knot; `(a, b) c` isn't
     /// either). A variable head with zero trailing atoms stays a bare
     /// `Type::Var` (unchanged from before this could ever take arguments at
@@ -154,7 +154,15 @@ impl<'a> ParseState<'a> {
         self.skip_trivia()?;
         match self.peek() {
             Some(b'(') => self.type_paren_or_tuple(),
-            Some(b'{') => self.type_record(),
+            Some(b'{') => Err(ParseError::new(
+                ErrorKind::Custom(
+                    "there are no anonymous record types: declare one with \
+                     `data Point = Point { x :: Float, y :: Float }`"
+                        .to_string(),
+                ),
+                Span::new(self.pos.offset, self.pos.offset + 1),
+            )
+            .fatal()),
             Some(b) if b.is_ascii_uppercase() => {
                 let name = self.qualified_upper_start()?.node;
                 Ok(Type::Named(name, Vec::new()))
@@ -197,61 +205,37 @@ impl<'a> ParseState<'a> {
         }
     }
 
-    /// `{ field : Type, ... }`, or extensible `{ r | field : Type, ... }`. Both
-    /// start with a lowercase identifier, so the extension form is tried first and
-    /// discarded on failure rather than special-cased with extra lookahead.
-    fn type_record(&mut self) -> Result<Type, ParseError> {
+    /// The braces of a record declaration, `{ x :: Float, y :: Float }`, with
+    /// the cursor on the `{`.
+    pub(crate) fn record_field_decls(&mut self) -> Result<Vec<(String, Type)>, ParseError> {
         self.bump(); // '{'
-        self.skip_trivia()?;
-
-        let extension = self
-            .try_parse(|state| {
-                let var = state.lower_ident()?.node;
-                state.skip_trivia()?;
-                if state.peek() != Some(b'|') {
-                    return Err(ParseError::new(
-                        ErrorKind::Expected("`|`"),
-                        Span::new(state.pos.offset, state.pos.offset),
-                    ));
-                }
-                state.bump();
-                Ok(var)
-            })
-            .ok();
-
         self.skip_trivia()?;
         let mut fields = Vec::new();
         if self.peek() != Some(b'}') {
-            fields.push(self.record_field()?);
+            fields.push(self.record_field_decl()?);
             self.skip_trivia()?;
             while self.peek() == Some(b',') {
                 self.bump();
                 self.skip_trivia()?;
-                fields.push(self.record_field()?);
+                fields.push(self.record_field_decl()?);
                 self.skip_trivia()?;
             }
         }
         self.expect_byte(b'}')?;
-        Ok(Type::Record(fields, extension))
+        Ok(fields)
     }
 
-    fn record_field(&mut self) -> Result<(String, Type), ParseError> {
+    fn record_field_decl(&mut self) -> Result<(String, Type), ParseError> {
         let name = self.lower_ident()?.node;
         self.skip_trivia()?;
-        if self.peek() != Some(b':') {
+        if !(self.peek() == Some(b':') && self.peek_at(1) == Some(b':')) {
             return Err(ParseError::new(
-                ErrorKind::Expected("`:`"),
+                ErrorKind::Custom("a record field is written `name :: Type`".to_string()),
                 Span::new(self.pos.offset, self.pos.offset),
-            ));
+            )
+            .fatal());
         }
-        if self.peek_at(1) == Some(b':') {
-            return Err(ParseError::new(
-                ErrorKind::Custom(
-                    "expected a single `:` for a record field type, not `::`".to_string(),
-                ),
-                Span::new(self.pos.offset, self.pos.offset),
-            ));
-        }
+        self.bump();
         self.bump();
         self.skip_trivia()?;
         let ty = self.type_arrow()?;
@@ -410,37 +394,11 @@ mod tests {
     }
 
     #[test]
-    fn plain_record() {
-        assert_eq!(
-            ty("{ x : Float, y : Float }"),
-            Type::Record(
-                vec![
-                    ("x".to_string(), named("Float")),
-                    ("y".to_string(), named("Float"))
-                ],
-                None
-            )
-        );
-    }
-
-    #[test]
-    fn extensible_record() {
-        assert_eq!(
-            ty("{ r | x : Float, y : Float }"),
-            Type::Record(
-                vec![
-                    ("x".to_string(), named("Float")),
-                    ("y".to_string(), named("Float"))
-                ],
-                Some("r".to_string())
-            )
-        );
-    }
-
-    #[test]
-    fn record_field_rejects_double_colon() {
-        let mut s = ParseState::new("{ x :: Float }");
-        assert!(s.type_arrow().is_err());
+    fn anonymous_record_types_are_rejected() {
+        for src in ["{ x :: Float }", "{ x : Float }", "{ r | x : Float }"] {
+            let mut s = ParseState::new(src);
+            assert!(s.type_arrow().is_err(), "{src}");
+        }
     }
 
     #[test]

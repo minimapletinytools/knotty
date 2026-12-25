@@ -1,9 +1,10 @@
 use crate::*;
-use knot_canonical::ast::CDecl;
+use knot_canonical::ast::{CDecl, Ref};
 use knot_checker::ast::{NodeId, TDoStmt, TExpr, TPattern, TypedExpr, TypedPattern};
 use knot_checker::program::{
     BindingId, Definition, DictExpr, DictParamId, EvidenceSite, ResolvedReference, TypedProgram,
 };
+use knot_syntax::ast::expr::SectionSide;
 use knot_syntax::ast::pattern::PatternLiteral;
 use std::collections::HashMap;
 
@@ -191,19 +192,57 @@ impl Lower<'_> {
                 Pattern::Ctor(prelude(":"), vec![self.pattern(h), self.pattern(t)])
             }
             TPattern::Nil => Pattern::Ctor(prelude("[]"), vec![]),
-            TPattern::Record(fields) => Pattern::Record(
-                fields
+            TPattern::Record(ctor, fields) => {
+                let names = self.field_names(ctor);
+                let slots = names
                     .iter()
-                    .map(|(name, _)| {
+                    .map(|name| {
+                        if !fields.iter().any(|(field, _)| field == name) {
+                            return Pattern::Wildcard;
+                        }
                         let id = *ids
                             .iter()
                             .find(|id| self.p.bindings[id].name == *name)
                             .unwrap();
-                        (name.clone(), self.binding(id))
+                        Pattern::Bind(self.binding(id))
                     })
-                    .collect(),
-            ),
+                    .collect();
+                Pattern::Ctor(self.p.qualify(ctor).unwrap(), slots)
+            }
         }
+    }
+    /// The field names of the record built by `ctor`, in declaration order.
+    fn field_names(&self, ctor: &Ref) -> Vec<String> {
+        let record = self.p.records.of_ctor(ctor).expect("a record constructor");
+        record.field_names().map(str::to_string).collect()
+    }
+    /// The constructor and field names of the record type of `e`.
+    fn record_of(&self, e: &TypedExpr) -> (GlobalName, Vec<String>) {
+        let ty = self.p.nodes[&e.id].ty.expect("an expression has a type");
+        let record = self
+            .p
+            .records
+            .of_value(&self.p.substitution, ty)
+            .expect("a checked field belongs to a record");
+        (
+            self.p.qualify(&record.ctor).unwrap(),
+            record.field_names().map(str::to_string).collect(),
+        )
+    }
+    /// `case value of Ctor f0 f1 .. -> body`, where `body` is built from one
+    /// local per field.
+    fn open_record(
+        &mut self,
+        o: Origin,
+        value: ExprId,
+        ctor: GlobalName,
+        arity: usize,
+        body: impl FnOnce(&mut Self, &[LocalId]) -> ExprId,
+    ) -> ExprId {
+        let locals: Vec<_> = (0..arity).map(|_| self.fresh()).collect();
+        let body = body(self, &locals);
+        let slots = locals.iter().map(|id| Pattern::Bind(*id)).collect();
+        self.add(o, Kind::Case(value, vec![(Pattern::Ctor(ctor, slots), body)]))
     }
     fn lambda(&mut self, p: &TypedPattern, body: ExprId, o: Origin) -> ExprId {
         let pattern = self.pattern(p);
@@ -302,6 +341,22 @@ impl Lower<'_> {
                 let b = self.expr(b);
                 self.app(syn, f, vec![a, b])
             }
+            TExpr::Section(side, _, x, _) => {
+                let f = self.reference(site, o);
+                let x = self.expr(x);
+                match side {
+                    SectionSide::Left => self.app(syn, f, vec![x]),
+                    // `let e = x in \left -> f left e`: every call of the
+                    // section shares one evaluation of its operand.
+                    SectionSide::Right => {
+                        let (operand, left) = (self.fresh(), self.fresh());
+                        let args = [left, operand].map(|id| self.add(syn, Kind::Local(id)));
+                        let body = self.app(syn, f, args.to_vec());
+                        let lambda = self.add(syn, Kind::Lam(left, body));
+                        self.add(syn, Kind::Let(vec![(operand, x)], lambda))
+                    }
+                }
+            }
             TExpr::Negate(x, _) => {
                 let f = self.reference(site, o);
                 let x = self.expr(x);
@@ -389,19 +444,48 @@ impl Lower<'_> {
                 let xs = xs.iter().map(|x| self.expr(x)).collect();
                 self.add(o, Kind::Tuple(xs))
             }
-            TExpr::Record(fs) => {
-                let mut fs: Vec<_> = fs.iter().map(|(n, x)| (n.clone(), self.expr(x))).collect();
-                fs.sort_by(|a, b| a.0.cmp(&b.0));
-                self.add(o, Kind::Record(fs))
+            TExpr::Record(ctor, fs) => {
+                let names = self.field_names(ctor);
+                let args: Vec<ExprId> = names
+                    .iter()
+                    .map(|name| {
+                        let (_, x) = fs.iter().find(|(field, _)| field == name).unwrap();
+                        self.expr(x)
+                    })
+                    .collect();
+                let ctor = Kind::Ctor(self.p.qualify(ctor).unwrap(), names.len());
+                // A record with no fields is the bare constructor.
+                if args.is_empty() {
+                    self.add(o, ctor)
+                } else {
+                    let ctor = self.add(syn, ctor);
+                    self.add(o, Kind::App(ctor, args))
+                }
             }
             TExpr::RecordUpdate(x, fs) => {
-                let x = self.expr(x);
-                let fs = fs.iter().map(|(n, x)| (n.clone(), self.expr(x))).collect();
-                self.add(o, Kind::RecordUpdate(x, fs))
+                let (ctor, names) = self.record_of(e);
+                let value = self.expr(x);
+                let updates: Vec<_> = fs.iter().map(|(n, x)| (n, self.expr(x))).collect();
+                self.open_record(o, value, ctor.clone(), names.len(), |l, locals| {
+                    let args = names
+                        .iter()
+                        .zip(locals)
+                        .map(|(name, local)| match updates.iter().find(|(n, _)| *n == name) {
+                            Some((_, update)) => *update,
+                            None => l.add(syn, Kind::Local(*local)),
+                        })
+                        .collect();
+                    let ctor = l.add(syn, Kind::Ctor(ctor, names.len()));
+                    l.app(syn, ctor, args)
+                })
             }
             TExpr::FieldAccess(x, n) => {
-                let x = self.expr(x);
-                self.add(o, Kind::Select(x, Field::Named(n.clone())))
+                let (ctor, names) = self.record_of(x);
+                let value = self.expr(x);
+                let index = names.iter().position(|name| name == n).unwrap();
+                self.open_record(o, value, ctor, names.len(), |l, locals| {
+                    l.add(syn, Kind::Local(locals[index]))
+                })
             }
             TExpr::Annotated(_, x) => {
                 let x = self.expr(x);
@@ -440,7 +524,7 @@ impl Lower<'_> {
                         e,
                     );
                 }
-                CDecl::TypeDecl(_, _, ctors, _) => {
+                CDecl::TypeDecl(_, _, ctors, _, _) => {
                     for (name, args) in ctors {
                         let name = GlobalName {
                             module: self.p.canonical.name.clone(),
@@ -475,10 +559,14 @@ impl Lower<'_> {
                 } else if inst.derived
                     && matches!(
                         name.as_str(),
-                        "==" | "compare" | "showsPrec" | "<>" | "empty"
+                        "==" | "compare" | "showsPrec" | "<>" | "mempty" | "default"
                     )
                 {
                     self.derived_method(inst, name, o)
+                } else if let (Some(fieldwise), "fits" | "materialize") =
+                    (&inst.fieldwise, name.as_str())
+                {
+                    self.fieldwise_method(fieldwise, name, o)
                 } else {
                     let f = self.add(
                         o,

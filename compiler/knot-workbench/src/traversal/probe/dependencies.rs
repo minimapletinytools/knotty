@@ -73,11 +73,6 @@ impl Probes {
                     pending.extend(arms.iter().map(|(_, body)| body));
                 }
                 Kind::Tuple(parts) => pending.extend(parts),
-                Kind::Record(fields) => pending.extend(fields.iter().map(|(_, value)| value)),
-                Kind::RecordUpdate(base, fields) => {
-                    pending.push(*base);
-                    pending.extend(fields.iter().map(|(_, value)| value));
-                }
                 Kind::Dict(fields) => pending.extend(fields.iter().map(|(_, value)| value)),
                 Kind::Local(_)
                 | Kind::Lit(_)

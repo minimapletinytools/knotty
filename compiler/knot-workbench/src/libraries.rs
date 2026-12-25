@@ -81,8 +81,6 @@ fn valid(l: &Libraries) -> bool {
             Kind::Let(bs, b) => index(b) && bs.iter().all(|(_, v)| index(v)),
             Kind::Case(x, bs) => index(x) && bs.iter().all(|(_, b)| index(b)),
             Kind::Tuple(xs) => xs.iter().all(index),
-            Kind::Record(fs) => fs.iter().all(|(_, v)| index(v)),
-            Kind::RecordUpdate(x, fs) => index(x) && fs.iter().all(|(_, v)| index(v)),
             Kind::Dict(fs) => fs.iter().all(|(_, v)| index(v)),
             _ => true,
         };

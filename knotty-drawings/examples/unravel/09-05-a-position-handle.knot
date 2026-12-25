@@ -4,10 +4,10 @@
 -- try: The line's bend is a pair of numbers that no shape sits on. There is nothing to drag.
 -- note: There are two whip controls, a slider and a scale handle. A point handle bound to two
 --   numbers is not one of them.
-module Story exposing (..)
+module Story where
 
-import KnottyDrawings exposing (..)
-import Types exposing (..)
+import KnottyDrawings
+import Types
 
 bendX :: Float
 bendX = 120

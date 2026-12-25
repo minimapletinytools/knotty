@@ -30,24 +30,45 @@ For the repository drawing:
 ```
 
 There is no concatenation step. `Types.knot` and `KnottyDrawings.knot` use their
-module names as filenames. The examples explicitly import unqualified names with
-`exposing (..)`: an ordinary `import X` only enables qualified references.
+module names as filenames.
+
+## Names an import brings in
+
+| Import | Unqualified names | Qualified names |
+| --- | --- | --- |
+| `import X` | every export | `X.name` |
+| `import X as Y` | every export | `Y.name` |
+| `import qualified X as Y` | none | `Y.name` |
+| `import X (a, T(..))` | `a`, `T` and its constructors | the same names, as `X.name` |
+| `import X hiding (a)` | every export but `a` | the same names, as `X.name` |
+
+- A list limits the qualified names too. To use `Map` unqualified and everything
+  else as `Map.name`, write both `import Map (Map)` and `import qualified Map`.
+- Several imports may share a qualifier. A qualified name that two modules
+  provide under one qualifier is ambiguous.
+- An unqualified name that two imports provide, or an import and the implicit
+  Prelude, is an `AmbiguousImport` error where the name is used, not at the
+  import. This covers values, types and constructors.
+- A module's own top-level definition shadows an imported or Prelude name.
+- `import Prelude (names)` or `import Prelude hiding (names)` replaces the
+  implicit import of the Prelude. `Prelude.name` works with or without it.
 
 ## Interfaces and instances
 
-Module export lists expose locally defined values and types. `T` hides its
-constructors; `T(..)` exposes them. Imported aliases expand to their checked
+Module export lists name locally defined values and types. `T` hides its
+constructors; `T(..)` exports them. A record's fields are visible to other modules
+when its constructor is exported, whatever the importer's list names; neither
+list names fields. Imported aliases expand to their checked
 bodies, preserving any private nominal types inside. Private helpers stay
-linkable but cannot be named by consumers. Invalid or duplicate exposing entries
-are rejected even when unused. Re-exporting imported names is not supported yet.
+linkable but cannot be named by consumers. An invalid or duplicate entry in an
+export, import or `hiding` list is rejected even when unused. Re-exporting imported names is not supported yet.
 
 Checked interfaces carry generalized schemes, constructor arities, fully resolved
 kinds, expanded aliases, operator fixities and instance contexts. Every consumer
 gets fresh type variables; raw arena indices never identify a type across modules.
 The interface currently owns an in-memory type arena; it is not a disk format.
 
-Instances are visible through transitive imports, including imports without an
-exposing clause. Each dependency contributes its own instances once, including in
+Instances are visible through transitive imports, including `qualified` ones. Each dependency contributes its own instances once, including in
 diamonds. Conflicting instances are errors across the complete reachable graph;
 loading order does not select an implementation. A sibling module's instances do
 not affect checking unless imported. Builtin and registered host module names are

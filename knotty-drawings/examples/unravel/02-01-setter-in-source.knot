@@ -3,10 +3,10 @@
 -- status: works
 -- try: Change the stroke width. The setter's argument changes.
 -- check: edit 0 stroke.width 6
-module Story exposing (..)
+module Story where
 
-import KnottyDrawings exposing (..)
-import Types exposing (..)
+import KnottyDrawings
+import Types
 
 program = svg 240 160
     [rect 40 40 160 80 |> set_fill tomato |> set_stroke dark_gray |> set_stroke_width 2]

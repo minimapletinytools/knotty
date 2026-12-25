@@ -39,6 +39,8 @@ impl Walker<'_> {
         self.spliced_calls.clear();
         self.replacements.clear();
         self.recipes.clear();
+        self.arrangements.clear();
+        self.positional.clear();
         self.patch_locations.clear();
         self.changed_spans.clear();
         self.pending.clear();

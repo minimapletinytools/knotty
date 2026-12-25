@@ -2,12 +2,12 @@
 -- group: 4. Lists
 -- status: needs-work
 -- try: There is no way to ask for a new element between two existing ones.
--- note: A list can only grow at its end. Insertion needs a request that says where, and a way to
---   choose it in the editor.
-module Story exposing (..)
+-- note: A list request can place a new element between two old ones, and a list literal writes it
+--   there. The editor has no way to choose the place yet: every shape tool adds at the end.
+module Story where
 
-import KnottyDrawings exposing (..)
-import Types exposing (..)
+import KnottyDrawings
+import Types
 
 program = svg 240 160
     (editableShapes []

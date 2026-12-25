@@ -11,7 +11,7 @@ pub enum CanonErrorKind {
     UnboundVariable(String),
     UnboundConstructor(String),
     UnboundType(String),
-    /// A constraint (`Foo a =>`) or `instance Foo ...` names an interface
+    /// A constraint (`Foo a =>`) or `instance Foo ...` names a class
     /// outside the closed built-in set (spec §2.3/§10).
     UnknownInterface(String),
     /// The same variable name bound twice within one pattern, e.g. `(x, x)` or
@@ -29,8 +29,8 @@ pub enum CanonErrorKind {
         expected: usize,
         found: usize,
     },
-    /// A type variable used in a `type`/`type alias` body that doesn't appear
-    /// in that declaration's own parameter list, e.g. `type Option a = Some b`.
+    /// A type variable used in a `data`/`type` body that doesn't appear
+    /// in that declaration's own parameter list, e.g. `data Option a = Some b`.
     /// Signature-position type variables need no such check — those are always
     /// implicitly, freely universally quantified (matches Elm/Haskell).
     UnboundTypeVariable {
@@ -42,10 +42,10 @@ pub enum CanonErrorKind {
     /// import list, never another module's contents) — see `lib.rs` on why this
     /// only applies in `canonicalize_module`, not `canonicalize_decls`.
     UnknownQualifier(String),
-    /// The same unqualified name is brought into scope, unqualified, by two or
-    /// more different imports (e.g. two `exposing (..)` imports that both
-    /// define `map`) — ambiguous regardless of whether either target module's
-    /// contents are otherwise known.
+    /// Two or more imports, or an import and the implicit Prelude, bring in
+    /// the same name. Reported where the name is used; `modules` lists them.
+    /// The qualified form is ambiguous too if imports of different modules
+    /// share the qualifier.
     AmbiguousImport {
         name: String,
         modules: Vec<Vec<String>>,
@@ -56,13 +56,19 @@ pub enum CanonErrorKind {
         module: Vec<String>,
         name: String,
     },
-    /// A `type alias` whose own expansion never terminates, e.g. `type alias
+    /// The module exports the name, but the import's own list doesn't bring it
+    /// in: `Map.insert` after `import Map (Map)`.
+    LeftOutOfImport {
+        module: Vec<String>,
+        name: String,
+    },
+    /// A `type` alias whose own expansion never terminates, e.g. `type
     /// Bad = Bad`, or a longer cycle through several aliases — see
     /// `resolve::alias`'s own module doc comment on why this can't just be
     /// expanded like a recursive ADT can.
     CyclicTypeAlias(String),
     /// A type alias used with the wrong number of type arguments, e.g. `type
-    /// alias Pair a = (a, a)` referenced as bare `Pair` or as `Pair Int
+    /// Pair a = (a, a)` referenced as bare `Pair` or as `Pair Int
     /// Bool` — checked once during `resolve::alias`'s own expansion, the
     /// same spirit as `ConstructorArityMismatch` above.
     TypeAliasArityMismatch {
@@ -70,23 +76,27 @@ pub enum CanonErrorKind {
         expected: usize,
         found: usize,
     },
-    /// An extensible-record alias (`type alias Selectable a = { a |
-    /// isSelected : Bool }`) had its own row-extension parameter (`a`)
-    /// applied to a concrete argument that isn't itself record-shaped (nor
-    /// another still-open row variable) — there's no record to merge
-    /// `isSelected` into. `param` is the alias's own declared parameter
-    /// name that ended up here; `alias` is the alias itself.
-    RecordExtensionNotARecord {
-        alias: String,
-        param: String,
-    },
-    /// Merging an extensible-record alias's own fields with its concrete
-    /// extension argument's fields found the same field name on both
-    /// sides — e.g. `type alias Selectable a = { a | name : Bool }`
-    /// applied to a record that already declares its own `name` field.
-    RecordExtensionFieldConflict {
-        alias: String,
+    /// Record braces on a constructor that was not declared with named
+    /// fields, e.g. `Just { value = 1 }`.
+    NotARecordConstructor(String),
+    /// A field name the record's constructor does not declare.
+    UnknownField {
+        ctor: String,
         field: String,
+    },
+    /// A section whose operand would not group with its operator if both were
+    /// written out: `(* a + b)`, where `x * a + b` is `(x * a) + b`. The
+    /// operand needs parentheses.
+    SectionOperandTooLoose {
+        section: String,
+        operand: String,
+    },
+    /// The same field named twice in one construction, update or pattern.
+    DuplicateField(String),
+    /// `Point { x = 1 }` leaves out a field `Point` declares.
+    MissingFields {
+        ctor: String,
+        fields: Vec<String>,
     },
     /// Two operators at the same precedence that can't be grouped: both
     /// non-associative (`a == b == c`), or one left- and one

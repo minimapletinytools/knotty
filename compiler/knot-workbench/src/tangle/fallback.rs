@@ -28,6 +28,7 @@ pub(super) fn visit(expr: &TypedExpr, f: &mut impl FnMut(&TypedExpr)) {
     f(expr);
     match &expr.node {
         TExpr::Negate(e, _)
+        | TExpr::Section(_, _, e, _)
         | TExpr::Lambda(_, e)
         | TExpr::FieldAccess(e, _)
         | TExpr::Annotated(_, e) => visit(e, f),
@@ -45,7 +46,7 @@ pub(super) fn visit(expr: &TypedExpr, f: &mut impl FnMut(&TypedExpr)) {
                 visit(value, f);
             }
         }
-        TExpr::Record(fields) | TExpr::RecordUpdate(_, fields) => {
+        TExpr::Record(_, fields) | TExpr::RecordUpdate(_, fields) => {
             if let TExpr::RecordUpdate(base, _) = &expr.node {
                 visit(base, f);
             }

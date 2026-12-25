@@ -74,9 +74,8 @@ fn erase_bindings(pattern: &CPattern) -> CPattern {
             Box::new(Spanned::new(a.span, erase_bindings(&a.node))),
             Box::new(Spanned::new(b.span, erase_bindings(&b.node))),
         ),
-        // Record patterns bind names, so use an irrefutable wildcard in the
-        // execution match. Their record type/fields were already checked.
-        CPattern::Record(_) => CPattern::Wildcard(None),
+        // A record pattern only binds names, and a record has one constructor.
+        CPattern::Record(..) => CPattern::Wildcard(None),
         _ => pattern.clone(),
     }
 }

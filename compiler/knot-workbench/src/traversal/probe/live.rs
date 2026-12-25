@@ -50,12 +50,6 @@ impl Ty {
                 Self::Function(Box::new(Self::from_value(a)), Box::new(Self::from_value(b)))
             }
             ValueType::Tuple(fields) => Self::Tuple(fields.iter().map(Self::from_value).collect()),
-            ValueType::Record(fields) => Self::Record(
-                fields
-                    .iter()
-                    .map(|(n, t)| (n.clone(), Self::from_value(t)))
-                    .collect(),
-            ),
             ValueType::Unit => Self::Unit,
         }
     }
@@ -512,7 +506,6 @@ impl Probes {
             let shell = session.force(value).map_err(operation_error)?;
             Ok(match session.view(shell).map_err(operation_error)? {
                 ValueView::Constructor(_, fields) | ValueView::Tuple(fields) => fields > 0,
-                ValueView::Record(fields) => !fields.is_empty(),
                 _ => false,
             })
         })
@@ -586,6 +579,18 @@ impl Probes {
             decode(session.runtime_mut(), shell, 0, &mut 0)
         })
     }
+    /// True if `value` holds a list arrangement that can move, delete or
+    /// insert an element. See `holds_rearrangement`.
+    pub(in crate::traversal) fn holds_rearrangement_live(
+        &mut self,
+        value: &TypedValue,
+        below_root: bool,
+    ) -> Result<bool, EditError> {
+        self.with_live(|session| {
+            let shell = session.force(value).map_err(operation_error)?;
+            holds_rearrangement(session.runtime_mut(), shell, below_root)
+        })
+    }
     pub(in crate::traversal) fn materialize_live(
         &mut self,
         value: &TypedValue,
@@ -598,9 +603,17 @@ impl Probes {
             .saturating_sub(self.materialized_values);
         let before = remaining;
         let bytes = self.limits.source_bytes;
+        let records = self.context.records.clone();
         let result = self.with_live(|session| {
             let root = session.force(value).map_err(operation_error)?;
-            materialization::read(session.runtime_mut(), root, module, &mut remaining, bytes)
+            materialization::read(
+                session.runtime_mut(),
+                root,
+                module,
+                &records,
+                &mut remaining,
+                bytes,
+            )
         });
         self.materialized_values += before - remaining;
         result

@@ -174,13 +174,6 @@ pub fn force_data(mut reader: ValueReader<'_>, root: ValueHandle) -> Result<usiz
                 .unwrap()
                 .iter()
                 .collect(),
-            ValueView::Record(_) => reader
-                .record_fields(value)
-                .map_err(|e| format!("{e:?}"))?
-                .unwrap()
-                .iter()
-                .map(|(_, h)| h)
-                .collect(),
             _ => return Err("render profile requires finite ordinary data".into()),
         };
         pending.extend(fields.into_iter().rev().map(Item::Force));
@@ -212,7 +205,7 @@ mod tests {
             ("program :: List Int\nprogram = 1 : program\n", Some("cyclic")),
             ("program :: Int -> Int\nprogram x = x\n", Some("ordinary data")),
         ] {
-            std::fs::write(&path, format!("module Main exposing (..)\n{source}")).unwrap();
+            std::fs::write(&path, format!("module Main where\n{source}")).unwrap();
             let snapshot = ProjectSnapshot::load(&path, &[], &HostDeclarations::default(), None, &Default::default()).unwrap();
             let prepared = snapshot.prepare_operations(libraries.clone(), &HostDeclarations::default(), &["program"]).unwrap();
             let mut session = prepared.start(Default::default()).unwrap();

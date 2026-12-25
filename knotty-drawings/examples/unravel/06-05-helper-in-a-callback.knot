@@ -4,10 +4,10 @@
 -- try: Move a circle. The edit passes through tilt, a partly applied function bound in a let, and
 --   reaches the list.
 -- check: edit 1 cx 100
-module Story exposing (..)
+module Story where
 
-import KnottyDrawings exposing (..)
-import Types exposing (..)
+import KnottyDrawings
+import Types
 
 program = svg 240 160
     (map

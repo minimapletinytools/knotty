@@ -78,7 +78,7 @@ mod tests {
     }
     #[test]
     fn descriptions_price_full_closure_scope_without_forcing_or_installing_it() {
-        let parsed = knot_syntax::parse("module Test exposing (..)\nmake :: Int -> Int -> Int -> Int\nmake ignored kept later = kept\nbox = make (error \"unused\") 7\nscalar :: Int\nscalar = 7\n").unwrap();
+        let parsed = knot_syntax::parse("module Test where\nmake :: Int -> Int -> Int -> Int\nmake ignored kept later = kept\nbox = make (error \"unused\") 7\nscalar :: Int\nscalar = 7\n").unwrap();
         let canonical = knot_canonical::canonicalize_module(&parsed, None).unwrap();
         let code = knot_core::lower(&[
             knot_checker::check::check_library_program("Prelude").unwrap(),

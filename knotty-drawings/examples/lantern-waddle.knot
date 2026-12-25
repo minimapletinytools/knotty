@@ -1,8 +1,7 @@
-module LanternWaddle exposing (..)
+module LanternWaddle where
 
-import KnottyDrawings exposing (..)
-import Types exposing (..)
-import DrawingUnravel exposing (Feed)
+import KnottyDrawings
+import Types
 
 -- Clear the selection to invite chicks, or select the moon to change the snow.
 -- Edit a scarf's fill or a lantern's radius in Properties to change the whole family.

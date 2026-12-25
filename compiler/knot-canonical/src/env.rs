@@ -6,6 +6,7 @@
 //!   module's real `import` list is known, so a qualified reference's
 //!   qualifier (`Foo` in `Foo.bar`) must match a real import's alias or module
 //!   path — always checkable locally, no other module's contents needed.
+//!   Several imports may share a qualifier.
 //! - **Snippet mode** (`Env::for_decls`, used by `canonicalize_decls`, for the
 //!   same bare-declaration-list fixtures `knot-syntax`'s own corpus harness
 //!   parses via `parse_decls`): there is no import list at all, so a qualified
@@ -13,6 +14,13 @@
 //!   corpus fixture that writes e.g. `Map.fromList` with no surrounding module
 //!   header would spuriously fail name resolution. Unqualified names are still
 //!   checked in both modes; only qualifier trust differs.
+//!
+//! An unqualified name resolves to a local binding, then to the module's own
+//! top level, and then to everything that brings it in: each import that isn't
+//! `qualified`, and the implicit Prelude. More than one of those is
+//! `UnresolvedKind::Ambiguous`, reported where the name is used. An import of
+//! `Prelude` that isn't `qualified` replaces the implicit one, as in Haskell;
+//! `Prelude.name` always works.
 //!
 //! The project loader in knot-workbench supplies checked interfaces through
 //! the optional `ModuleRegistry`. It validates the entire import/export lists;
@@ -22,7 +30,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use knot_syntax::ast::decl::{ExposedItem, Exposing, Fixity, Import};
+use knot_syntax::ast::decl::{ExposedItem, Fixity, Import, ImportNames};
 
 use crate::ast::Ref;
 use crate::prelude;
@@ -38,10 +46,22 @@ pub enum Namespace {
 pub struct CtorInfo {
     pub arity: usize,
     pub type_name: String,
+    /// Field names of a record's constructor, in declaration order.
+    pub fields: Option<Vec<String>>,
+}
+
+impl CtorInfo {
+    fn builtin(name: &str) -> Option<CtorInfo> {
+        prelude::builtin_constructor(name).map(|c| CtorInfo {
+            arity: c.arity,
+            type_name: c.type_name.clone(),
+            fields: c.fields.clone(),
+        })
+    }
 }
 
 /// What another module actually exports, when known. `constructors` maps a
-/// *type* name to its variant names (for expanding a `Foo(..)` exposing item).
+/// *type* name to its variant names (for expanding a `Foo(..)` list item).
 ///
 /// Exported operators are plain `values` (`"+++"`). Additional alias, fixity
 /// and constructor metadata comes from the corresponding ModuleRegistry methods.
@@ -67,58 +87,129 @@ pub trait ModuleRegistry {
     }
 }
 
-pub enum ExposedLookup {
-    Found(Vec<String>),
-    Ambiguous(Vec<Vec<String>>),
-    NotFound,
+/// What one import list says about one name.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Listed {
+    Yes,
+    No,
+    /// A `T(..)` item of a module whose constructors are not known.
+    Unknown,
+}
+
+/// True if `items` names `name` in `namespace`. In a `hiding` list a bare
+/// uppercase name covers a constructor as well as a type, as in Haskell.
+fn listed(
+    items: &[ExposedItem],
+    name: &str,
+    namespace: Namespace,
+    known: Option<&ModuleInterface>,
+    hiding: bool,
+) -> Listed {
+    let mut found = Listed::No;
+    for item in items {
+        let answer = match (namespace, item) {
+            (Namespace::Value, ExposedItem::Value(n)) => n == name,
+            (
+                Namespace::Type,
+                ExposedItem::TypeOnly(n) | ExposedItem::TypeWithVariants(n),
+            ) => n == name,
+            (Namespace::Ctor, ExposedItem::TypeOnly(n)) => hiding && n == name,
+            (Namespace::Ctor, ExposedItem::TypeWithVariants(t)) => match known {
+                Some(iface) => iface
+                    .constructors
+                    .get(t)
+                    .is_some_and(|variants| variants.iter().any(|v| v == name)),
+                None => {
+                    found = Listed::Unknown;
+                    false
+                }
+            },
+            _ => false,
+        };
+        if answer {
+            return Listed::Yes;
+        }
+    }
+    found
+}
+
+/// True if an import with this list brings in `name`, given that the module
+/// exports it. A name that can't be decided counts as brought in.
+fn admits(
+    names: &ImportNames,
+    name: &str,
+    namespace: Namespace,
+    known: Option<&ModuleInterface>,
+) -> bool {
+    match names {
+        ImportNames::All => true,
+        ImportNames::Only(items) => listed(items, name, namespace, known, false) != Listed::No,
+        ImportNames::Hiding(items) => listed(items, name, namespace, known, true) != Listed::Yes,
+    }
+}
+
+/// The module and list of one import, under its qualifier.
+struct ImportScope {
+    module: Vec<String>,
+    names: ImportNames,
 }
 
 /// Tracks, for one namespace, which modules bring a given unqualified name
-/// into scope. `wildcard_fallback` holds modules whose `exposing (..)` (module
-/// header or import) couldn't be expanded into concrete names because no
-/// `ModuleRegistry` was supplied — see module docs. It's a deliberately
-/// last-resort, imprecise bucket: with no registry, an unresolved unqualified
-/// name that could plausibly have come from *some* wildcard import is trusted
-/// against the first such import instead of being rejected, matching the
-/// same "permissive without real project knowledge" stance qualified
-/// references already take.
+/// into scope. `unknown` holds imports whose module has no interface, because
+/// no `ModuleRegistry` was supplied. Such an import is a last resort: an
+/// unqualified name that nothing else provides is trusted against the first
+/// one that could bring it in, matching the "permissive without real project
+/// knowledge" stance qualified references already take.
 #[derive(Default)]
-struct ExposedTable {
-    explicit: HashMap<String, Vec<Vec<String>>>,
-    wildcard_fallback: Vec<Vec<String>>,
+struct UnqualifiedNames {
+    known: HashMap<String, Vec<Vec<String>>>,
+    unknown: Vec<(Vec<String>, ImportNames)>,
 }
 
-impl ExposedTable {
-    fn add_explicit(&mut self, name: String, module: Vec<String>) {
-        let modules = self.explicit.entry(name).or_default();
-        if !modules.contains(&module) {
-            modules.push(module);
+impl UnqualifiedNames {
+    fn add(&mut self, name: &str, module: &[String]) {
+        let modules = self.known.entry(name.to_string()).or_default();
+        if !modules.iter().any(|m| m == module) {
+            modules.push(module.to_vec());
         }
     }
 
-    fn add_wildcard_fallback(&mut self, module: Vec<String>) {
-        self.wildcard_fallback.push(module);
-    }
-
-    /// A name an import lists by name, which takes precedence over the
-    /// prelude's (`import String exposing (length)` means `String.length`).
-    fn resolve_explicit(&self, name: &str) -> Option<ExposedLookup> {
-        self.explicit.get(name).map(|modules| {
-            if modules.len() == 1 {
-                ExposedLookup::Found(modules[0].clone())
-            } else {
-                ExposedLookup::Ambiguous(modules.clone())
+    /// The one module that brings in `name`, counting the implicit Prelude if
+    /// `in_prelude`.
+    fn resolve(
+        &self,
+        name: &str,
+        namespace: Namespace,
+        in_prelude: bool,
+    ) -> Result<Ref, UnresolvedKind> {
+        let imported = self.known.get(name).map_or(&[][..], Vec::as_slice);
+        match (imported, in_prelude) {
+            ([], true) => Ok(Ref::Builtin(name.to_string())),
+            ([module], false) => Ok(module_ref(module, name)),
+            ([], false) => self
+                .unknown
+                .iter()
+                .find(|(_, names)| admits(names, name, namespace, None))
+                .map(|(module, _)| module_ref(module, name))
+                .ok_or(UnresolvedKind::Unbound),
+            (modules, _) => {
+                let mut modules = modules.to_vec();
+                if in_prelude {
+                    modules.push(vec!["Prelude".to_string()]);
+                }
+                Err(UnresolvedKind::Ambiguous(modules))
             }
-        })
-    }
-
-    fn resolve(&self, name: &str) -> ExposedLookup {
-        if let Some(found) = self.resolve_explicit(name) {
-            return found;
         }
-        match self.wildcard_fallback.first() {
-            Some(m) => ExposedLookup::Found(m.clone()),
-            None => ExposedLookup::NotFound,
+    }
+}
+
+fn module_ref(module: &[String], name: &str) -> Ref {
+    if module == ["Prelude"] {
+        Ref::Builtin(name.to_string())
+    } else {
+        Ref::Imported {
+            module: module.to_vec(),
+            name: name.to_string(),
         }
     }
 }
@@ -137,15 +228,18 @@ pub struct Env<'a> {
     constructors: HashMap<String, CtorInfo>,
     own_constructors: HashSet<String>,
     /// Qualifier (as written, dot-joined -- an alias, or a full unaliased
-    /// module path) -> the real module path it refers to. Empty and never
-    /// consulted in snippet mode.
-    import_qualifiers: HashMap<String, Vec<String>>,
-    // Fetch each actual module at most once, when exposure or a qualified use
-    // needs it. Aliases share the snapshot, including unknown interfaces.
+    /// module path) -> the imports it refers to. Empty and never consulted in
+    /// snippet mode.
+    import_qualifiers: HashMap<String, Vec<ImportScope>>,
+    // Fetch each actual module at most once: at once for an import that brings
+    // in unqualified names, otherwise at the first qualified use. Aliases share
+    // the snapshot, including unknown interfaces.
     import_interfaces: HashMap<Vec<String>, std::cell::OnceCell<Option<ModuleInterface>>>,
-    exposed_values: ExposedTable,
-    exposed_types: ExposedTable,
-    exposed_ctors: ExposedTable,
+    unqualified_values: UnqualifiedNames,
+    unqualified_types: UnqualifiedNames,
+    unqualified_ctors: UnqualifiedNames,
+    /// False if an import of `Prelude` replaces the implicit one.
+    implicit_prelude: bool,
     strict_qualifiers: bool,
     registry: Option<&'a dyn ModuleRegistry>,
     /// Set only while resolving the Prelude itself: its own top-level names
@@ -156,12 +250,13 @@ pub struct Env<'a> {
 impl<'a> Env<'a> {
     fn empty(strict_qualifiers: bool, registry: Option<&'a dyn ModuleRegistry>) -> Self {
         let mut constructors = HashMap::new();
-        for (name, arity, type_name) in prelude::builtin_constructors() {
+        for ctor in prelude::builtin_constructors() {
             constructors.insert(
-                name.to_string(),
+                ctor.name.clone(),
                 CtorInfo {
-                    arity,
-                    type_name: type_name.to_string(),
+                    arity: ctor.arity,
+                    type_name: ctor.type_name.clone(),
+                    fields: ctor.fields.clone(),
                 },
             );
         }
@@ -174,9 +269,10 @@ impl<'a> Env<'a> {
             own_constructors: HashSet::new(),
             import_qualifiers: HashMap::new(),
             import_interfaces: HashMap::new(),
-            exposed_values: ExposedTable::default(),
-            exposed_types: ExposedTable::default(),
-            exposed_ctors: ExposedTable::default(),
+            unqualified_values: UnqualifiedNames::default(),
+            unqualified_types: UnqualifiedNames::default(),
+            unqualified_ctors: UnqualifiedNames::default(),
+            implicit_prelude: true,
             strict_qualifiers,
             registry,
             own_names_builtin: false,
@@ -190,97 +286,62 @@ impl<'a> Env<'a> {
     }
 
     /// A full module with a real import list -- qualifiers are checked against
-    /// it. `registry`, if given, additionally lets `exposing (..)` expand to
-    /// real names and lets qualified/exposed references be checked against
-    /// what the target module actually exports.
+    /// it. `registry`, if given, says what each imported module exports; the
+    /// bundled libraries' exports are known without one.
     pub fn for_module(imports: &[Import], registry: Option<&'a dyn ModuleRegistry>) -> Self {
         let mut env = Env::empty(true, registry);
-        let mut interfaces: HashMap<_, std::cell::OnceCell<Option<ModuleInterface>>> =
-            HashMap::new();
         for import in imports {
-            let slot = interfaces.entry(import.module.clone()).or_default();
-            let known = import.exposing.as_ref().and_then(|_| {
-                slot.get_or_init(|| registry.and_then(|r| r.exports(&import.module)))
-                    .as_ref()
-            });
-            env.add_import(import, known);
+            env.add_import(import);
         }
-        env.import_interfaces = interfaces;
         env
     }
 
-    fn add_import(&mut self, import: &Import, known: Option<&ModuleInterface>) {
+    fn add_import(&mut self, import: &Import) {
         let qualifier = match &import.alias {
             Some(alias) => alias.clone(),
             None => import.module.join("."),
         };
         self.import_qualifiers
-            .insert(qualifier, import.module.clone());
-
-        match &import.exposing {
-            None => {}
-            Some(Exposing::All) => self.add_wildcard_exposing(&import.module, known),
-            Some(Exposing::Some(items)) => {
-                for item in items {
-                    self.add_exposed_item(&import.module, item, known);
-                }
-            }
+            .entry(qualifier)
+            .or_default()
+            .push(ImportScope {
+                module: import.module.clone(),
+                names: import.names.clone(),
+            });
+        let registry = self.registry;
+        let slot = self
+            .import_interfaces
+            .entry(import.module.clone())
+            .or_default();
+        if import.qualified {
+            return;
         }
-    }
-
-    fn add_wildcard_exposing(&mut self, module: &[String], known: Option<&ModuleInterface>) {
-        match known {
-            Some(iface) => {
-                for name in &iface.values {
-                    self.exposed_values
-                        .add_explicit(name.clone(), module.to_vec());
-                }
-                for name in &iface.types {
-                    self.exposed_types
-                        .add_explicit(name.clone(), module.to_vec());
-                }
-                for names in iface.constructors.values() {
-                    for name in names {
-                        self.exposed_ctors
-                            .add_explicit(name.clone(), module.to_vec());
-                    }
-                }
-            }
-            None => {
-                self.exposed_values.add_wildcard_fallback(module.to_vec());
-                self.exposed_types.add_wildcard_fallback(module.to_vec());
-                self.exposed_ctors.add_wildcard_fallback(module.to_vec());
-            }
+        if import.module == ["Prelude"] {
+            self.implicit_prelude = false;
         }
-    }
-
-    fn add_exposed_item(
-        &mut self,
-        module: &[String],
-        item: &ExposedItem,
-        known: Option<&ModuleInterface>,
-    ) {
-        match item {
-            ExposedItem::Value(name) => {
-                self.exposed_values
-                    .add_explicit(name.clone(), module.to_vec());
+        let Some(known) = slot.get_or_init(|| exports_of(registry, &import.module)) else {
+            for table in [
+                &mut self.unqualified_values,
+                &mut self.unqualified_types,
+                &mut self.unqualified_ctors,
+            ] {
+                table
+                    .unknown
+                    .push((import.module.clone(), import.names.clone()));
             }
-            ExposedItem::TypeOnly(name) => {
-                self.exposed_types
-                    .add_explicit(name.clone(), module.to_vec());
-            }
-            ExposedItem::TypeWithVariants(name) => {
-                self.exposed_types
-                    .add_explicit(name.clone(), module.to_vec());
-                match known.and_then(|iface| iface.constructors.get(name)) {
-                    Some(variants) => {
-                        for variant in variants {
-                            self.exposed_ctors
-                                .add_explicit(variant.clone(), module.to_vec());
-                        }
-                    }
-                    None => self.exposed_ctors.add_wildcard_fallback(module.to_vec()),
-                }
+            return;
+        };
+        let brings =
+            |name: &str, space: Namespace| admits(&import.names, name, space, Some(known));
+        for name in known.values.iter().filter(|n| brings(n, Namespace::Value)) {
+            self.unqualified_values.add(name, &import.module);
+        }
+        for name in known.types.iter().filter(|n| brings(n, Namespace::Type)) {
+            self.unqualified_types.add(name, &import.module);
+        }
+        for name in known.constructors.values().flatten() {
+            if brings(name, Namespace::Ctor) {
+                self.unqualified_ctors.add(name, &import.module);
             }
         }
     }
@@ -324,13 +385,20 @@ impl<'a> Env<'a> {
         self.top_level_types.insert(name.to_string());
     }
 
-    pub fn declare_ctor(&mut self, name: &str, arity: usize, type_name: &str) {
+    pub fn declare_ctor(
+        &mut self,
+        name: &str,
+        arity: usize,
+        type_name: &str,
+        fields: Option<Vec<String>>,
+    ) {
         self.own_constructors.insert(name.to_string());
         self.constructors.insert(
             name.to_string(),
             CtorInfo {
                 arity,
                 type_name: type_name.to_string(),
+                fields,
             },
         );
     }
@@ -368,9 +436,12 @@ impl<'a> Env<'a> {
 
     /// Splits `name` on its *last* `.` -- everything before is the qualifier
     /// (itself possibly dotted, for a multi-segment module path), everything
-    /// after is the unqualified name. `None` if `name` has no `.` at all.
+    /// after is the unqualified name. `None` for an unqualified name, which
+    /// includes an operator that contains a `.`.
     fn split_qualified(name: &str) -> Option<(&str, &str)> {
-        name.rsplit_once('.')
+        name.starts_with(|c: char| c.is_ascii_uppercase())
+            .then(|| name.rsplit_once('.'))
+            .flatten()
     }
 
     pub fn resolve_value(&self, name: &str) -> Result<Ref, UnresolvedKind> {
@@ -383,20 +454,34 @@ impl<'a> Env<'a> {
         if self.top_level_values.contains(name) {
             return Ok(self.own(name));
         }
-        if let Some(found) = self.exposed_values.resolve_explicit(name) {
-            return exposed_ref(found, name);
-        }
-        if prelude::is_builtin_value(name) {
-            return Ok(Ref::Builtin(name.to_string()));
-        }
-        match self.exposed_values.resolve(name) {
-            ExposedLookup::Found(module) => Ok(Ref::Imported {
-                module,
-                name: name.to_string(),
-            }),
-            ExposedLookup::Ambiguous(modules) => Err(UnresolvedKind::Ambiguous(modules)),
-            ExposedLookup::NotFound => Err(UnresolvedKind::Unbound),
-        }
+        self.unqualified_values.resolve(
+            name,
+            Namespace::Value,
+            self.implicit_prelude && prelude::is_builtin_value(name),
+        )
+    }
+
+    /// The `Qualifier.name` that names a value or constructor of another module
+    /// here, or `None` if no import gives it one. `imports` is the list this
+    /// `Env` was built from.
+    pub fn qualified_spelling(
+        &self,
+        imports: &[Import],
+        module: &[String],
+        name: &str,
+    ) -> Option<String> {
+        let target = module_ref(module, name);
+        imports
+            .iter()
+            .filter(|import| import.module == module)
+            .map(|import| match &import.alias {
+                Some(alias) => format!("{alias}.{name}"),
+                None => format!("{}.{name}", module.join(".")),
+            })
+            .find(|spelling| {
+                self.resolve_value(spelling).ok().as_ref() == Some(&target)
+                    || self.resolve_ctor(spelling).is_ok_and(|(r, _)| r == target)
+            })
     }
 
     /// Constructors used as *values* (e.g. `Just` applied like a function) and
@@ -404,55 +489,28 @@ impl<'a> Env<'a> {
     pub fn resolve_ctor(&self, name: &str) -> Result<(Ref, Option<CtorInfo>), UnresolvedKind> {
         if let Some((qualifier, unqualified)) = Self::split_qualified(name) {
             let r = self.resolve_qualified(qualifier, unqualified, Namespace::Ctor)?;
-            let info = match &r {
-                Ref::Imported { module, name } => {
-                    self.registry.and_then(|r| r.constructor(module, name))
-                }
-                Ref::Builtin(name) => {
-                    prelude::builtin_constructor(name).map(|(arity, type_name)| CtorInfo {
-                        arity,
-                        type_name: type_name.to_string(),
-                    })
-                }
-                _ => None,
-            };
+            let info = self.imported_ctor_info(&r);
             return Ok((r, info));
         }
         if self.own_constructors.contains(name) {
             return Ok((self.own(name), self.constructors.get(name).cloned()));
         }
-        if let Some(found) = self.exposed_ctors.resolve_explicit(name) {
-            let r = exposed_ref(found, name)?;
-            let info = match &r {
-                Ref::Imported { module, name } => {
-                    self.registry.and_then(|r| r.constructor(module, name))
-                }
-                Ref::Builtin(name) => {
-                    prelude::builtin_constructor(name).map(|(arity, type_name)| CtorInfo {
-                        arity,
-                        type_name: type_name.to_string(),
-                    })
-                }
-                _ => None,
-            };
-            return Ok((r, info));
-        }
-        if let Some(info) = self.constructors.get(name) {
-            return Ok((Ref::Builtin(name.to_string()), Some(info.clone())));
-        }
-        match self.exposed_ctors.resolve(name) {
-            ExposedLookup::Found(module) => {
-                let info = self.registry.and_then(|r| r.constructor(&module, name));
-                Ok((
-                    Ref::Imported {
-                        module,
-                        name: name.to_string(),
-                    },
-                    info,
-                ))
+        let r = self.unqualified_ctors.resolve(
+            name,
+            Namespace::Ctor,
+            self.implicit_prelude && prelude::builtin_constructor(name).is_some(),
+        )?;
+        let info = self.imported_ctor_info(&r);
+        Ok((r, info))
+    }
+
+    fn imported_ctor_info(&self, r: &Ref) -> Option<CtorInfo> {
+        match r {
+            Ref::Imported { module, name } => {
+                self.registry.and_then(|r| r.constructor(module, name))
             }
-            ExposedLookup::Ambiguous(modules) => Err(UnresolvedKind::Ambiguous(modules)),
-            ExposedLookup::NotFound => Err(UnresolvedKind::Unbound),
+            Ref::Builtin(name) => CtorInfo::builtin(name),
+            _ => None,
         }
     }
 
@@ -463,20 +521,11 @@ impl<'a> Env<'a> {
         if self.top_level_types.contains(name) {
             return Ok(self.own(name));
         }
-        if let Some(found) = self.exposed_types.resolve_explicit(name) {
-            return exposed_ref(found, name);
-        }
-        if prelude::is_builtin_type(name) {
-            return Ok(Ref::Builtin(name.to_string()));
-        }
-        match self.exposed_types.resolve(name) {
-            ExposedLookup::Found(module) => Ok(Ref::Imported {
-                module,
-                name: name.to_string(),
-            }),
-            ExposedLookup::Ambiguous(modules) => Err(UnresolvedKind::Ambiguous(modules)),
-            ExposedLookup::NotFound => Err(UnresolvedKind::Unbound),
-        }
+        self.unqualified_types.resolve(
+            name,
+            Namespace::Type,
+            self.implicit_prelude && prelude::is_builtin_type(name),
+        )
     }
 
     fn resolve_qualified(
@@ -485,10 +534,12 @@ impl<'a> Env<'a> {
         unqualified: &str,
         namespace: Namespace,
     ) -> Result<Ref, UnresolvedKind> {
-        // As in Haskell, the implicitly imported Prelude can also be named
-        // qualified (`Prelude.reverse`), which reaches a prelude name that a
-        // top-level definition shadows.
-        if qualifier == "Prelude" && !self.import_qualifiers.contains_key(qualifier) {
+        // `Prelude.reverse` reaches a prelude name that something shadows or an
+        // import hides, unless the qualifier is another module's alias.
+        let scopes = self.import_qualifiers.get(qualifier);
+        if qualifier == "Prelude"
+            && scopes.is_none_or(|s| s.iter().all(|i| i.module == ["Prelude"]))
+        {
             let known = match namespace {
                 Namespace::Value => prelude::is_builtin_value(unqualified),
                 Namespace::Type => prelude::is_builtin_type(unqualified),
@@ -500,51 +551,48 @@ impl<'a> Env<'a> {
                 Err(UnresolvedKind::Unbound)
             };
         }
-        let module = if self.strict_qualifiers {
-            match self.import_qualifiers.get(qualifier) {
-                Some(module) => module.clone(),
-                None => return Err(UnresolvedKind::UnknownQualifier),
-            }
-        } else {
-            qualifier.split('.').map(str::to_string).collect()
-        };
-        if let Some(iface) = self.import_interfaces.get(&module).and_then(|slot| {
-            slot.get_or_init(|| self.registry.and_then(|r| r.exports(&module)))
-                .as_ref()
-        }) {
-            let exported = match namespace {
+        if !self.strict_qualifiers {
+            let module: Vec<String> = qualifier.split('.').map(str::to_string).collect();
+            return Ok(module_ref(&module, unqualified));
+        }
+        let scopes = scopes.ok_or(UnresolvedKind::UnknownQualifier)?;
+        let mut found: Vec<Vec<String>> = Vec::new();
+        let mut failure = None;
+        for ImportScope { module, names } in scopes {
+            let known = self.import_interfaces.get(module).and_then(|slot| {
+                slot.get_or_init(|| exports_of(self.registry, module))
+                    .as_ref()
+            });
+            let exported = known.is_none_or(|iface| match namespace {
                 Namespace::Value => iface.values.contains(unqualified),
                 Namespace::Type => iface.types.contains(unqualified),
                 Namespace::Ctor => iface
                     .constructors
                     .values()
                     .any(|vs| vs.iter().any(|v| v == unqualified)),
-            };
+            });
             if !exported {
-                return Err(UnresolvedKind::NotExported { module });
+                failure.get_or_insert(UnresolvedKind::NotExported {
+                    module: module.clone(),
+                });
+            } else if !admits(names, unqualified, namespace, known) {
+                failure = Some(UnresolvedKind::LeftOut {
+                    module: module.clone(),
+                });
+            } else if !found.contains(module) {
+                found.push(module.clone());
             }
         }
-        if module == ["Prelude"] {
-            Ok(Ref::Builtin(unqualified.to_string()))
-        } else {
-            Ok(Ref::Imported {
-                module,
-                name: unqualified.to_string(),
-            })
+        match found.as_slice() {
+            [module] => Ok(module_ref(module, unqualified)),
+            [] => Err(failure.expect("a qualifier has at least one import")),
+            _ => Err(UnresolvedKind::Ambiguous(found)),
         }
     }
 }
 
-fn exposed_ref(found: ExposedLookup, name: &str) -> Result<Ref, UnresolvedKind> {
-    match found {
-        ExposedLookup::Found(module) if module == ["Prelude"] => Ok(Ref::Builtin(name.to_string())),
-        ExposedLookup::Found(module) => Ok(Ref::Imported {
-            module,
-            name: name.to_string(),
-        }),
-        ExposedLookup::Ambiguous(modules) => Err(UnresolvedKind::Ambiguous(modules)),
-        ExposedLookup::NotFound => Err(UnresolvedKind::Unbound),
-    }
+fn exports_of(registry: Option<&dyn ModuleRegistry>, module: &[String]) -> Option<ModuleInterface> {
+    prelude::library_exports(module).or_else(|| registry?.exports(module))
 }
 
 /// Why a name didn't resolve -- callers (see `resolve/*.rs`) turn this into the
@@ -556,6 +604,8 @@ pub enum UnresolvedKind {
     UnknownQualifier,
     Ambiguous(Vec<Vec<String>>),
     NotExported { module: Vec<String> },
+    /// The module exports the name, but the import's list leaves it out.
+    LeftOut { module: Vec<String> },
 }
 
 #[cfg(test)]
@@ -576,7 +626,7 @@ mod tests {
 
     #[test]
     fn export_snapshot_preserves_namespaces_aliases_and_visibility_across_passes() {
-        let module = knot_syntax::parse("module Main exposing (..)\nimport Library as A exposing (..)\nimport Library as B\nresult = A.value\n").unwrap();
+        let module = knot_syntax::parse("module Main where\nimport Library as A\nimport qualified Library as B\nresult = A.value\n").unwrap();
         let registry = Registry {
             lookups: Cell::new(0),
             interface: RefCell::new(Some(ModuleInterface {
@@ -642,7 +692,7 @@ mod tests {
 
     #[test]
     fn qualified_imports_fetch_exports_only_when_used() {
-        let module = knot_syntax::parse("module Main exposing (..)\nimport Library as A\nimport Library as B\nimport Unused\nresult = A.value\n").unwrap();
+        let module = knot_syntax::parse("module Main where\nimport qualified Library as A\nimport qualified Library as B\nimport qualified Unused\nresult = A.value\n").unwrap();
         let registry = Registry {
             lookups: Cell::new(0),
             interface: RefCell::new(Some(ModuleInterface {
@@ -672,7 +722,7 @@ mod tests {
 
     #[test]
     fn unknown_export_snapshot_retains_permissive_import_resolution() {
-        let module = knot_syntax::parse("module Main exposing (..)\nimport Library as A exposing (..)\nimport Library as B\nresult = A.value\n").unwrap();
+        let module = knot_syntax::parse("module Main where\nimport Library as A\nimport qualified Library as B\nresult = A.value\n").unwrap();
         let registry = Registry {
             lookups: Cell::new(0),
             interface: RefCell::new(None),
@@ -687,5 +737,103 @@ mod tests {
             Err(UnresolvedKind::UnknownQualifier)
         ));
         assert_eq!(registry.lookups.get(), 1);
+    }
+
+    fn library(name: &str) -> Ref {
+        Ref::Imported {
+            module: vec!["Library".into()],
+            name: name.into(),
+        }
+    }
+
+    /// Resolves `check` in a module with the given imports. `Library` exports
+    /// `value`, `map`, and a type `Thing` with the constructor `Make`.
+    fn with_imports(imports: &str, check: impl FnOnce(Env)) {
+        let source = format!("module Main where\n{imports}\nresult = 1\n");
+        let module = knot_syntax::parse(&source).unwrap();
+        let registry = Registry {
+            lookups: Cell::new(0),
+            interface: RefCell::new(Some(ModuleInterface {
+                values: ["value".into(), "map".into()].into(),
+                types: ["Thing".into()].into(),
+                constructors: [("Thing".into(), vec!["Make".into()])].into(),
+            })),
+        };
+        check(Env::for_module(&module.imports, Some(&registry)));
+    }
+
+    #[test]
+    fn an_import_list_limits_both_forms_of_a_name() {
+        with_imports("import Library (value, Thing)", |env| {
+            assert_eq!(env.resolve_value("value").ok(), Some(library("value")));
+            assert_eq!(env.resolve_value("Library.value").ok(), Some(library("value")));
+            assert_eq!(env.resolve_value("map").ok(), Some(Ref::Builtin("map".into())));
+            assert!(matches!(
+                env.resolve_value("Library.map"),
+                Err(UnresolvedKind::LeftOut { .. })
+            ));
+            assert_eq!(env.resolve_type("Thing").ok(), Some(library("Thing")));
+            assert!(env.resolve_ctor("Make").is_err());
+        });
+        with_imports("import Library (Thing(..))", |env| {
+            assert_eq!(env.resolve_ctor("Make").ok().unwrap().0, library("Make"));
+            assert!(env.resolve_value("value").is_err());
+        });
+        with_imports("import Library hiding (map, Thing(..))", |env| {
+            assert_eq!(env.resolve_value("value").ok(), Some(library("value")));
+            assert_eq!(env.resolve_value("map").ok(), Some(Ref::Builtin("map".into())));
+            assert!(env.resolve_type("Thing").is_err());
+            assert!(env.resolve_ctor("Library.Make").is_err());
+        });
+    }
+
+    #[test]
+    fn a_name_from_an_import_and_the_prelude_is_ambiguous_until_it_is_defined() {
+        with_imports("import Library", |mut env| {
+            let Err(UnresolvedKind::Ambiguous(modules)) = env.resolve_value("map") else {
+                panic!("map comes from Library and the Prelude")
+            };
+            assert_eq!(modules, [vec!["Library".to_string()], vec!["Prelude".to_string()]]);
+            assert_eq!(env.resolve_value("Library.map").ok(), Some(library("map")));
+            env.declare_top_level_value("map");
+            assert_eq!(env.resolve_value("map").ok(), Some(Ref::TopLevel("map".into())));
+        });
+        with_imports("import qualified Library", |env| {
+            assert_eq!(env.resolve_value("map").ok(), Some(Ref::Builtin("map".into())));
+            assert!(env.resolve_value("value").is_err());
+        });
+    }
+
+    #[test]
+    fn imports_may_share_a_qualifier() {
+        with_imports("import qualified Library as L\nimport Library as L (value)", |env| {
+            assert_eq!(env.resolve_value("L.map").ok(), Some(library("map")));
+            assert_eq!(env.resolve_value("L.value").ok(), Some(library("value")));
+        });
+        with_imports("import qualified Library as L\nimport qualified Other as L", |env| {
+            assert!(matches!(
+                env.resolve_value("L.value"),
+                Err(UnresolvedKind::Ambiguous(_))
+            ));
+        });
+    }
+
+    #[test]
+    fn an_import_of_the_prelude_replaces_the_implicit_one() {
+        with_imports("import Prelude hiding (map)\nimport Library", |env| {
+            assert_eq!(env.resolve_value("map").ok(), Some(library("map")));
+            assert_eq!(env.resolve_value("filter").ok(), Some(Ref::Builtin("filter".into())));
+            assert_eq!(
+                env.resolve_value("Prelude.map").ok(),
+                Some(Ref::Builtin("map".into()))
+            );
+        });
+        with_imports("import Prelude (filter)", |env| {
+            assert!(env.resolve_value("map").is_err());
+        });
+        with_imports("import qualified Prelude as P", |env| {
+            assert_eq!(env.resolve_value("P.map").ok(), Some(Ref::Builtin("map".into())));
+            assert_eq!(env.resolve_value("map").ok(), Some(Ref::Builtin("map".into())));
+        });
     }
 }

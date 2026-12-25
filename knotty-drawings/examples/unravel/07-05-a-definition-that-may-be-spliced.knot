@@ -7,10 +7,10 @@
 -- check: edit 0 r 45
 -- source: size = 30
 -- source: [circle 70 80 (45.0) |> set_fill tomato, circle 170 80 size |> set_fill tomato]
-module Story exposing (..)
+module Story where
 
-import KnottyDrawings exposing (..)
-import Types exposing (..)
+import KnottyDrawings
+import Types
 
 @splice
 @belay

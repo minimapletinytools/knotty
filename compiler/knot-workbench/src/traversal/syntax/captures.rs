@@ -68,9 +68,16 @@ pub(super) fn render_captured(
                 pending.push(a);
                 pending.push(b);
             }
+            CExpr::Section(_, r, e) => {
+                names.insert(reference(r, &[]).name);
+                pending.push(e);
+            }
             CExpr::Negate(e) | CExpr::FieldAccess(e, _) | CExpr::Annotated(_, e) => pending.push(e),
             CExpr::Tuple(es) | CExpr::List(es) => pending.extend(es),
-            CExpr::Record(fs) => pending.extend(fs.iter().map(|(_, e)| e)),
+            CExpr::Record(r, fs) => {
+                names.insert(reference(r, &[]).name);
+                pending.extend(fs.iter().map(|(_, e)| e));
+            }
             CExpr::RecordUpdate(base, fs) => {
                 pending.push(base);
                 pending.extend(fs.iter().map(|(_, e)| e));
@@ -132,7 +139,7 @@ pub(super) fn render_captured(
             break;
         };
         cursor += 1;
-        let body = render_inner(
+        let mut body = render_inner(
             &site,
             scopes,
             &BTreeSet::new(),
@@ -141,6 +148,11 @@ pub(super) fn render_captured(
             typing,
             &captures,
         )?;
+        // Give a captured callback its type where it is bound: a field access on
+        // its parameter needs the record type.
+        if let (Some(typing), Some(ty), CExpr::Lambda(..)) = (typing, &site.ty, &site.expr.node) {
+            body = typing.wrap(ty, body);
+        }
         if root
             .len()
             .saturating_add(bindings.len())

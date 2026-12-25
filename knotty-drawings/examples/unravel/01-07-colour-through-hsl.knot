@@ -4,9 +4,9 @@
 -- try: Pick a new fill. The rule for hsl turns the colour back into a hue, a saturation and a
 --   lightness, and all three numbers change.
 -- check: edit 0 fill.paint [10,120,200]
-module Story exposing (..)
+module Story where
 
-import KnottyDrawings exposing (..)
-import Types exposing (..)
+import KnottyDrawings
+import Types
 
 program = svg 240 160 [circle 120 80 45 |> set_fill (hsl 200 0.6 0.5)]

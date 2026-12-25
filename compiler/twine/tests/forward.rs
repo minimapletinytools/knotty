@@ -9,7 +9,7 @@ use twine::{
 };
 
 fn build(source: &str) -> Arc<Program> {
-    let source = format!("module Test exposing (..)\n{source}");
+    let source = format!("module Test where\n{source}");
     let ast =
         knot_syntax::parse(&source).unwrap_or_else(|e| panic!("{}\n{source}", e.render(&source)));
     let canonical = knot_canonical::canonicalize_module(&ast, None).unwrap();
@@ -233,7 +233,7 @@ fn int_or_error(s: &mut Session, n: &str) -> Result<i64, Outcome> {
 fn a_loop_through_a_closed_expression_is_reported_at_that_expression() {
     let source = "g :: Int\ng = f 0\nf :: Int -> Int\nf x = x + (g + 1)\ntip = print (f 5)\n";
     let span = |text: &str| {
-        let start = "module Test exposing (..)\n".len() + source.find(text).unwrap();
+        let start = "module Test where\n".len() + source.find(text).unwrap();
         (start as u32, (start + text.len()) as u32)
     };
     let [per_use, forward] = both(source).map(|mut session| {

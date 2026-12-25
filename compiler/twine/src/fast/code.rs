@@ -10,8 +10,8 @@ pub(super) type NodeId = u32;
 /// The index of a pattern in `Code::pats`.
 pub(super) type PatId = u32;
 
-/// One compiled expression. A field named `args`, `bindings`, `arms` or
-/// `updates` is the start of a run of `len` entries in the vector of `Code`
+/// One compiled expression. A field named `args`, `bindings` or `arms`
+/// is the start of a run of `len` entries in the vector of `Code`
 /// with that role.
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Node {
@@ -37,11 +37,9 @@ pub(super) enum Node {
     /// A constructor of `Code::ctors` with all its fields.
     Construct { ctor: u32, args: u32, len: u32 },
     Tuple { args: u32, len: u32 },
-    /// A record or dictionary of layout `layout`, one node per field in the
-    /// order of the layout.
-    Record { layout: u32, args: u32 },
-    /// `Code::updates[updates..][..len]` gives each replaced field.
-    RecordUpdate { base: NodeId, updates: u32, len: u32 },
+    /// A dictionary of layout `layout`, one node per field in the order of
+    /// the layout.
+    Dict { layout: u32, args: u32 },
     /// `Code::lets[bindings..][..len]` gives each slot and its node.
     Let { bindings: u32, len: u32, body: NodeId },
     /// `Code::arms[arms..][..len]` gives each pattern and its body. `strict`
@@ -84,18 +82,12 @@ pub(super) enum Pat {
     /// A constructor of `Code::ctors` and `Code::pat_lists[args..][..len]`.
     Ctor { ctor: u32, args: u32, len: u32 },
     Tuple { args: u32, len: u32 },
-    /// `Code::pat_fields[fields..][..len]` gives each field and its slot.
-    Record { fields: u32, len: u32 },
 }
 
-/// The fields of a record or dictionary, in the order of `Field`. A record
-/// holds only `Field::Named` fields, so its order is the order of the names.
+/// The fields of a dictionary, in the order of `Field`.
 pub(super) struct Layout {
     /// Indexes into `Code::fields`.
     pub fields: Vec<u32>,
-    /// The names of a record's fields. Empty for a dictionary.
-    pub names: Vec<String>,
-    pub dictionary: bool,
 }
 impl Layout {
     pub fn find(&self, field: u32) -> Option<u32> {
@@ -121,11 +113,9 @@ pub(super) struct Code {
     pub exprs: Vec<u32>,
     pub lists: Vec<NodeId>,
     pub lets: Vec<(u32, NodeId)>,
-    pub updates: Vec<(u32, NodeId)>,
     pub arms: Vec<(PatId, NodeId)>,
     pub pats: Vec<Pat>,
     pub pat_lists: Vec<PatId>,
-    pub pat_fields: Vec<(u32, u32)>,
     pub literals: Vec<Literal>,
     pub lams: Vec<Lam>,
     /// Each constant with a cell that holds it.

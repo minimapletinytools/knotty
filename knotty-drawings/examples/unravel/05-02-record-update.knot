@@ -4,14 +4,16 @@
 -- try: Move the red circle. The edit lands on the update, and the grey circle, drawn from the base
 --   record, stays.
 -- check: edit 1 cx 150
-module Story exposing (..)
+module Story where
 
-import KnottyDrawings exposing (..)
-import Types exposing (..)
+import KnottyDrawings
+import Types
 
-base = { x = 70, y = 80, radius = 26 }
+data Dot = Dot { x :: Float, y :: Float, radius :: Float } deriving Eq
 
-moved = { base | x = 170 }
+base = Dot { x = 70, y = 80, radius = 26 }
+
+moved = base { x = 170 }
 
 program = svg 240 160
     [ circle base.x base.y base.radius |> set_fill slate_gray

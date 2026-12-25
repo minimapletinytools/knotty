@@ -53,6 +53,10 @@ pub fn unresolved_to_ref(
             module,
             name: name.to_string(),
         },
+        UnresolvedKind::LeftOut { module } => CanonErrorKind::LeftOutOfImport {
+            module,
+            name: name.to_string(),
+        },
     };
     errors.push(CanonError::new(error_kind, span));
     Ref::Unresolved(name.to_string())

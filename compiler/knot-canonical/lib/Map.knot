@@ -1,14 +1,13 @@
-module Map exposing (Map, empty, singleton, isEmpty, size, keys, values, toList, fromList, get, member, insert, insertWith, adjust, remove, union, foldrWithKey)
+module Map (Map, empty, singleton, null, size, keys, elems, toList, fromList, lookup, member, insert, insertWith, adjust, delete, union, foldrWithKey) where
 
 -- Finite maps with ordered keys, used qualified like Haskell's Data.Map:
--- `Map.Map k v`, `Map.get`, or `import Map exposing (Map)`.
+-- `import qualified Map`, then `Map.Map k v` and `Map.lookup`.
 --
 -- A size-balanced binary tree (Adams' trees, as in Haskell's containers):
--- every lookup, insert, and remove is O(log n), and `toList` is in
--- ascending key order. Knot keeps its own names for a few functions
--- (`get` for lookup, `remove` for delete, `values` for elems).
+-- every lookup, insert, and delete is O(log n), and `toList` is in
+-- ascending key order.
 
-type Map k v = Tip | Bin Int k v (Map k v) (Map k v)
+data Map k v = Tip | Bin Int k v (Map k v) (Map k v)
 
 empty :: Map k v
 empty = Tip
@@ -22,24 +21,24 @@ size m =
     Tip -> 0
     Bin n _ _ _ _ -> n
 
-isEmpty :: Map k v -> Bool
-isEmpty m =
+null :: Map k v -> Bool
+null m =
   case m of
     Tip -> True
     _ -> False
 
-get :: Ord k => k -> Map k v -> Maybe v
-get k m =
+lookup :: Ord k => k -> Map k v -> Maybe v
+lookup k m =
   case m of
     Tip -> Nothing
     Bin _ kx x l r ->
       case compare k kx of
-        LT -> get k l
-        GT -> get k r
+        LT -> lookup k l
+        GT -> lookup k r
         EQ -> Just x
 
 member :: Ord k => k -> Map k v -> Bool
-member k m = maybe False (const True) (get k m)
+member k m = maybe False (const True) (lookup k m)
 
 insert :: Ord k => k -> v -> Map k v -> Map k v
 insert kx x m =
@@ -54,24 +53,24 @@ insert kx x m =
 -- `insertWith f k new m` combines with an existing value as `f new old`.
 insertWith :: Ord k => (v -> v -> v) -> k -> v -> Map k v -> Map k v
 insertWith f k new m =
-  case get k m of
+  case lookup k m of
     Nothing -> insert k new m
     Just old -> insert k (f new old) m
 
 adjust :: Ord k => (v -> v) -> k -> Map k v -> Map k v
 adjust f k m =
-  case get k m of
+  case lookup k m of
     Nothing -> m
     Just v -> insert k (f v) m
 
-remove :: Ord k => k -> Map k v -> Map k v
-remove k m =
+delete :: Ord k => k -> Map k v -> Map k v
+delete k m =
   case m of
     Tip -> Tip
     Bin _ kx x l r ->
       case compare k kx of
-        LT -> balance kx x (remove k l) r
-        GT -> balance kx x l (remove k r)
+        LT -> balance kx x (delete k l) r
+        GT -> balance kx x l (delete k r)
         EQ -> glue l r
 
 -- Left-biased: a key in both keeps the first map's value.
@@ -90,8 +89,8 @@ toList m = foldrWithKey (\k v acc -> (k, v) : acc) [] m
 keys :: Map k v -> List k
 keys m = foldrWithKey (\k _ acc -> k : acc) [] m
 
-values :: Map k v -> List v
-values m = foldrWithKey (\_ v acc -> v : acc) [] m
+elems :: Map k v -> List v
+elems m = foldrWithKey (\_ v acc -> v : acc) [] m
 
 fromList :: Ord k => List (k, v) -> Map k v
 fromList pairs = foldl (\m (k, v) -> insert k v m) empty pairs
@@ -198,13 +197,13 @@ instance Ord k => Semigroup (Map k v) where
   (<>) = union
 
 instance Ord k => Monoid (Map k v) where
-  empty = Tip
+  mempty = Tip
 
 instance Functor (Map k) where
-  map f m =
+  fmap f m =
     case m of
       Tip -> Tip
-      Bin n k v l r -> Bin n k (f v) (map f l) (map f r)
+      Bin n k v l r -> Bin n k (f v) (fmap f l) (fmap f r)
 
 instance Foldable (Map k) where
   foldr f z m = foldrWithKey (\_ v acc -> f v acc) z m

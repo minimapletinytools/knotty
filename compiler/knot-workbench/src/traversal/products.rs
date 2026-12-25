@@ -3,8 +3,9 @@
 use super::*;
 
 /// Ordinary per-field unravel rule for a concrete tuple or record type.
-/// One field takes one Feed; multiple fields take a tuple of Feeds. Record
-/// fields use alphabetical label order. Results use the same grouping.
+/// A rule for one field takes its plain value. A rule for several fields takes
+/// a tuple of plain values or of `Feed`s, in declaration order for a record.
+/// Results use the same grouping.
 #[derive(Clone, Debug)]
 pub struct ProductRule {
     pub value_type: String,
@@ -14,13 +15,6 @@ pub struct ProductRule {
 pub(super) struct RegisteredProduct {
     expression: String,
     value: Ty,
-}
-fn same_shape(a: &Ty, b: &Ty) -> bool {
-    match (a, b) {
-        (Ty::Tuple(a), Ty::Tuple(b)) => a.len() == b.len(),
-        (Ty::Record(a), Ty::Record(b)) => a.keys().eq(b.keys()),
-        _ => false,
-    }
 }
 impl Walker<'_> {
     pub(super) fn register_products(&mut self, rules: &[ProductRule]) -> Result<(), EditError> {
@@ -40,8 +34,9 @@ impl Walker<'_> {
             let value = Ty::read(&mut checked.substitution.clone(), ty)?;
             let fields = match &value {
                 Ty::Tuple(fields) => fields.clone(),
-                Ty::Record(fields) => fields.values().cloned().collect(),
-                _ => return unsupported("product rule requires a tuple or record type"),
+                record => self.probes.records().field_types(record).ok_or_else(|| {
+                    EditError::Unsupported("product rule requires a tuple or record type".into())
+                })?,
             };
             if fields.is_empty() {
                 return unsupported("empty products have no editable fields");
@@ -77,60 +72,13 @@ impl Walker<'_> {
         }
         Ok(())
     }
-    pub(super) fn product_requests(
-        &mut self,
-        site: &Site,
-        request: TypedValue,
-        request_ty: Ty,
-    ) -> Result<(TypedValue, Ty), EditError> {
-        let value = site.ty.as_ref().ok_or_else(|| {
-            EditError::Unsupported("product decomposition requires a checked value type".into())
-        })?;
-        let children = match (&site.expr.node, value) {
-            (CExpr::Tuple(expressions), Ty::Tuple(types)) => expressions
-                .iter()
-                .zip(types)
-                .map(|(e, t)| Site {
-                    ty: Some(t.clone()),
-                    ..site.child(e)
-                })
-                .collect::<Vec<_>>(),
-            (CExpr::Record(expressions), Ty::Record(types)) => expressions
-                .iter()
-                .map(|(n, e)| Site {
-                    ty: types.get(n).cloned(),
-                    ..site.child(e)
-                })
-                .collect(),
-            (CExpr::RecordUpdate(_, _), Ty::Record(types)) => types
-                .iter()
-                .map(|(n, t)| site.projected(ProjectionKind::Field(n.clone()), Some(t.clone())))
-                .collect(),
-            _ => return unsupported("product source and checked shape disagree"),
-        };
-        self.remember_product_fields(site, &children)?;
-        self.retain_argument_pins(&children)?;
-        let (expression, fields) = self.product_policy(value, &request_ty)?;
-        let Some(expression) = expression else {
-            return Ok((request, request_ty));
-        };
-        let proposal = self.run_decomposition(site, &request, &fields, &expression)?;
-        Ok((proposal.ok_or(EditError::RuleFailed)?, fields))
-    }
-    pub(super) fn product_policy(
-        &self,
-        value: &Ty,
-        _request: &Ty,
-    ) -> Result<(Option<String>, Ty), EditError> {
-        if matches!(value, Ty::Record(fields) if fields.is_empty()) {
-            return Ok((
-                Some("\\_ request -> if Prelude.fits request {} then Just {} else Nothing".into()),
-                value.clone(),
-            ));
-        }
-        Err(EditError::Internal(
-            "product default bypassed shared rule dispatch".into(),
-        ))
+    /// The rules registered for `value`, in registration order.
+    pub(super) fn registered_products(&self, value: &Ty) -> Vec<String> {
+        self.products
+            .iter()
+            .filter(|p| &p.value == value)
+            .map(|p| p.expression.clone())
+            .collect()
     }
     pub(super) fn run_decomposition(
         &mut self,
@@ -143,13 +91,16 @@ impl Walker<'_> {
         // Policy code is closed over module globals. Pass actual lazy values to
         // one checked specialization instead of rebuilding declarations per call.
         let function = format!(
-            "\\current request -> (\n{}\n) {{ value = current, pinned = {} }} request",
+            "\\current request -> (\n{}\n) {} request",
             indent(expression),
-            if self.is_pinned(site, 0) {
-                "Just current"
-            } else {
-                "Nothing"
-            },
+            records::feed(
+                "current",
+                if self.is_pinned(site, 0) {
+                    "Just current"
+                } else {
+                    "Nothing"
+                },
+            ),
         );
         self.probes.declarations.clear();
         let proposal = self.probes.call_typed(
@@ -162,127 +113,57 @@ impl Walker<'_> {
 }
 
 impl Walker<'_> {
-    /// Generate a normal per-field rule from checked product shape. Record
-    /// fields keep source order, including when labels are not alphabetical.
+    /// Select the rule for a tuple construction: a registered product rule or
+    /// one generated from the tuple's checked shape. Returns the field sites,
+    /// the rule and the type of its input requests.
     pub(super) fn default_product_rule(
         &mut self,
         site: &Site,
         request: &Ty,
-    ) -> Result<Option<(Vec<Site>, String, Ty)>, EditError> {
+    ) -> Result<(Vec<Site>, String, Ty), EditError> {
         let value = site
             .ty
             .as_ref()
             .ok_or_else(|| EditError::Internal("product type".into()))?;
-        let (children, labels) = match (&site.expr.node, value) {
-            (CExpr::Tuple(expressions), Ty::Tuple(types)) => (
-                expressions
-                    .iter()
-                    .zip(types)
-                    .map(|(e, t)| Site {
-                        ty: Some(t.clone()),
-                        ..site.child(e)
-                    })
-                    .collect::<Vec<_>>(),
-                None,
-            ),
-            (CExpr::Record(expressions), Ty::Record(types)) => (
-                expressions
-                    .iter()
-                    .map(|(name, e)| Site {
-                        ty: Some(types[name].clone()),
-                        ..site.child(e)
-                    })
-                    .collect(),
-                Some(
-                    expressions
-                        .iter()
-                        .map(|(name, _)| name.clone())
-                        .collect::<Vec<_>>(),
-                ),
-            ),
-            (CExpr::RecordUpdate(base, expressions), Ty::Record(types)) => (
-                types
-                    .iter()
-                    .map(|(name, ty)| {
-                        let mut child = expressions
-                            .iter()
-                            .find(|(n, _)| n == name)
-                            .map(|(_, e)| site.child(e))
-                            .unwrap_or_else(|| {
-                                site.child(base).projected(
-                                    ProjectionKind::Field(name.clone()),
-                                    Some(ty.clone()),
-                                )
-                            });
-                        child.ty = Some(ty.clone());
-                        child
-                    })
-                    .collect(),
-                Some(types.keys().cloned().collect()),
-            ),
-            _ => return unsupported("product source and checked shape disagree"),
+        let (CExpr::Tuple(expressions), Ty::Tuple(types)) = (&site.expr.node, value) else {
+            return unsupported("product source and checked shape disagree");
         };
-        // Empty products have no editable arguments.
-        if children.is_empty() {
-            return Ok(None);
+        let children = expressions
+            .iter()
+            .zip(types)
+            .map(|(e, t)| Site {
+                ty: Some(t.clone()),
+                ..site.child(e)
+            })
+            .collect::<Vec<_>>();
+        let rules = self.registered_products(value);
+        if !rules.is_empty() {
+            if let Some((rule, input)) = self.select_field_rule(site, &children, request, &rules)? {
+                return Ok((children, rule, input));
+            }
+        }
+        let exact = request == &Ty::Named("Maybe".into(), vec![value.clone()]);
+        if !exact && !matches!(request, Ty::Tuple(parts) if parts.len() == types.len()) {
+            return unsupported("product request needs a matching shape or an explicit rule");
         }
         let names = (0..children.len())
             .map(|i| format!("field{i}"))
             .collect::<Vec<_>>();
-        let rules = self
-            .products
-            .iter()
-            .filter(|p| &p.value == value)
-            .map(|p| p.expression.clone())
-            .collect::<Vec<_>>();
-        if !rules.is_empty() {
-            let mut ordered = children.clone();
-            if let Some(labels) = &labels {
-                let mut positions = (0..labels.len()).collect::<Vec<_>>();
-                positions.sort_by_key(|&i| &labels[i]);
-                ordered = positions.into_iter().map(|i| children[i].clone()).collect();
-            }
-            if let Some((rule, input)) = self.select_field_rule(site, &ordered, request, &rules)? {
-                return Ok(Some((ordered, rule, input)));
-            }
-        }
-        let exact = request == &Ty::Named("Maybe".into(), vec![value.clone()]);
-        if !exact && !same_shape(value, request) {
-            return unsupported("product request needs a matching shape or an explicit rule");
-        }
-        let (parts, projection) = if let Some(labels) = labels {
-            let parts = labels
+        let pattern = group(&names);
+        let expression = if exact {
+            let requested = names
                 .iter()
-                .map(|name| format!("candidate.{name}"))
-                .collect::<Vec<_>>();
-            (parts, String::new())
-        } else {
-            (
-                names.clone(),
-                format!("case candidate of\n  {} -> ", group(&names)),
-            )
-        };
-        let body = if exact {
-            let requested = parts
-                .iter()
-                .map(|part| format!("Just ({part})"))
+                .map(|name| format!("Just {name}"))
                 .collect::<Vec<_>>();
             let skipped = vec!["Nothing".into(); children.len()];
             format!(
-                "case request of\n  Nothing -> Unravel ({})\n  Just candidate ->\n{}",
+                "\\_ request -> case request of\n  Nothing -> Unravel ({})\n  Just {pattern} -> Unravel ({})",
                 group(&skipped),
-                indent(&indent(&format!(
-                    "{projection}Unravel ({})",
-                    group(&requested)
-                )))
+                group(&requested)
             )
         } else {
-            format!(
-                "let candidate = request in\n{}",
-                indent(&format!("{projection}Unravel ({})", group(&parts)))
-            )
+            format!("\\_ request -> case request of\n  {pattern} -> Unravel {pattern}")
         };
-        let expression = format!("\\_ request ->\n{}", indent(&body));
         let (expression, input) = self
             .select_field_rule(site, &children, request, &[expression])?
             .ok_or_else(|| {
@@ -290,6 +171,6 @@ impl Walker<'_> {
                     "generated product rule requires compatible field validators".into(),
                 )
             })?;
-        Ok(Some((children, expression, input)))
+        Ok((children, expression, input))
     }
 }

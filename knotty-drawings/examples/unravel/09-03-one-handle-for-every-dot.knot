@@ -4,10 +4,10 @@
 -- try: Select any dot and drag its round amber handle. All of them scale, and the drawing follows
 --   as you drag.
 -- check: whip 0 1 1.5
-module Story exposing (..)
+module Story where
 
-import KnottyDrawings exposing (..)
-import Types exposing (..)
+import KnottyDrawings
+import Types
 
 @whip(OnNodes dots (ScaleHandle "Dot scale"))
 scale :: Float

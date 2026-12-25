@@ -35,17 +35,6 @@ pub fn same(sub: &mut Substitution, a: TypeVarId, b: TypeVarId) -> bool {
             same(sub, f, g) && same_args(sub, &xs, &ys)
         }
         (Some(Structure::Unit), Some(Structure::Unit)) => true,
-        (Some(Structure::Record(fs, x)), Some(Structure::Record(gs, y))) => {
-            let (fs, x) = crate::interface::instance::flatten_record(sub, fs, x);
-            let (gs, y) = crate::interface::instance::flatten_record(sub, gs, y);
-            fs.keys().eq(gs.keys())
-                && fs.values().zip(gs.values()).all(|(&a, &b)| same(sub, a, b))
-                && match (x, y) {
-                    (None, None) => true,
-                    (Some(a), Some(b)) => same(sub, a, b),
-                    _ => false,
-                }
-        }
         _ => false,
     }
 }

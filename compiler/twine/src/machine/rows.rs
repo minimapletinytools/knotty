@@ -258,12 +258,7 @@ fn free_locals(
                 })
         }
         Kind::Tuple(items) => all(&mut items.iter().copied(), bound),
-        Kind::Record(fields) => all(&mut fields.iter().map(|(_, e)| *e), bound),
         Kind::Dict(fields) => all(&mut fields.iter().map(|(_, e)| *e), bound),
-        Kind::RecordUpdate(record, fields) => all(
-            &mut std::iter::once(*record).chain(fields.iter().map(|(_, e)| *e)),
-            bound,
-        ),
         Kind::Select(record, _) => all(&mut std::iter::once(*record), bound),
     };
     bound.truncate(scope);

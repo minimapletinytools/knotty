@@ -4,10 +4,10 @@
 -- try: Select the grey bar. Its Dots slider appears. Select a dot and it does not.
 -- check: whip 0 0 6
 -- reject: whip 0 1 6
-module Story exposing (..)
+module Story where
 
-import KnottyDrawings exposing (..)
-import Types exposing (..)
+import KnottyDrawings
+import Types
 
 @whip(OnNode bar (IntSlider "Dots" 1 8))
 count :: Int

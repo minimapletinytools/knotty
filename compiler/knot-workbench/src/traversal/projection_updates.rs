@@ -56,7 +56,7 @@ impl Updates<'_> {
             let child = Ty::read(&mut checked.substitution.clone(), scheme.ty)?;
             let nested = self.setter(rest, &child, leaf, prefix, depth + 1)?;
             match &first.kind {
-                ProjectionKind::Field(field) => format!("do\n  changed <- {nested} {new} {old}.{field}\n  pure {{ {old} | {field} = changed }}"),
+                ProjectionKind::Field(field) => format!("do\n  changed <- {nested} {new} {old}.{field}\n  pure ({old} {{ {field} = changed }})"),
                 ProjectionKind::Tuple { arity, index } | ProjectionKind::Constructor { arity, index, .. } => {
                     let fields = (0..*arity).map(|i| format!("{name}Field{i}")).collect::<Vec<_>>();
                     let Some(selected) = fields.get(*index) else { return Err(EditError::Internal("input projection field index".into())) };
@@ -107,7 +107,7 @@ impl Walker<'_> {
             let projected = projections::render("aggregate".into(), &path, None)?;
             self.probes.declarations = helpers;
             let checked = self.probes.check(&format!(
-                "leafIdentity :: {} -> {}\nleafIdentity x = x\nretain aggregate = (aggregate, leafIdentity ({projected}))\ncurrent = fst (retain (\n{}\n))\n",
+                "leafIdentity :: {} -> {}\nleafIdentity x = x\ncurrent = (\\aggregate -> fst (aggregate, leafIdentity ({projected}))) (\n{}  )\n",
                 leaf.source(), leaf.source(), indent(&source),
             ))?;
             let scheme = checked
@@ -134,7 +134,8 @@ impl Walker<'_> {
             value.source(), leaf.source(), request_type.source(),
         );
         let (proposal, _) = self.probes.evaluate_lazy(&format!(
-            "do\n  chosen <- ({selector}) {{ value = selected, pinned = Nothing }} request\n  candidate <- {setter} chosen current\n  pure (Just candidate)"
+            "do\n  chosen <- ({selector}) {} request\n  candidate <- {setter} chosen current\n  pure (Just candidate)",
+            records::feed("selected", "Nothing")
         ), Some(&Ty::Named("Maybe".into(), vec![output.clone()])))?;
         let request = self
             .probes

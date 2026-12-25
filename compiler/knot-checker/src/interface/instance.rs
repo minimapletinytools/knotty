@@ -225,7 +225,10 @@ struct DeclaredInstance<'a> {
     span: knot_syntax::span::Span,
 }
 
-const DERIVABLE_INTERFACES: &[&str] = &["Eq", "Ord", "Show", "Semigroup", "Monoid"];
+const DERIVABLE_INTERFACES: &[&str] = &["Eq", "Ord", "Show", "Semigroup", "Monoid", "Default"];
+
+/// Derivable only for a type with one constructor.
+const SINGLE_CONSTRUCTOR_INTERFACES: &[&str] = &["Semigroup", "Monoid", "Default"];
 
 /// One `deriving` request that passed the shape-independent checks.
 struct Derivation<'a> {
@@ -238,8 +241,9 @@ struct Derivation<'a> {
 
 /// Collects every `deriving (...)` request, rejecting those that can't be
 /// derived whatever the fields are: an interface outside
-/// `DERIVABLE_INTERFACES`, or `Semigroup`/`Monoid` on a type with more than
-/// one constructor (there's no sane `<>` between different constructors).
+/// `DERIVABLE_INTERFACES`, or `Semigroup`/`Monoid`/`Default` on a type with
+/// more than one constructor (there's no sane `<>` between different
+/// constructors, and no constructor to prefer as the default).
 /// What a derived instance requires of its type's parameters is worked out
 /// later, by `infer_derived_requirements`.
 fn derive_instances<'a>(
@@ -248,7 +252,7 @@ fn derive_instances<'a>(
 ) -> Vec<Derivation<'a>> {
     let mut derivations = Vec::new();
     for d in decls {
-        let CDecl::TypeDecl(type_name, params, variants, deriving) = &d.node else {
+        let CDecl::TypeDecl(type_name, params, variants, deriving, _) = &d.node else {
             continue;
         };
         for interface in deriving {
@@ -260,7 +264,9 @@ fn derive_instances<'a>(
                 Some(format!(
                     "{interface} cannot be derived automatically -- write the instance by hand"
                 ))
-            } else if matches!(interface.as_str(), "Semigroup" | "Monoid") && variants.len() != 1 {
+            } else if SINGLE_CONSTRUCTOR_INTERFACES.contains(&interface.as_str())
+                && variants.len() != 1
+            {
                 Some(format!(
                     "{interface} can only be derived for a type with exactly one constructor, \
                      not {}",
@@ -578,8 +584,8 @@ pub fn build_instance_table(
     (table, errors)
 }
 
-/// Interfaces every tuple, record, and `()` gets structurally, from its
-/// parts, with no declaration (spec §10.4).
+/// Interfaces every tuple and `()` gets structurally, from its parts, with
+/// no declaration (spec §10.4).
 pub const STRUCTURAL_INTERFACES: &[&str] = &["Eq", "Ord", "Show", "Default"];
 
 fn is_structural(interface: &str) -> bool {
@@ -597,8 +603,8 @@ pub enum Residual {
     Relation(TypeVarId),
     /// `interface` on a type whose head isn't known yet but isn't a bare
     /// variable either: an application of an unknown constructor variable
-    /// (`f a`), or a record whose remaining fields are still open. It can
-    /// only be discharged once that part of the type is solved.
+    /// (`f a`). It can only be discharged once that part of the type is
+    /// solved.
     Stuck(TypeVarId),
 }
 
@@ -644,7 +650,6 @@ pub enum Evidence {
 )]
 pub enum StructuralShape {
     Tuple(usize),
-    Record(Vec<String>),
     Unit,
 }
 
@@ -789,26 +794,10 @@ pub fn resolve(
                 .collect::<Result<_, _>>()?;
             structural(StructuralShape::Tuple(arity), args)
         }
-        Structure::Record(fields, ext) if is_structural(interface) => {
-            let (fields, tail) = flatten_record(sub, fields, ext);
-            if let Some(tail) = tail {
-                return if sub.is_rigid(tail) {
-                    Err(no_instance())
-                } else {
-                    residual(Residual::Stuck(root))
-                };
-            }
-            let names = fields.keys().cloned().collect();
-            let args = fields
-                .into_values()
-                .map(|t| resolve(sub, table, given, interface, t))
-                .collect::<Result<_, _>>()?;
-            structural(StructuralShape::Record(names), args)
-        }
         Structure::Unit if is_structural(interface) => {
             structural(StructuralShape::Unit, Vec::new())
         }
-        Structure::Unit | Structure::Fn(..) | Structure::Record(..) | Structure::Tuple(_) => {
+        Structure::Unit | Structure::Fn(..) | Structure::Tuple(_) => {
             Err(no_instance())
         }
     }
@@ -849,7 +838,7 @@ fn resolve_relation(
     // Nominal relations run first: in particular, Constriction t t keeps exact
     // equality (and its Eq requirement), with no structural fallback on error.
     // Structural relations are compiler-owned, so they cannot overlap a user
-    // instance: custom tuple/record heads remain forbidden.
+    // instance: custom tuple heads remain forbidden.
     if let ("Constriction", [constraint, value]) = (interface, args) {
         let parts = match (sub.head_normal(*constraint), sub.head_normal(*value)) {
             (Some(Structure::Tuple(xs)), Some(Structure::Tuple(ys))) => {
@@ -862,28 +851,6 @@ fn resolve_relation(
                 Some((
                     StructuralShape::Tuple(xs.len()),
                     xs.into_iter().zip(ys).collect::<Vec<_>>(),
-                ))
-            }
-            (Some(Structure::Record(xs, x)), Some(Structure::Record(ys, y))) => {
-                let (xs, x) = flatten_record(sub, xs, x);
-                let (ys, y) = flatten_record(sub, ys, y);
-                if x.is_some() || y.is_some() {
-                    // Like structural Eq, wait for closed rows rather than
-                    // inferring a row constraint or silently dropping fields.
-                    return Ok(Evidence::Residual {
-                        interface: interface.into(),
-                        obligation: Residual::Stuck(ty),
-                    });
-                }
-                if !xs.keys().eq(ys.keys()) {
-                    return Err(ReduceError::NoInstance {
-                        interface: interface.into(),
-                        ty,
-                    });
-                }
-                Some((
-                    StructuralShape::Record(xs.keys().cloned().collect()),
-                    xs.into_values().zip(ys.into_values()).collect(),
                 ))
             }
             _ => None,
@@ -924,28 +891,6 @@ pub fn reduce(
     ty: TypeVarId,
 ) -> Result<Vec<(String, Residual)>, ReduceError> {
     resolve(sub, table, given, interface, ty).map(|e| e.residuals())
-}
-
-/// A record's fields with any record bound into its extension merged in,
-/// plus the remaining open tail (`None` once closed).
-pub(crate) fn flatten_record(
-    sub: &mut Substitution,
-    mut fields: std::collections::BTreeMap<String, TypeVarId>,
-    mut ext: Option<TypeVarId>,
-) -> (
-    std::collections::BTreeMap<String, TypeVarId>,
-    Option<TypeVarId>,
-) {
-    while let Some(e) = ext {
-        match sub.resolve_structure(e) {
-            Some(Structure::Record(more, next)) => {
-                fields.extend(more);
-                ext = next;
-            }
-            _ => return (fields, Some(sub.find(e))),
-        }
-    }
-    (fields, None)
 }
 
 /// Does `ty` have `interface` outright, with nothing left over?
@@ -1029,6 +974,10 @@ pub fn check_instance_methods(decls: &[Spanned<CDecl>]) -> Vec<TypeError> {
             });
         }
         for (m, _) in &iface.methods {
+            // Two records take the fieldwise `fits`; see `fieldwise`.
+            if super::fieldwise::applies(inst) && m == "fits" {
+                continue;
+            }
             if !iface.defaults.contains(m) && !inst.methods.iter().any(|method| method.name == *m) {
                 errors.push(TypeError {
                     span: d.span,
@@ -1069,7 +1018,7 @@ mod tests {
         builtins.insert_builtin("Ord", Ref::Builtin("Float".to_string()), vec![]);
         builtins.insert_builtin("Show", Ref::Builtin("Float".to_string()), vec![]);
         let cs = decls(
-            "type Shape\n  = Circle Float\n  | Rectangle Float Float\n  deriving (Eq, Ord, Show)\n",
+            "data Shape\n  = Circle Float\n  | Rectangle Float Float\n  deriving (Eq, Ord, Show)\n",
         );
         let (table, errors) = build_instance_table(&cs, &builtins);
         assert!(errors.is_empty(), "{errors:?}");
@@ -1081,7 +1030,7 @@ mod tests {
 
     #[test]
     fn a_generic_adt_derives_a_positional_requirement_for_each_parameter_used() {
-        let cs = decls("type Box a = Box a\n  deriving (Eq)\n");
+        let cs = decls("data Box a = Box a\n  deriving (Eq)\n");
         let (table, errors) = build_instance_table(&cs, &InstanceTable::new());
         assert!(errors.is_empty(), "{errors:?}");
         let entry = table
@@ -1092,7 +1041,7 @@ mod tests {
 
     #[test]
     fn a_recursive_adt_can_derive_show_via_a_canonical_self_reference() {
-        let cs = decls("type Tree a\n  = Leaf\n  | Node (Tree a) a (Tree a)\n  deriving (Show)\n");
+        let cs = decls("data Tree a\n  = Leaf\n  | Node (Tree a) a (Tree a)\n  deriving (Show)\n");
         let (table, errors) = build_instance_table(&cs, &InstanceTable::new());
         assert!(errors.is_empty(), "{errors:?}");
         let entry = table
@@ -1106,7 +1055,7 @@ mod tests {
         let mut builtins = InstanceTable::new();
         builtins.insert_builtin("Semigroup", Ref::Builtin("String".to_string()), vec![]);
         builtins.insert_builtin("Monoid", Ref::Builtin("String".to_string()), vec![]);
-        let cs = decls("type Wrapper = Wrap String\n  deriving (Semigroup, Monoid)\n");
+        let cs = decls("data Wrapper = Wrap String\n  deriving (Semigroup, Monoid)\n");
         let (table, errors) = build_instance_table(&cs, &builtins);
         assert!(errors.is_empty(), "{errors:?}");
         let wrapper = Ref::TopLevel("Wrapper".to_string());
@@ -1118,7 +1067,7 @@ mod tests {
     fn deriving_semigroup_on_a_multi_constructor_type_is_rejected() {
         // There's no sane `<>` between two different constructors of a sum
         // type.
-        let cs = decls("type Shape\n  = Circle Float\n  | Square Float\n  deriving (Semigroup)\n");
+        let cs = decls("data Shape\n  = Circle Float\n  | Square Float\n  deriving (Semigroup)\n");
         let (_table, errors) = build_instance_table(&cs, &InstanceTable::new());
         assert!(errors.iter().any(|e| matches!(
             &e.kind,
@@ -1134,7 +1083,7 @@ mod tests {
         // otherwise have accepted it.
         let mut builtins = InstanceTable::new();
         builtins.insert_builtin("Num", Ref::Builtin("Int".to_string()), vec![]);
-        let cs = decls("type MyNum = MyNum Int\n  deriving (Num)\n");
+        let cs = decls("data MyNum = MyNum Int\n  deriving (Num)\n");
         let (_table, errors) = build_instance_table(&cs, &builtins);
         assert!(errors.iter().any(|e| matches!(
             &e.kind,
@@ -1161,7 +1110,7 @@ mod tests {
     fn deriving_through_a_nested_generic_field_requires_the_parameter() {
         assert_eq!(
             derived_requires(
-                "type Wrapper a = Wrap (List a)\n  deriving (Eq)\n",
+                "data Wrapper a = Wrap (List a)\n  deriving (Eq)\n",
                 "Eq",
                 "Wrapper"
             ),
@@ -1169,7 +1118,7 @@ mod tests {
         );
         assert_eq!(
             derived_requires(
-                "type Pairs k v = Pairs (List (k, Maybe v))\n  deriving (Show)\n",
+                "data Pairs k v = Pairs (List (k, Maybe v))\n  deriving (Show)\n",
                 "Show",
                 "Pairs"
             ),
@@ -1181,7 +1130,7 @@ mod tests {
     fn deriving_only_requires_the_parameters_fields_actually_use() {
         assert_eq!(
             derived_requires(
-                "type Tagged t a = Tagged a\n  deriving (Eq)\n",
+                "data Tagged t a = Tagged a\n  deriving (Eq)\n",
                 "Eq",
                 "Tagged"
             ),
@@ -1191,23 +1140,23 @@ mod tests {
 
     #[test]
     fn deriving_through_another_user_type_declared_later() {
-        let src = "type Wrap = W Circle\n  deriving (Eq)\n\
-                   type Circle = Circle Float\n  deriving (Eq)\n";
+        let src = "data Wrap = W Circle\n  deriving (Eq)\n\
+                   data Circle = Circle Float\n  deriving (Eq)\n";
         assert!(derived_requires(src, "Eq", "Wrap").is_empty());
     }
 
     #[test]
     fn deriving_through_a_hand_written_instance() {
-        let src = "type Circle = Circle Float\n\
+        let src = "data Circle = Circle Float\n\
                    instance Eq Circle where\n  (==) a b = True\n\
-                   type Wrap = W Circle\n  deriving (Eq)\n";
+                   data Wrap = W Circle\n  deriving (Eq)\n";
         assert!(derived_requires(src, "Eq", "Wrap").is_empty());
     }
 
     #[test]
     fn mutually_recursive_types_derive_together() {
-        let src = "type Forest a = Forest (List (Tree a))\n  deriving (Show)\n\
-                   type Tree a = Node a (Forest a)\n  deriving (Show)\n";
+        let src = "data Forest a = Forest (List (Tree a))\n  deriving (Show)\n\
+                   data Tree a = Node a (Forest a)\n  deriving (Show)\n";
         assert_eq!(
             derived_requires(src, "Show", "Forest"),
             vec![(0, "Show".to_string())]
@@ -1220,14 +1169,14 @@ mod tests {
 
     #[test]
     fn deriving_through_records_and_tuples() {
-        let src = "type Shape = Circle { cx : Float, r : Float } | Seg (Float, Float)\n  deriving (Eq, Ord, Show)\n";
+        let src = "data Circle = Circle { cx :: Float, r :: Float }\n  deriving (Eq, Ord, Show)\ndata Shape = Round Circle | Seg (Float, Float)\n  deriving (Eq, Ord, Show)\n";
         assert!(derived_requires(src, "Ord", "Shape").is_empty());
     }
 
     #[test]
     fn a_non_canonical_self_reference_requires_nothing_extra() {
         assert!(derived_requires(
-            "type Weird a b = Weird (Weird b a)\n  deriving (Eq)\n",
+            "data Weird a b = Weird (Weird b a)\n  deriving (Eq)\n",
             "Eq",
             "Weird"
         )
@@ -1236,7 +1185,7 @@ mod tests {
 
     #[test]
     fn deriving_through_a_type_without_the_instance_names_the_field() {
-        let cs = decls("type Plain = Plain\ntype Wrap = W Plain\n  deriving (Eq)\n");
+        let cs = decls("data Plain = Plain\ndata Wrap = W Plain\n  deriving (Eq)\n");
         let (_table, errors) = build_instance_table(&cs, &prelude_table());
         assert!(
             errors.iter().any(|e| matches!(
@@ -1250,7 +1199,7 @@ mod tests {
 
     #[test]
     fn deriving_through_a_function_field_is_rejected() {
-        let cs = decls("type Handler = Handler (Int -> Int)\n  deriving (Eq)\n");
+        let cs = decls("data Handler = Handler (Int -> Int)\n  deriving (Eq)\n");
         let (_table, errors) = build_instance_table(&cs, &prelude_table());
         assert!(errors.iter().any(|e| matches!(
             &e.kind,
@@ -1260,7 +1209,7 @@ mod tests {
 
     #[test]
     fn deriving_through_a_constructor_variable_application_is_rejected() {
-        let cs = decls("type Wrapped f a = Wrapped (f a)\n  deriving (Eq)\n");
+        let cs = decls("data Wrapped f a = Wrapped (f a)\n  deriving (Eq)\n");
         let (_table, errors) = build_instance_table(&cs, &prelude_table());
         assert!(errors.iter().any(|e| matches!(
             &e.kind,
@@ -1270,7 +1219,7 @@ mod tests {
 
     #[test]
     fn deriving_with_a_concrete_field_that_has_no_instance_is_rejected() {
-        let cs = decls("type Weird = Weird Int\n  deriving (Semigroup)\n");
+        let cs = decls("data Weird = Weird Int\n  deriving (Semigroup)\n");
         let (_table, errors) = build_instance_table(&cs, &InstanceTable::new());
         assert!(errors.iter().any(|e| matches!(
             &e.kind,
@@ -1280,7 +1229,7 @@ mod tests {
 
     #[test]
     fn deriving_eq_on_a_unit_field_is_accepted() {
-        let cs = decls("type Event = Clicked ()\n  deriving (Eq)\n");
+        let cs = decls("data Event = Clicked ()\n  deriving (Eq)\n");
         let (table, errors) = build_instance_table(&cs, &InstanceTable::new());
         assert!(errors.is_empty(), "{errors:?}");
         assert!(table.has_instance("Eq", &Ref::TopLevel("Event".to_string())));
@@ -1290,7 +1239,7 @@ mod tests {
     fn deriving_semigroup_on_a_unit_field_is_rejected() {
         // Unit only derives Eq/Ord/Show structurally, never Semigroup/Monoid
         // -- matches check_instance's own existing asymmetry for Unit.
-        let cs = decls("type Event = Clicked ()\n  deriving (Semigroup)\n");
+        let cs = decls("data Event = Clicked ()\n  deriving (Semigroup)\n");
         let (_table, errors) = build_instance_table(&cs, &InstanceTable::new());
         assert!(errors.iter().any(|e| matches!(
             &e.kind,
@@ -1301,7 +1250,7 @@ mod tests {
     #[test]
     fn a_declared_instance_with_its_superclass_already_present_is_accepted() {
         let cs = decls(
-            "type Shape = Circle Float\n\
+            "data Shape = Circle Float\n\
              instance Eq Shape where\n  (==) a b = True\n\
              instance Ord Shape where\n  compare a b = EQ\n",
         );
@@ -1313,7 +1262,7 @@ mod tests {
 
     #[test]
     fn declaring_ord_without_eq_first_is_a_missing_superclass_error() {
-        let cs = decls("type Shape = Circle Float\ninstance Ord Shape where\n  compare a b = EQ\n");
+        let cs = decls("data Shape = Circle Float\ninstance Ord Shape where\n  compare a b = EQ\n");
         let (_table, errors) = build_instance_table(&cs, &InstanceTable::new());
         assert!(errors.iter().any(|e| matches!(
             &e.kind,
@@ -1330,7 +1279,7 @@ mod tests {
         // depend on where in the module each instance happens to be
         // written.
         let cs = decls(
-            "type Shape = Circle Float\n\
+            "data Shape = Circle Float\n\
              instance Ord Shape where\n  compare a b = EQ\n\
              instance Eq Shape where\n  (==) a b = True\n",
         );
@@ -1348,7 +1297,7 @@ mod tests {
         // instances), so this should be exactly one DuplicateInstance and
         // exactly one MissingSuperclassInstance, not two of the latter.
         let cs = decls(
-            "type Shape = Circle Float\n\
+            "data Shape = Circle Float\n\
              instance Ord Shape where\n  compare a b = EQ\n\
              instance Ord Shape where\n  compare a b = EQ\n",
         );
@@ -1368,7 +1317,7 @@ mod tests {
     #[test]
     fn declaring_the_same_instance_twice_is_a_duplicate_error() {
         let cs = decls(
-            "type Shape = Circle Float\n\
+            "data Shape = Circle Float\n\
              instance Eq Shape where\n  (==) a b = True\n\
              instance Eq Shape where\n  (==) a b = False\n",
         );
@@ -1586,37 +1535,6 @@ mod tests {
     }
 
     #[test]
-    fn record_is_eq_only_if_every_field_is() {
-        let mut sub = Substitution::new();
-        let mut table = InstanceTable::new();
-        table.insert_builtin("Eq", Ref::Builtin("Int".to_string()), vec![]);
-        let int_ty = sub.fresh_bound(Structure::App(Ref::Builtin("Int".to_string()), vec![]));
-        let weird_ty = sub.fresh_bound(Structure::App(Ref::Builtin("Weird".to_string()), vec![]));
-
-        let mut ok_fields = std::collections::BTreeMap::new();
-        ok_fields.insert("x".to_string(), int_ty);
-        let ok_record = sub.fresh_bound(Structure::Record(ok_fields, None));
-        assert!(check_instance(
-            &mut sub,
-            &table,
-            &HashMap::new(),
-            "Eq",
-            ok_record
-        ));
-
-        let mut bad_fields = std::collections::BTreeMap::new();
-        bad_fields.insert("x".to_string(), weird_ty);
-        let bad_record = sub.fresh_bound(Structure::Record(bad_fields, None));
-        assert!(!check_instance(
-            &mut sub,
-            &table,
-            &HashMap::new(),
-            "Eq",
-            bad_record
-        ));
-    }
-
-    #[test]
     fn a_parametric_builtin_instance_recurses_into_its_own_element_type() {
         // List Weird's Eq must fail even though List itself has a seeded Eq
         // entry -- the whole point of `requires`.
@@ -1686,7 +1604,7 @@ mod tests {
     #[test]
     fn a_declared_parametric_instance_populates_requires_from_its_own_constraints() {
         let cs = decls(
-            "type Box a = Box a\n\
+            "data Box a = Box a\n\
              instance Eq a => Eq (Box a) where\n  (==) x y = True\n",
         );
         let (table, errors) = build_instance_table(&cs, &InstanceTable::new());
@@ -1735,7 +1653,7 @@ mod tests {
     #[test]
     fn a_user_declared_instance_satisfies_a_concrete_use() {
         let errors = errors_of(
-            "type Shape = Circle Float\n\
+            "data Shape = Circle Float\n\
              instance Eq Shape where\n  (==) a b = True\n\
              compareShapes :: Shape -> Shape -> Bool\n\
              compareShapes a b = a == b\n",
@@ -1746,7 +1664,7 @@ mod tests {
     #[test]
     fn a_concrete_use_with_no_declared_instance_is_a_no_instance_error() {
         let errors = errors_of(
-            "type Shape = Circle Float\n\
+            "data Shape = Circle Float\n\
              compareShapes :: Shape -> Shape -> Bool\n\
              compareShapes a b = a == b\n",
         );
@@ -1759,7 +1677,7 @@ mod tests {
     #[test]
     fn an_instance_methods_body_returning_the_wrong_type_is_an_error() {
         let errors =
-            errors_of("type Shape = Circle Float\ninstance Eq Shape where\n  (==) a b = 5\n");
+            errors_of("data Shape = Circle Float\ninstance Eq Shape where\n  (==) a b = 5\n");
         assert!(
             has(&errors, "NoInstance { interface: \"Num\", ty: \"Bool\""),
             "{errors:?}"
@@ -1769,7 +1687,7 @@ mod tests {
     #[test]
     fn a_parametric_instance_methods_body_may_use_its_own_context() {
         let errors = errors_of(
-            "type Box a = Box a\n\
+            "data Box a = Box a\n\
              instance Eq a => Eq (Box a) where\n  (==) (Box x) (Box y) = x == y\n",
         );
         assert!(errors.is_empty(), "{errors:?}");
@@ -1778,7 +1696,7 @@ mod tests {
     #[test]
     fn a_parametric_instance_body_using_more_than_its_context_grants_is_an_error() {
         let errors = errors_of(
-            "type Box a = Box a\n\
+            "data Box a = Box a\n\
              instance Eq a => Eq (Box a) where\n  (==) (Box x) (Box y) = x < y\n",
         );
         assert!(
@@ -1790,18 +1708,18 @@ mod tests {
     #[test]
     fn unknown_missing_and_duplicate_methods_are_reported() {
         let errors = errors_of(
-            "type Shape = Circle Float\n\
+            "data Shape = Circle Float\n\
              instance Eq Shape where\n  (==) a b = True\n  bogus x = x\n",
         );
         assert!(has(&errors, "UnknownInstanceMethod"), "{errors:?}");
         let errors =
-            errors_of("type Shape = Circle Float\ninstance Num Shape where\n  (+) a b = a\n");
+            errors_of("data Shape = Circle Float\ninstance Num Shape where\n  (+) a b = a\n");
         assert!(has(
             &errors,
             "MissingInstanceMethod { interface: \"Num\", method: \"-\""
         ));
         let errors = errors_of(
-            "type Shape = Circle Float\n\
+            "data Shape = Circle Float\n\
              instance Eq Shape where\n  (==) a b = True\n  (==) a b = False\n",
         );
         assert!(has(&errors, "DuplicateInstanceMethod"), "{errors:?}");
@@ -1810,9 +1728,9 @@ mod tests {
     #[test]
     fn functor_and_foldable_instance_methods_are_checked_against_their_signatures() {
         let errors = errors_of(concat!(
-            "type Box a = Box a\n",
+            "data Box a = Box a\n",
             "instance Functor Box where\n",
-            "  map f b =\n",
+            "  fmap f b =\n",
             "    case b of\n",
             "      Box x -> Box (f x)\n",
             "instance Foldable Box where\n",
@@ -1830,9 +1748,9 @@ mod tests {
     #[test]
     fn applicative_and_monad_instance_methods_are_checked_against_their_signatures() {
         let errors = errors_of(concat!(
-            "type Box a = Box a\n",
+            "data Box a = Box a\n",
             "instance Functor Box where\n",
-            "  map f b =\n",
+            "  fmap f b =\n",
             "    case b of\n",
             "      Box x -> Box (f x)\n",
             "instance Applicative Box where\n",
@@ -1852,24 +1770,24 @@ mod tests {
     fn a_functor_method_that_ignores_its_function_is_rejected() {
         // `a` and `b` are rigid: returning the input `Box a` where `Box b`
         // is required must fail, not unify `a` with `b`.
-        let errors = errors_of("type Box a = Box a\ninstance Functor Box where\n  map f b = b\n");
+        let errors = errors_of("data Box a = Box a\ninstance Functor Box where\n  fmap f b = b\n");
         assert!(has(&errors, "Mismatch"), "{errors:?}");
     }
 
     #[test]
     fn a_partially_applied_instance_target_is_checked() {
         let ok = errors_of(concat!(
-            "type Outcome e a = Failure e | Success a\n",
+            "data Outcome e a = Failure e | Success a\n",
             "instance Functor (Outcome e) where\n",
-            "  map f o = case o of\n",
+            "  fmap f o = case o of\n",
             "    Failure e -> Failure e\n",
             "    Success x -> Success (f x)\n",
         ));
         assert!(ok.is_empty(), "{ok:?}");
         let bad = errors_of(concat!(
-            "type Outcome e a = Failure e | Success a\n",
+            "data Outcome e a = Failure e | Success a\n",
             "instance Functor (Outcome e) where\n",
-            "  map f o = o\n",
+            "  fmap f o = o\n",
         ));
         assert!(has(&bad, "Mismatch"), "{bad:?}");
     }

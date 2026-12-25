@@ -62,6 +62,10 @@ fn collect_refs(expr: &CExpr, pick: &dyn Fn(&Ref) -> Option<String>, out: &mut H
             go(&a.node, out);
             go(&b.node, out);
         }
+        CExpr::Section(_, op, e) => {
+            out.extend(pick(op));
+            go(&e.node, out);
+        }
         CExpr::Negate(e) | CExpr::FieldAccess(e, _) | CExpr::Annotated(_, e) => go(&e.node, out),
         CExpr::If(c, t, e) => {
             go(&c.node, out);
@@ -105,7 +109,7 @@ fn collect_refs(expr: &CExpr, pick: &dyn Fn(&Ref) -> Option<String>, out: &mut H
                 go(&e.node, out);
             }
         }
-        CExpr::Record(fields) => {
+        CExpr::Record(_, fields) => {
             for (_, e) in fields {
                 go(&e.node, out);
             }
@@ -145,7 +149,7 @@ fn collect_pattern_refs(
         | CPattern::Var(_)
         | CPattern::Literal(_)
         | CPattern::Nil
-        | CPattern::Record(_)
+        | CPattern::Record(..)
         | CPattern::Unit => {}
     }
 }
@@ -167,7 +171,7 @@ fn pattern_names(pattern: &CPattern, out: &mut Vec<String>) {
             pattern_names(&h.node, out);
             pattern_names(&t.node, out);
         }
-        CPattern::Record(fields) => out.extend(fields.iter().cloned()),
+        CPattern::Record(_, fields) => out.extend(fields.iter().cloned()),
         CPattern::Wildcard(_) | CPattern::Literal(_) | CPattern::Nil | CPattern::Unit => {}
     }
 }
@@ -231,7 +235,7 @@ pub fn scc_order(n: usize, edges: &[Vec<usize>]) -> Vec<Vec<usize>> {
 }
 
 /// Builds the `Structure` a `CType` describes, turning each distinct
-/// type-variable (or record row-extension) name into its own rigid
+/// type-variable name into its own rigid
 /// `Substitution` slot, shared across every occurrence of that name — see
 /// module docs on why this matters for enforcing a signature honestly.
 pub(crate) fn instantiate_rigid(
@@ -277,14 +281,6 @@ pub(crate) fn instantiate_rigid(
                 .map(|t| instantiate_rigid(sub, t, rigids))
                 .collect();
             sub.fresh_bound(Structure::Tuple(tys))
-        }
-        CType::Record(fields, ext) => {
-            let field_tys = fields
-                .iter()
-                .map(|(name, t)| (name.clone(), instantiate_rigid(sub, t, rigids)))
-                .collect();
-            let ext_ty = ext.as_ref().map(|name| rigid_var(sub, rigids, name));
-            sub.fresh_bound(Structure::Record(field_tys, ext_ty))
         }
         CType::Unit => sub.fresh_bound(Structure::Unit),
     }
@@ -354,7 +350,7 @@ pub(crate) fn instantiate_flexible(
             .or_insert_with(|| sub.fresh_unbound()),
         // Mirrors `instantiate_rigid`'s own `VarApp` case, just flexible
         // (`fresh_unbound`) instead of rigid -- e.g. a data
-        // constructor field typed `f a` for a type declared `type Wrapper f
+        // constructor field typed `f a` for a type declared `data Wrapper f
         // a = Wrap (f a)`.
         CType::VarApp(name, args) => {
             let f_var = *vars
@@ -378,27 +374,15 @@ pub(crate) fn instantiate_flexible(
                 .collect();
             sub.fresh_bound(Structure::Tuple(tys))
         }
-        CType::Record(fields, ext) => {
-            let field_tys = fields
-                .iter()
-                .map(|(name, t)| (name.clone(), instantiate_flexible(sub, t, vars)))
-                .collect();
-            let ext_ty = ext.as_ref().map(|name| {
-                *vars
-                    .entry(name.clone())
-                    .or_insert_with(|| sub.fresh_unbound())
-            });
-            sub.fresh_bound(Structure::Record(field_tys, ext_ty))
-        }
         CType::Unit => sub.fresh_bound(Structure::Unit),
     }
 }
 
 /// Seeds `env` with a `Scheme` for every constructor of every `CDecl::
-/// TypeDecl` in `decls` — e.g. `type Shape = Circle Float` installs
+/// TypeDecl` in `decls` — e.g. `data Shape = Circle Float` installs
 /// `Circle :: Float -> Shape` under `SchemeKey::TopLevel("Circle")`,
 /// exactly the shape `prelude.rs`'s own `seed_constructors` hand-writes for
-/// built-ins like `Just`/`Ok`, just derived from the real declaration
+/// built-ins like `Just`/`Right`, just derived from the real declaration
 /// instead of hardcoded — nothing else in this crate did this at all before
 /// (a real, previously-undocumented gap: without it, *any* use of a
 /// user-defined constructor as a value or in a pattern is an `UnboundValue`
@@ -412,9 +396,9 @@ pub(crate) fn instantiate_flexible(
 /// rather than routing through `Constraint`/`solve.rs` the way `constrain_
 /// module`'s ordinary bindings do. Every one of the type's own declared
 /// parameters gets its own quantified variable, even one a particular
-/// variant's fields never mention (`type Result e a = Ok a | Err e`'s `Ok`
-/// still needs to be quantified over `e`, or its constructed value's own
-/// type wouldn't actually be `Result e a` in full).
+/// variant's fields never mention (`data Either a b = Left a | Right b`'s `Right`
+/// still needs to be quantified over `a`, or its constructed value's own
+/// type wouldn't actually be `Either a b` in full).
 ///
 /// This function seeds local constructors. Checked module interfaces seed
 /// imported constructor schemes separately, with fresh consumer type variables.
@@ -424,7 +408,7 @@ pub fn seed_user_constructors(
     decls: &[Spanned<CDecl>],
 ) {
     for d in decls {
-        let CDecl::TypeDecl(type_name, params, variants, _deriving) = &d.node else {
+        let CDecl::TypeDecl(type_name, params, variants, _deriving, _) = &d.node else {
             continue;
         };
         for (ctor_name, field_types) in variants {
@@ -1110,7 +1094,7 @@ mod tests {
 
     #[test]
     fn a_signed_binding_may_recurse_polymorphically() {
-        let src = "type Nested a = Flat a | Nest (Nested (List a))\n\
+        let src = "data Nested a = Flat a | Nest (Nested (List a))\n\
                    depth :: Nested a -> Int\n\
                    depth n = case n of\n  Flat _ -> 0\n  Nest inner -> 1 + depth inner\n";
         assert_eq!(type_of(src, "depth"), "Nested a -> Int");
@@ -1160,30 +1144,28 @@ mod tests {
 
     #[test]
     fn user_constructors_are_usable_and_polymorphic() {
-        let src = "type MyResult e a = MyOk a | MyErr e\n\
+        let src = "data MyResult e a = MyOk a | MyErr e\n\
                    useAtInt = case MyErr \"boom\" of\n  MyOk x -> x\n  MyErr _ -> 0\n\
                    useAtBool = case MyErr \"boom\" of\n  MyOk x -> x\n  MyErr _ -> True\n";
         assert_eq!(type_of(src, "useAtInt"), "Int");
         assert_eq!(type_of(src, "useAtBool"), "Bool");
-        assert_eq!(type_of("type Box a = Box a\nf = Box\n", "f"), "a -> Box a");
+        assert_eq!(type_of("data Box a = Box a\nf = Box\n", "f"), "a -> Box a");
     }
 
     #[test]
-    fn extensible_record_aliases_apply_to_concrete_records() {
-        let src = "type alias Foo = { name : String }\n\
-                   type alias Selectable a = { a | isSelected : Bool }\n\
-                   makeSelectableFoo :: Selectable Foo\n\
-                   makeSelectableFoo =\n  { name = \"Bar\", isSelected = True }\n";
-        assert_eq!(
-            type_of(src, "makeSelectableFoo"),
-            "{ isSelected : Bool, name : String }"
-        );
-        let bad = "type alias Foo = { name : String }\n\
-                   type alias Selectable a = { a | isSelected : Bool }\n\
+    fn records_sharing_a_field_name_stay_distinct_types() {
+        let src = "data Foo = Foo { name :: String }\n\
+                   data SelectableFoo = SelectableFoo { name :: String, isSelected :: Bool }\n\
+                   makeSelectableFoo =\n  SelectableFoo { name = \"Bar\", isSelected = True }\n\
+                   fooName = (Foo { name = \"Baz\" }).name <> makeSelectableFoo.name\n";
+        assert_eq!(type_of(src, "makeSelectableFoo"), "SelectableFoo");
+        assert_eq!(type_of(src, "fooName"), "String");
+        let bad = "data Foo = Foo { name :: String }\n\
+                   data SelectableFoo = SelectableFoo { name :: String, isSelected :: Bool }\n\
                    getFooName :: Foo -> String\n\
                    getFooName foo = foo.name\n\
-                   makeSelectableFoo :: Selectable Foo\n\
-                   makeSelectableFoo =\n  { name = \"Bar\", isSelected = True }\n\
+                   makeSelectableFoo :: SelectableFoo\n\
+                   makeSelectableFoo =\n  SelectableFoo { name = \"Bar\", isSelected = True }\n\
                    getMyFooName = getFooName makeSelectableFoo\n";
         assert_eq!(check_source(bad).errors.len(), 1);
     }

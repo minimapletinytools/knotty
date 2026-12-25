@@ -7,10 +7,10 @@
 -- check: edit 0 stroke.width 4
 -- source: [dot 24 |> set_stroke_width (4.0) |> set_transform [Translate 70 80], dot 30 |> set_transform
 -- source: dot r = circle 0 0 r |> set_fill tomato
-module Story exposing (..)
+module Story where
 
-import KnottyDrawings exposing (..)
-import Types exposing (..)
+import KnottyDrawings
+import Types
 
 @cleat
 @belay

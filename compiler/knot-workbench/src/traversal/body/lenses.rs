@@ -18,7 +18,7 @@ impl Compiler<'_, '_> {
             base.ty = Some(self.input.clone());
             let prefix = base
                 .projected(
-                    ProjectionKind::Field("arguments".into()),
+                    ProjectionKind::Tuple { arity: 3, index: 0 },
                     Some(Ty::Tuple(inputs.types.clone())),
                 )
                 .projected(
@@ -55,7 +55,7 @@ impl Compiler<'_, '_> {
                 let child = self.emit(base, request)?;
                 return Ok(format!("do\n  (candidate, guard) <- {} input current request\n  pure (candidate, \\value -> (case {matched} value of\n    {} -> True\n    _ -> False) && guard value)", child.unravel, syntax::pattern(pattern, module)));
             }
-            if let Some(mut child) = projections::direct(&base, &first.kind) {
+            if let Some(mut child) = projections::direct(self.walker.probes.records(), &base, &first.kind) {
                 child.projections.extend(path[1..].iter().cloned());
                 child.ty = site.ty.clone();
                 let child = self.emit(child, request)?;

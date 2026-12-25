@@ -1,4 +1,4 @@
-//! Declarations: signature+def merging into `FnDef`, `type`/`type alias`,
+//! Declarations: signature+def merging into `FnDef`, `data` and `type`,
 //! `instance` declarations, and the top-level declaration-list layout block
 //! shared by both a bare fragment (most of the test corpus) and a full module
 //! (which wraps this with a header and imports — see `module.rs`).
@@ -18,8 +18,19 @@ enum FnItem {
 }
 
 /// Mirrors `Decl::TypeDecl`'s own field shape: name, type params, variants
-/// (each a constructor name plus its argument types), and derived interfaces.
-type TypeDeclParts = (String, Vec<String>, Vec<(String, Vec<Type>)>, Vec<String>);
+/// (each a constructor name plus its argument types), derived interfaces and
+/// record field names.
+type TypeDeclParts = (
+    String,
+    Vec<String>,
+    Vec<(String, Vec<Type>)>,
+    Vec<String>,
+    Option<Vec<String>>,
+);
+
+/// One constructor of a type declaration, with its field names if it was
+/// written with braces and the offset where they open.
+type Variant = (String, Vec<Type>, Option<(Vec<String>, u32)>);
 
 impl<'a> ParseState<'a> {
     /// A declaration list with no module header/imports required — most of the
@@ -51,7 +62,7 @@ impl<'a> ParseState<'a> {
     }
 
     /// A leading `@name(args)`/`@{...}` (spec §13.1) attaches to `FnDef`'s own
-    /// `annotations` field. `type`/`type alias`/`instance` declarations don't
+    /// `annotations` field. `data`/`type`/`instance` declarations don't
     /// carry annotations in v0 (a resolved open question — possible V2
     /// feature), so one appearing there is a clear error rather than being
     /// silently accepted and dropped.
@@ -64,11 +75,15 @@ impl<'a> ParseState<'a> {
             Vec::new()
         };
         self.skip_trivia()?;
-        let decl = if self.peek_keyword("type") {
-            self.type_or_alias_decl()?
+        let decl = if self.peek_keyword("data") {
+            let (name, params, variants, deriving, fields) = self.type_decl()?;
+            Decl::TypeDecl(name, params, variants, deriving, fields)
+        } else if self.peek_keyword("type") {
+            let (name, params, ty) = self.type_alias_decl()?;
+            Decl::TypeAlias(name, params, ty)
         } else if self.peek_keyword("instance") {
             Decl::Instance(self.instance_decl()?)
-        } else if self.peek_keyword("interface") {
+        } else if self.peek_keyword("class") {
             Decl::Interface(self.interface_decl()?)
         } else if ["infixl", "infixr", "infix"]
             .iter()
@@ -76,9 +91,22 @@ impl<'a> ParseState<'a> {
         {
             Decl::Fixity(self.fixity_decl()?)
         } else {
-            match self.fn_item(col)? {
-                FnItem::Def(f) => Decl::Fn(f),
-                FnItem::Sig(name, sig) => Decl::Primitive(name, sig),
+            let old_class = self.peek_keyword("interface");
+            match self.fn_item(col) {
+                Ok(FnItem::Def(f)) => Decl::Fn(f),
+                Ok(FnItem::Sig(name, sig)) => Decl::Primitive(name, sig),
+                // `interface` is an ordinary name, so only a failed
+                // definition of it is worth explaining.
+                Err(_) if old_class => {
+                    return Err(ParseError::new(
+                        ErrorKind::Custom(
+                            "a class is declared with `class`, not `interface`".to_string(),
+                        ),
+                        Span::new(start.offset, start.offset),
+                    )
+                    .fatal())
+                }
+                Err(error) => return Err(error),
             }
         };
         let decl = match decl {
@@ -90,7 +118,7 @@ impl<'a> ParseState<'a> {
             _ => {
                 return Err(ParseError::new(
                     ErrorKind::Custom(
-                        "annotations are not supported on type/instance/fixity declarations in v0"
+                        "annotations are not supported on data/type/instance/fixity declarations in v0"
                             .to_string(),
                     ),
                     Span::new(start.offset, start.offset),
@@ -129,7 +157,7 @@ impl<'a> ParseState<'a> {
     }
 
     /// A definition, optionally preceded by its signature, or a signature
-    /// with no definition after it (a primitive, or an interface method
+    /// with no definition after it (a primitive, or a class method
     /// without a default). Whether a bare signature is allowed is up to the
     /// caller and `validate`.
     fn fn_item(&mut self, col: u32) -> Result<FnItem, ParseError> {
@@ -189,10 +217,10 @@ impl<'a> ParseState<'a> {
         }))
     }
 
-    /// `interface [Context =>] Name var where` followed by an indented block
+    /// `class [Context =>] Name var where` followed by an indented block
     /// of method signatures and default definitions (spec §10.2).
     fn interface_decl(&mut self) -> Result<InterfaceDecl, ParseError> {
-        self.expect_keyword("interface")?;
+        self.expect_keyword("class")?;
         self.skip_trivia()?;
         let superclasses = self
             .try_parse(Self::constraint_list_arrow)
@@ -242,7 +270,7 @@ impl<'a> ParseState<'a> {
     }
 
     /// A declaration's name: an ordinary `lower_ident`, or an operator symbol
-    /// wrapped in parens — an interface method (`(==)`) or a user-defined
+    /// wrapped in parens — a class method (`(==)`) or a user-defined
     /// operator (`(+++)`).
     pub(crate) fn decl_name(&mut self) -> Result<Spanned<String>, ParseError> {
         self.skip_trivia()?;
@@ -335,27 +363,12 @@ impl<'a> ParseState<'a> {
         self.decl_name()
     }
 
-    fn type_or_alias_decl(&mut self) -> Result<Decl, ParseError> {
-        let checkpoint = self.clone();
-        self.expect_keyword("type")?;
-        self.skip_trivia()?;
-        let is_alias = self.peek_keyword("alias");
-        *self = checkpoint;
-        if is_alias {
-            let (name, params, ty) = self.type_alias_decl()?;
-            Ok(Decl::TypeAlias(name, params, ty))
-        } else {
-            let (name, params, variants, deriving) = self.type_decl()?;
-            Ok(Decl::TypeDecl(name, params, variants, deriving))
-        }
-    }
-
     fn type_params(&mut self) -> Result<Vec<String>, ParseError> {
         let mut params = Vec::new();
         loop {
             let checkpoint = self.clone();
             self.skip_trivia()?;
-            // An opaque `type Int` ends at the line; the next declaration
+            // An opaque `data Int` ends at the line; the next declaration
             // starts back at the block's column.
             if !self.starts_value_ident() || !self.continues_layout() {
                 *self = checkpoint;
@@ -369,28 +382,49 @@ impl<'a> ParseState<'a> {
     fn type_alias_decl(&mut self) -> Result<(String, Vec<String>, Type), ParseError> {
         self.expect_keyword("type")?;
         self.skip_trivia()?;
-        self.expect_keyword("alias")?;
-        self.skip_trivia()?;
+        if self.peek_keyword("alias") {
+            return Err(self.alias_error("a type alias is declared with `type`, not `type alias`"));
+        }
         let name = self.upper_ident_segment()?.node;
         let params = self.type_params()?;
-        self.expect_byte(b'=')?;
+        self.skip_trivia()?;
+        if self.peek() != Some(b'=') {
+            return Err(self.alias_error("`type` needs `= SomeType`; use `data` for a new type"));
+        }
+        self.bump();
         self.skip_trivia()?;
         let ty = self.type_arrow()?;
+        let end = self.clone();
+        self.skip_trivia()?;
+        if self.peek() == Some(b'|') || self.peek_keyword("deriving") {
+            return Err(self.alias_error(
+                "`type` only names an existing type; use `data` to declare constructors",
+            ));
+        }
+        *self = end;
         Ok((name, params, ty))
     }
 
+    fn alias_error(&self, message: &str) -> ParseError {
+        ParseError::new(
+            ErrorKind::Custom(message.to_string()),
+            Span::new(self.pos.offset, self.pos.offset),
+        )
+        .fatal()
+    }
+
     fn type_decl(&mut self) -> Result<TypeDeclParts, ParseError> {
-        self.expect_keyword("type")?;
+        self.expect_keyword("data")?;
         self.skip_trivia()?;
         let name = self.upper_ident_segment()?.node;
         let params = self.type_params()?;
-        // `type Int`: an opaque type with no constructors, provided by the
+        // `data Int`: an opaque type with no constructors, provided by the
         // runtime. Only a library module may declare one (see `validate`).
         let checkpoint = self.clone();
         self.skip_trivia()?;
         if self.peek() != Some(b'=') {
             *self = checkpoint;
-            return Ok((name, params, Vec::new(), Vec::new()));
+            return Ok((name, params, Vec::new(), Vec::new(), None));
         }
         self.expect_byte(b'=')?;
         self.skip_trivia()?;
@@ -414,7 +448,20 @@ impl<'a> ParseState<'a> {
             *self = checkpoint;
             Vec::new()
         };
-        Ok((name, params, variants, deriving))
+        if variants.len() > 1 {
+            if let Some((_, open)) = variants.iter().find_map(|v| v.2.as_ref()) {
+                return Err(ParseError::new(
+                    ErrorKind::Custom(
+                        "only a type with a single constructor may name its fields".to_string(),
+                    ),
+                    Span::new(*open, *open + 1),
+                )
+                .fatal());
+            }
+        }
+        let fields = variants[0].2.take().map(|(names, _)| names);
+        let variants = variants.into_iter().map(|(c, args, _)| (c, args)).collect();
+        Ok((name, params, variants, deriving, fields))
     }
 
     /// `deriving (Eq, Ord, Show)` or the single-name form `deriving Eq`, with
@@ -445,8 +492,16 @@ impl<'a> ParseState<'a> {
         }
     }
 
-    fn type_variant(&mut self) -> Result<(String, Vec<Type>), ParseError> {
+    fn type_variant(&mut self) -> Result<Variant, ParseError> {
         let ctor = self.upper_ident_segment()?.node;
+        let checkpoint = self.clone();
+        self.skip_trivia()?;
+        if self.peek() == Some(b'{') && self.continues_layout() {
+            let open = self.pos.offset;
+            let (names, types) = self.record_field_decls()?.into_iter().unzip();
+            return Ok((ctor, types, Some((names, open))));
+        }
+        *self = checkpoint;
         let mut args = Vec::new();
         loop {
             let checkpoint = self.clone();
@@ -464,7 +519,7 @@ impl<'a> ParseState<'a> {
                 }
             }
         }
-        Ok((ctor, args))
+        Ok((ctor, args, None))
     }
 
     /// Haskell-style: `instance Eq Shape where (==) a b = ...`. Methods reuse
@@ -480,10 +535,23 @@ impl<'a> ParseState<'a> {
         let interface = self.upper_ident_segment()?.node;
         self.skip_trivia()?;
         let mut targets = vec![self.type_atom()?];
-        self.skip_trivia()?;
-        while !self.peek_keyword("where") {
-            targets.push(self.type_atom()?);
+        // An instance may leave out `where` and its methods altogether.
+        loop {
+            let checkpoint = self.clone();
             self.skip_trivia()?;
+            if self.is_eof() || !self.continues_layout() {
+                *self = checkpoint;
+                return Ok(InstanceDecl {
+                    interface,
+                    constraints,
+                    targets,
+                    methods: Vec::new(),
+                });
+            }
+            if self.peek_keyword("where") {
+                break;
+            }
+            targets.push(self.type_atom()?);
         }
         self.expect_keyword("where")?;
         // An empty body (nothing indented under `where`) parses fine, so a
@@ -578,7 +646,7 @@ mod tests {
     #[test]
     fn signature_without_matching_definition_errors() {
         // It parses as a primitive, which only a library module may declare.
-        let src = "module M exposing (..)\nmyFunc :: Int -> Int\nother x = x";
+        let src = "module M where\nmyFunc :: Int -> Int\nother x = x";
         assert!(crate::parse(src).is_err());
         let m = crate::parse_library(src).unwrap();
         assert!(matches!(&m.decls[0].node, Decl::Primitive(n, _) if n == "myFunc"));
@@ -586,13 +654,13 @@ mod tests {
 
     #[test]
     fn interface_with_signatures_and_defaults() {
-        let src = "module Prelude exposing (..)\n\
-                   interface Eq a => Ord a where\n  \
+        let src = "module Prelude where\n\
+                   class Eq a => Ord a where\n  \
                    compare :: a -> a -> Ordering\n  \
                    (<) :: a -> a -> Bool\n  \
                    (<) x y = True\n  \
                    max :: a -> a -> a\n\
-                   type Int\n\
+                   data Int\n\
                    x = 1";
         let m = crate::parse_library(src).unwrap();
         let Decl::Interface(i) = &m.decls[0].node else {
@@ -605,7 +673,7 @@ mod tests {
         assert_eq!(i.defaults.len(), 1);
         assert!(i.defaults[0].signature.is_none());
         assert!(
-            matches!(&m.decls[1].node, Decl::TypeDecl(n, _, v, _) if n == "Int" && v.is_empty())
+            matches!(&m.decls[1].node, Decl::TypeDecl(n, _, v, _, _) if n == "Int" && v.is_empty())
         );
         assert!(crate::parse(src).is_err());
     }
@@ -627,20 +695,81 @@ mod tests {
 
     #[test]
     fn type_alias_declaration() {
-        let ds = decls("type alias Point = { x : Float, y : Float }");
+        let ds = decls("type Point = (Float, Float)");
         let [Decl::TypeAlias(name, params, ty)] = ds.as_slice() else {
             panic!("expected TypeAlias")
         };
         assert_eq!(name, "Point");
         assert!(params.is_empty());
-        assert!(matches!(ty, Type::Record(_, None)));
+        assert!(matches!(ty, Type::Tuple(_)));
+    }
+
+    #[test]
+    fn type_alias_to_a_record_is_rejected() {
+        let mut s = ParseState::new("type Point = { x :: Float, y :: Float }");
+        assert!(s.parse_decls().is_err());
+    }
+
+    #[test]
+    fn record_declaration() {
+        let ds = decls("data Point = Point { x :: Float, y :: Maybe Float } deriving (Eq)");
+        let [Decl::TypeDecl(name, _, variants, deriving, fields)] = ds.as_slice() else {
+            panic!("expected TypeDecl")
+        };
+        assert_eq!(name, "Point");
+        assert_eq!(variants.len(), 1);
+        assert_eq!(variants[0].1.len(), 2);
+        assert_eq!(deriving, &vec!["Eq".to_string()]);
+        assert_eq!(fields, &Some(vec!["x".to_string(), "y".to_string()]));
+    }
+
+    #[test]
+    fn record_declaration_over_several_lines() {
+        let ds = decls("data Pair a b = Pair\n  { first :: a\n  , second :: a -> b\n  }\nx = 1");
+        let Decl::TypeDecl(_, params, variants, _, fields) = &ds[0] else {
+            panic!("expected TypeDecl")
+        };
+        assert_eq!(params.len(), 2);
+        assert!(matches!(variants[0].1[1], Type::Fn(..)));
+        assert_eq!(fields.as_ref().map(Vec::len), Some(2));
+        assert_eq!(ds.len(), 2);
+    }
+
+    #[test]
+    fn record_field_rejects_single_colon() {
+        let mut s = ParseState::new("data Point = Point { x : Float }");
+        assert!(s.parse_decls().is_err());
+    }
+
+    #[test]
+    fn only_a_single_constructor_may_name_fields() {
+        let mut s = ParseState::new("data Shape = Circle { radius :: Float } | Square Float");
+        let err = s.parse_decls().unwrap_err();
+        assert!(format!("{:?}", err.kind).contains("single constructor"));
+    }
+
+    #[test]
+    fn earlier_declaration_keywords_name_their_replacement() {
+        for (src, hint) in [
+            ("type alias Point = Int", "`type`, not `type alias`"),
+            ("type Point = Point { x :: Float }", "declare one with `data Point"),
+            ("type Shape = Circle | Square", "use `data`"),
+            ("type Shape = Circle deriving Eq", "use `data`"),
+            ("type Shape", "use `data`"),
+            ("interface Eq a where\n  same :: a -> a -> Bool", "`class`, not `interface`"),
+        ] {
+            let error = ParseState::new(src).parse_decls().unwrap_err();
+            assert!(error.render(src).contains(hint), "{}", error.render(src));
+        }
+        // Neither word is reserved.
+        assert_eq!(decls("interface x = x\nalias = 1").len(), 2);
     }
 
     #[test]
     fn adt_multi_variant_declaration() {
-        let src = "type Shape\n  = Circle Float\n  | Rectangle Float Float\n  | Triangle Float Float Float";
+        let src = "data Shape\n  = Circle Float\n  | Rectangle Float Float\n  | Triangle Float Float Float";
         let ds = decls(src);
-        let [Decl::TypeDecl(name, params, variants, _deriving)] = ds.as_slice() else {
+        let [Decl::TypeDecl(name, params, variants, _deriving, _)] = ds.as_slice() else {
             panic!("expected TypeDecl")
         };
         assert_eq!(name, "Shape");
@@ -657,8 +786,8 @@ mod tests {
         // from RESERVED_WORDS since they were dead entries there anyway
         // (upper_ident_segment, which parses constructor names, never
         // consulted that lowercase-only list in the first place).
-        let ds = decls("type Toggle\n  = True\n  | False");
-        let [Decl::TypeDecl(name, params, variants, _deriving)] = ds.as_slice() else {
+        let ds = decls("data Toggle\n  = True\n  | False");
+        let [Decl::TypeDecl(name, params, variants, _deriving, _)] = ds.as_slice() else {
             panic!("expected TypeDecl")
         };
         assert_eq!(name, "Toggle");
@@ -669,8 +798,8 @@ mod tests {
 
     #[test]
     fn adt_with_no_deriving_clause_has_an_empty_list() {
-        let ds = decls("type Shape\n  = Circle Float");
-        let [Decl::TypeDecl(_, _, _, deriving)] = ds.as_slice() else {
+        let ds = decls("data Shape\n  = Circle Float");
+        let [Decl::TypeDecl(_, _, _, deriving, _)] = ds.as_slice() else {
             panic!("expected TypeDecl")
         };
         assert!(deriving.is_empty());
@@ -678,8 +807,8 @@ mod tests {
 
     #[test]
     fn adt_deriving_a_single_interface_needs_no_parens() {
-        let ds = decls("type Shape\n  = Circle Float\n  deriving Eq");
-        let [Decl::TypeDecl(_, _, _, deriving)] = ds.as_slice() else {
+        let ds = decls("data Shape\n  = Circle Float\n  deriving Eq");
+        let [Decl::TypeDecl(_, _, _, deriving, _)] = ds.as_slice() else {
             panic!("expected TypeDecl")
         };
         assert_eq!(deriving, &vec!["Eq".to_string()]);
@@ -687,8 +816,8 @@ mod tests {
 
     #[test]
     fn adt_deriving_multiple_interfaces_needs_parens() {
-        let ds = decls("type Shape\n  = Circle Float\n  deriving (Eq, Ord, Show)");
-        let [Decl::TypeDecl(_, _, _, deriving)] = ds.as_slice() else {
+        let ds = decls("data Shape\n  = Circle Float\n  deriving (Eq, Ord, Show)");
+        let [Decl::TypeDecl(_, _, _, deriving, _)] = ds.as_slice() else {
             panic!("expected TypeDecl")
         };
         assert_eq!(
@@ -699,8 +828,8 @@ mod tests {
 
     #[test]
     fn generic_adt_declaration() {
-        let ds = decls("type Option a\n  = Some a\n  | None");
-        let [Decl::TypeDecl(name, params, variants, _deriving)] = ds.as_slice() else {
+        let ds = decls("data Option a\n  = Some a\n  | None");
+        let [Decl::TypeDecl(name, params, variants, _deriving, _)] = ds.as_slice() else {
             panic!("expected TypeDecl")
         };
         assert_eq!(name, "Option");
@@ -734,6 +863,13 @@ mod tests {
         };
         assert!(inst.methods.is_empty());
         assert!(matches!(&ds[1], Decl::Fn(f) if f.name == "f"));
+        let ds = decls("instance Constriction PointRequest Point\nf x = x");
+        assert_eq!(ds.len(), 2);
+        let Decl::Instance(inst) = &ds[0] else {
+            panic!("expected Instance")
+        };
+        assert_eq!(inst.targets.len(), 2);
+        assert!(inst.methods.is_empty());
         let Decl::Instance(inst) = &decls("instance Ord Shape where")[0] else {
             panic!("expected an instance");
         };
@@ -790,7 +926,7 @@ mod tests {
 
     #[test]
     fn annotation_on_type_alias_is_rejected() {
-        let src = "@doc(\"a point\")\ntype alias Point = { x : Float, y : Float }";
+        let src = "@doc(\"a point\")\ntype Point = (Float, Float)";
         let mut s = ParseState::new(src);
         assert!(s.parse_decls().is_err());
     }

@@ -4,9 +4,9 @@
 -- try: Drag the rect or its handles on the canvas.
 -- check: edit 0 width 160
 -- check: edit 0 x 20
-module Story exposing (..)
+module Story where
 
-import KnottyDrawings exposing (..)
-import Types exposing (..)
+import KnottyDrawings
+import Types
 
 program = svg 240 160 [rect 40 40 120 70 |> set_fill tomato]

@@ -4,10 +4,10 @@
 -- try: Select the group, then draw a circle. Its numbers are written in the group's own
 --   coordinates.
 -- check: create circle 0 150 100 20
-module Story exposing (..)
+module Story where
 
-import KnottyDrawings exposing (..)
-import Types exposing (..)
+import KnottyDrawings
+import Types
 
 program = svg 240 160
     [ group (editableShapes [rect 0 0 60 40 |> set_fill slate_gray] [])

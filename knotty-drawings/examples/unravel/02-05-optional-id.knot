@@ -4,9 +4,9 @@
 -- try: Give the circle an id, then clear it.
 -- check: edit 0 id "sun"
 -- check: edit 0 id null
-module Story exposing (..)
+module Story where
 
-import KnottyDrawings exposing (..)
-import Types exposing (..)
+import KnottyDrawings
+import Types
 
 program = svg 240 160 [circle 120 80 45 |> set_fill tomato |> set_optional_id Nothing]

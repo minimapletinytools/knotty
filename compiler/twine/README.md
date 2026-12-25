@@ -42,7 +42,10 @@ under partial application. Let groups are recursive. Pattern lets use one shared
 match and lazy projections, preserving whole-pattern demand when a component is
 forced. Generated nodes have synthetic origins; primary origins are unique.
 
-Instance dictionaries are lazy records. Explicit methods capture the instance
+Instance dictionaries are lazy `Dict` values keyed by method and superclass.
+A record is an ordinary constructor value with its fields in declaration order:
+Core has no record node, so construction is a constructor application and field
+access, update and record patterns are positional matches. Explicit methods capture the instance
 context; missing methods use the checked interface default applied to the same
 recursive dictionary. Superclasses and method-specific dictionary arguments use
 the checker's evidence and argument order. Integer literals pass an exact Integer
@@ -78,10 +81,11 @@ application and 11 for its fields, delegating field rendering to `showsPrec`.
 Recursive, mutually recursive, phantom and transformed type arguments are covered.
 Generated comparison code grows linearly with the constructor/field count.
 
-Structural Eq/Ord/Show factories are shared by interface and shape (tuple arity,
-record labels or unit). Each call supplies its own part dictionaries. Record
-labels are sorted; nested structures use their own formatting without extra
-parentheses. Ord factories supply Eq through their part dictionaries' superclass
+Structural Eq/Ord/Show factories are shared by interface and shape (tuple arity
+or unit). Each call supplies its own part dictionaries. Nested structures use
+their own formatting without extra parentheses. A record has no structural
+instance: its derived Show prints `Point {x = 1.0, y = 2.0}`, in parentheses at
+precedence 11. Ord factories supply Eq through their part dictionaries' superclass
 projections. Default methods still use the checked Prelude bodies.
 
 The checked AST keeps do, patterns, lists and annotations intact for Tangle.

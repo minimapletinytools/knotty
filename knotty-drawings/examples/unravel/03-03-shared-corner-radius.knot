@@ -3,9 +3,9 @@
 -- status: works
 -- try: Change rx. ry follows, because rounded_rect takes a single radius.
 -- check: edit 0 rx 24
-module Story exposing (..)
+module Story where
 
-import KnottyDrawings exposing (..)
-import Types exposing (..)
+import KnottyDrawings
+import Types
 
 program = svg 240 160 [rounded_rect 40 40 160 80 12 |> set_fill tomato]

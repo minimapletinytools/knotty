@@ -11,7 +11,7 @@ struct Fixture {
 }
 impl Fixture {
     fn new(program: &str) -> Self {
-        Self::source(format!("module Drawing exposing (..)\nimport KnottyDrawings exposing (..)\nimport Types exposing (..)\nprogram = {program}\n"))
+        Self::source(format!("module Drawing where\nimport KnottyDrawings\nimport Types\nprogram = {program}\n"))
     }
     fn source(original: String) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -185,7 +185,7 @@ fn structured_data_is_bounded_and_not_executable_source() {
 
 #[test]
 fn optional_values_constructor_changes_and_transform_centers_remain_editable() {
-    let mut f=Fixture::new("svg 100 100 [rect 1 2 3 4 |> set_fill_paint NoPaint |> set_optional_id Nothing |> add_transform (Rotate 30 (Just (10,20)))] |> set_optional_view_box (Just { minX = 0, minY = 0, width = 100, height = 100 })");
+    let mut f=Fixture::new("svg 100 100 [rect 1 2 3 4 |> set_fill_paint NoPaint |> set_optional_id Nothing |> add_transform (Rotate 30 (Just (10,20)))] |> set_optional_view_box (Just ViewBox { minX = 0, minY = 0, width = 100, height = 100 })");
     f.edit_and_undo("", "viewBox", Value::Null);
     f.edit_and_undo("", "viewBox", json!([1.0, 2.0, 150.0, 120.0]));
     f.edit_and_undo("0", "id", json!("rectangle"));
@@ -698,7 +698,7 @@ fn mapped_creation_uses_the_actual_callback_and_retains_default_branch_guards() 
     ] {
         // With no seed to fix it, the input type comes from the list's own signature.
         let mut f = Fixture::source(format!(
-            "module Drawing exposing (..)\nimport KnottyDrawings exposing (..)\nimport Types exposing (..)\ndots :: List CircleInput\ndots = []\nprogram = svg 200 200 (growMap ({callback}) dots)\n"
+            "module Drawing where\nimport KnottyDrawings\nimport Types\ndots :: List CircleInput\ndots = []\nprogram = svg 200 200 (growMap ({callback}) dots)\n"
         ));
         let req = CreateCircleRequest {
             snapshot: f.snapshot(),
@@ -798,8 +798,8 @@ fn example_fill_edit_rotates_the_shared_gradient() {
 #[test]
 fn drawing_whips_edit_the_annotated_head_and_share_undo_history() {
     let mut f = Fixture::source(
-        r#"module Drawing exposing (..)
-import KnottyDrawings as D exposing (..)
+        r#"module Drawing where
+import KnottyDrawings as D
 
 base :: Int
 base = 8
@@ -859,9 +859,8 @@ program = svg 80 80 [circle (fromIntegral decorations) 10 4]
 
 #[test]
 fn object_whips_follow_references_across_occurrences_and_revisions() {
-    let mut f = Fixture::source(
-        r#"module Drawing exposing (..)
-import KnottyDrawings exposing (..)
+    let mut f = Fixture::source(r#"module Drawing where
+import KnottyDrawings
 
 @whip(OnNode curve (IntSlider "Count" 1 16))
 @whip(OnNode anonymous (IntSlider "Anonymous" 1 16))
@@ -909,9 +908,9 @@ program = svg 80 80 [other, group [curve, anonymous], curve]
 #[test]
 fn scale_whips_belong_to_every_node_of_a_list_and_multiply_a_float() {
     let mut f = Fixture::source(
-        r#"module Drawing exposing (..)
-import KnottyDrawings exposing (..)
-import Types exposing (..)
+        r#"module Drawing where
+import KnottyDrawings
+import Types
 @whip(OnNodes dots (ScaleHandle "Dot scale"))
 @whip(ScaleHandle "No anchor")
 scale :: Float
@@ -963,9 +962,9 @@ program = svg 200 200 ([rect 0 0 200 200] <> dots)
 #[test]
 fn whips_preview_like_any_other_edit_and_keep_one_undo_entry() {
     let mut f = Fixture::source(
-        r#"module Drawing exposing (..)
-import KnottyDrawings exposing (..)
-import Types exposing (..)
+        r#"module Drawing where
+import KnottyDrawings
+import Types
 @whip(OnNodes dots (ScaleHandle "Dot scale"))
 scale :: Float
 scale = 1.0
@@ -1082,7 +1081,7 @@ fn source_text_bursts_undo_together_and_other_edits_start_new_steps() {
 
 #[test]
 fn locate_names_the_lines_behind_each_field_without_writing() {
-    let mut f = Fixture::source("module Drawing exposing (..)\nimport KnottyDrawings exposing (..)\nimport Types exposing (..)\npageWidth :: Float\npageWidth = 210\nprogram =\n    svg 300 300\n        [ rect 4 5 pageWidth 40 |> set_fill (rgb 250 247 240)\n        ]\n".into());
+    let mut f = Fixture::source("module Drawing where\nimport KnottyDrawings\nimport Types\npageWidth :: Float\npageWidth = 210\nprogram =\n    svg 300 300\n        [ rect 4 5 pageWidth 40 |> set_fill (rgb 250 247 240)\n        ]\n".into());
     let snapshot = f.snapshot();
     let found = f.editor.locate(&mut f.drawing, &snapshot, "0");
     assert_eq!(found["ok"], true, "{found}");
@@ -1188,6 +1187,10 @@ fn unravel_stories_behave_as_their_headers_say() {
                     };
                     f.editor.create_circle(&mut f.drawing, &request, false)
                 }
+                ["delete", key] => {
+                    let request = crate::edit::DeleteRequest { snapshot: f.snapshot(), key: (*key).into() };
+                    f.editor.delete_node(&mut f.drawing, &request, false)
+                }
                 ["whip", index, key, value] => {
                     let edit = crate::whips::WhipEdit {
                         snapshot: f.snapshot(),
@@ -1233,7 +1236,7 @@ fn a_drag_on_one_axis_is_allowed_when_another_value_can_hold_the_other_axis() {
     // x and y share `centre`. Moving along x alone asks y to stay, which only
     // `drop` can arrange once `centre` has moved.
     let mut f = Fixture::source(
-        "module Story exposing (..)\nimport KnottyDrawings exposing (..)\nimport Types exposing (..)\ncentre :: Float\ncentre = 80\ndrop :: Float\ndrop = 0\nprogram = svg 240 160 [circle centre (centre + drop) 30 |> set_fill tomato]\n".into(),
+        "module Story where\nimport KnottyDrawings\nimport Types\ncentre :: Float\ncentre = 80\ndrop :: Float\ndrop = 0\nprogram = svg 240 160 [circle centre (centre + drop) 30 |> set_fill tomato]\n".into(),
     );
     let snapshot = f.snapshot();
     let probes = [
@@ -1253,4 +1256,33 @@ fn a_drag_on_one_axis_is_allowed_when_another_value_can_hold_the_other_axis() {
         assert_eq!(result["capabilities"][capability]["editable"], true, "{result}");
     }
     assert_eq!(std::fs::read_to_string(f.drawing.path()).unwrap(), f.original);
+}
+
+/// Print, for every node of a drawing, whether it can be deleted and how long
+/// the check took. `DRAWING=path` names the drawing.
+#[test]
+#[ignore]
+fn delete_check_survey() {
+    let path = std::env::var("DRAWING").unwrap();
+    let mut f = Fixture::source(std::fs::read_to_string(&path).unwrap());
+    fn keys(node: &Value, key: String, out: &mut Vec<(String, String)>) {
+        let label = format!("{} {}", node["kind"].as_str().unwrap_or("?"), node["props"]["id"].as_str().unwrap_or(""));
+        out.push((key.clone(), label));
+        for (i, child) in node["children"].as_array().into_iter().flatten().enumerate() {
+            keys(child, if key.is_empty() { i.to_string() } else { format!("{key}.{i}") }, out);
+        }
+    }
+    let mut all = Vec::new();
+    keys(&f.drawing.last_good().unwrap().scene.clone(), String::new(), &mut all);
+    let mut times = Vec::new();
+    for (key, label) in all {
+        let request = crate::edit::DeleteRequest { snapshot: f.snapshot(), key: key.clone() };
+        let started = std::time::Instant::now();
+        let result = f.editor.delete_node(&mut f.drawing, &request, true);
+        let ms = started.elapsed().as_secs_f64() * 1000.0;
+        times.push(ms);
+        println!("{key:12} {label:28} {ms:7.1} ms  {}", if result["ok"] == true { "ok".to_string() } else { result["reason"].as_str().unwrap_or("?").chars().take(90).collect() });
+    }
+    times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    println!("checks {} median {:.1} ms max {:.1} ms", times.len(), times[times.len() / 2], times[times.len() - 1]);
 }

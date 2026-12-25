@@ -149,11 +149,14 @@ impl Walker<'_> {
                 }
             }
             CExpr::App(a, b) | CExpr::BinOp(_, a, b) => vec![s.child(a), s.child(b)],
-            CExpr::Annotated(_, e) | CExpr::Negate(e) | CExpr::FieldAccess(e, _) => {
+            CExpr::Annotated(_, e)
+            | CExpr::Negate(e)
+            | CExpr::Section(_, _, e)
+            | CExpr::FieldAccess(e, _) => {
                 vec![s.child(e)]
             }
             CExpr::List(es) | CExpr::Tuple(es) => es.iter().map(|e| s.child(e)).collect(),
-            CExpr::Record(fields) => fields.iter().map(|(_, e)| s.child(e)).collect(),
+            CExpr::Record(_, fields) => fields.iter().map(|(_, e)| s.child(e)).collect(),
             CExpr::If(c, t, f) => vec![s.child(c), s.child(t), s.child(f)],
             _ => return,
         };
@@ -207,11 +210,14 @@ impl Walker<'_> {
                 }
             }
             CExpr::App(a, b) | CExpr::BinOp(_, a, b) => all(&mut [&**a, &**b].into_iter()),
-            CExpr::Annotated(_, e) | CExpr::Negate(e) | CExpr::FieldAccess(e, _) => {
+            CExpr::Annotated(_, e)
+            | CExpr::Negate(e)
+            | CExpr::Section(_, _, e)
+            | CExpr::FieldAccess(e, _) => {
                 all(&mut std::iter::once(&**e))
             }
             CExpr::List(es) | CExpr::Tuple(es) => all(&mut es.iter()),
-            CExpr::Record(fields) => all(&mut fields.iter().map(|(_, e)| e)),
+            CExpr::Record(_, fields) => all(&mut fields.iter().map(|(_, e)| e)),
             // Skip the condition: unravel follows the branch that ran and
             // asks the condition for nothing. The branch that did not run
             // still counts.

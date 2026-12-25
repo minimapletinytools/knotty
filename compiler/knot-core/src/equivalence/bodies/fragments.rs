@@ -91,7 +91,6 @@ fn width(kind: &Kind) -> usize {
         Kind::App(_, xs) | Kind::Tuple(xs) => xs.len(),
         Kind::Let(xs, _) => xs.len(),
         Kind::Case(_, xs) => xs.len(),
-        Kind::Record(xs) | Kind::RecordUpdate(_, xs) => xs.len(),
         Kind::Dict(xs) => xs.len(),
         _ => 0,
     }
@@ -156,11 +155,6 @@ fn align(
             out.children
                 .extend(xs.iter().copied().zip(ys.iter().copied()));
             true
-        }
-        (Kind::Record(xs), Kind::Record(ys)) => fields(xs, ys, &mut out.children),
-        (Kind::RecordUpdate(a, xs), Kind::RecordUpdate(b, ys)) => {
-            out.children.push((*a, *b));
-            fields(xs, ys, &mut out.children)
         }
         (Kind::Dict(xs), Kind::Dict(ys)) => fields(xs, ys, &mut out.children),
         // Only leaf kinds may use derived equality. Compound equality would

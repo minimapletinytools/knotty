@@ -11,7 +11,7 @@ fn snapshot(source: &str) -> ProjectSnapshot {
         &path,
         &[],
         &Default::default(),
-        Some(format!("{source}\ntype GuardedRequest a = GuardedRequest a (a -> Bool)\ninstance Eq a => Constriction (GuardedRequest a) a where\n  fits (GuardedRequest expected guard) actual = expected == actual && guard actual\n")),
+        Some(format!("{source}\ndata GuardedRequest a = GuardedRequest a (a -> Bool)\ninstance Eq a => Constriction (GuardedRequest a) a where\n  fits (GuardedRequest expected guard) actual = expected == actual && guard actual\n")),
         &Default::default(),
     )
     .unwrap()
@@ -48,11 +48,11 @@ fn candidate_context_reuses_exact_imports_but_rebuilds_changed_dependencies() {
     std::fs::create_dir_all(&dir).unwrap();
     let entry = dir.join("Main.knot");
     let dependency = dir.join("Other.knot");
-    let source = "module Main exposing (..)\nimport Other\ninfixl 5 (+++)\n(+++) :: Int -> Int -> Int\n(+++) a b = a - b\nvalue :: Int\nvalue = Other.number + (10 +++ 3 +++ 1)\n";
+    let source = "module Main where\nimport qualified Other\ninfixl 5 (+++)\n(+++) :: Int -> Int -> Int\n(+++) a b = a - b\nvalue :: Int\nvalue = Other.number + (10 +++ 3 +++ 1)\n";
     std::fs::write(&entry, source).unwrap();
     std::fs::write(
         &dependency,
-        "module Other exposing (number)\nnumber :: Int\nnumber = 2\nhidden :: Int\nhidden = 41\n",
+        "module Other (number) where\nnumber :: Int\nnumber = 2\nhidden :: Int\nhidden = 41\n",
     )
     .unwrap();
     let load = |previous| {
@@ -104,7 +104,7 @@ fn candidate_context_reuses_exact_imports_but_rebuilds_changed_dependencies() {
     // when its exported type is unchanged.
     std::fs::write(
         &dependency,
-        "module Other exposing (number)\nnumber :: Int\nnumber = 20\nhidden :: Int\nhidden = 99\n",
+        "module Other (number) where\nnumber :: Int\nnumber = 20\nhidden :: Int\nhidden = 99\n",
     )
     .unwrap();
     let changed = load(Some(&candidate));
@@ -138,7 +138,7 @@ fn validate_keep(probes: &mut Probes, request: &TypedValue) -> Result<(), EditEr
 
 #[test]
 fn validation_witnesses_follow_dependencies_and_exact_request_handles() {
-    let source = "module Main exposing (..)\nkeep :: Int\nkeep = 5\nother :: Int\nother = 0\n";
+    let source = "module Main where\nkeep :: Int\nkeep = 5\nother :: Int\nother = 0\n";
     let (original, library, mut probes) = setup(source);
     let (request, _) = probes.evaluate_lazy("Just Main.keep", None).unwrap();
     validate_keep(&mut probes, &request).unwrap();
@@ -176,7 +176,7 @@ fn validation_witnesses_follow_dependencies_and_exact_request_handles() {
 
 #[test]
 fn validation_cache_retains_distinct_argument_sets_for_the_same_checked_code() {
-    let (_, _, mut probes) = setup("module Main exposing (..)\nkeep :: Int\nkeep = 5\n");
+    let (_, _, mut probes) = setup("module Main where\nkeep :: Int\nkeep = 5\n");
     let (first, _) = probes.evaluate_lazy("Just Main.keep", None).unwrap();
     let (second, _) = probes.evaluate_lazy("Just (Main.keep + 0)", None).unwrap();
     assert!(!first.same_thunk(&second));
@@ -188,7 +188,7 @@ fn validation_cache_retains_distinct_argument_sets_for_the_same_checked_code() {
 
 #[test]
 fn validation_proofs_include_branches_and_selected_dictionaries() {
-    let source = "module Main exposing (..)\nswitch = True\nkeep :: Int\nkeep = if switch then 5 else other\nother :: Int\nother = 6\n";
+    let source = "module Main where\nswitch = True\nkeep :: Int\nkeep = if switch then 5 else other\nother :: Int\nother = 6\n";
     let (original, library, mut probes) = setup(source);
     let (request, _) = probes.evaluate_lazy("Just Main.keep", None).unwrap();
     validate_keep(&mut probes, &request).unwrap();
@@ -211,7 +211,7 @@ fn validation_proofs_include_branches_and_selected_dictionaries() {
         Err(EditError::ValidationFailed)
     ));
 
-    let source = "module Main exposing (..)\ntype Token = Token Int\ninstance Eq Token where\n  (==) _ _ = True\nkeep = Token 5\n";
+    let source = "module Main where\ndata Token = Token Int\ninstance Eq Token where\n  (==) _ _ = True\nkeep = Token 5\n";
     let (original, library, mut probes) = setup(source);
     let (request, _) = probes.evaluate_lazy("Just (Main.Token 5)", None).unwrap();
     validate_keep(&mut probes, &request).unwrap();
@@ -228,7 +228,7 @@ fn validation_proofs_include_branches_and_selected_dictionaries() {
 
 #[test]
 fn validation_witnesses_preserve_old_request_captures_and_fall_back_on_proof_limits() {
-    let source = "module Main exposing (..)\nkeep :: Int\nkeep = 5\nlimit :: Int\nlimit = 5\n";
+    let source = "module Main where\nkeep :: Int\nkeep = 5\nlimit :: Int\nlimit = 5\n";
     let (original, library, mut probes) = setup(source);
     let (request, _) = probes
         .evaluate_lazy(
@@ -268,7 +268,7 @@ fn validation_witnesses_preserve_old_request_captures_and_fall_back_on_proof_lim
 
 #[test]
 fn call_plans_keep_concrete_types_revision_identity_and_query_limits() {
-    let source = "module Main exposing (..)\ntype Token = Token Int\ntoken = Token 1\npoly :: Num a => a\npoly = 1\nidentity :: a -> a\nidentity x = x\n";
+    let source = "module Main where\ndata Token = Token Int\ntoken = Token 1\npoly :: Num a => a\npoly = 1\nidentity :: a -> a\nidentity x = x\n";
     let (original, library, mut probes) = setup(source);
     let global = |name: &str| GlobalName {
         module: vec!["Main".into()],
@@ -302,7 +302,7 @@ fn call_plans_keep_concrete_types_revision_identity_and_query_limits() {
     );
     // `keeps_interface` refuses a candidate that differs outside a
     // definition, here by a comment.
-    let changed = snapshot(&source.replace("type Token", "-- a token\ntype Token"));
+    let changed = snapshot(&source.replace("data Token", "-- a token\ndata Token"));
     probes
         .install_candidate(&original, &changed, &library)
         .unwrap();
@@ -320,7 +320,7 @@ fn call_plans_keep_concrete_types_revision_identity_and_query_limits() {
 
 #[test]
 fn metadata_reuses_argument_types_without_reusing_argument_names_or_user_syntax() {
-    let (_, _, mut probes) = setup("module Main exposing (..)\nprogram = 1\n");
+    let (_, _, mut probes) = setup("module Main where\nprogram = 1\n");
     let int = Ty::Named("Int".into(), vec![]);
     let (one, _) = probes.evaluate_lazy("1", Some(&int)).unwrap();
     let (two, _) = probes.evaluate_lazy("2", Some(&int)).unwrap();
@@ -351,7 +351,7 @@ fn metadata_reuses_argument_types_without_reusing_argument_names_or_user_syntax(
 
 #[test]
 fn prepared_calls_share_code_not_requests_or_captured_environments() {
-    let source = "module Main exposing (..)\nlimit :: Int\nlimit = 1\n";
+    let source = "module Main where\nlimit :: Int\nlimit = 1\n";
     let (_, _, mut probes) = setup(source);
     let int = Ty::Named("Int".into(), vec![]);
     let bool_ = Ty::Named("Bool".into(), vec![]);
@@ -420,7 +420,7 @@ fn prepared_calls_share_code_not_requests_or_captured_environments() {
 
 #[test]
 fn prepared_validator_refreshes_candidate_dictionaries_but_preserves_old_requests() {
-    let source = "module Main exposing (..)\ntype Token = Token Int\ninstance Eq Token where\n  (==) _ _ = True\nlimit :: Int\nlimit = 1\n";
+    let source = "module Main where\ndata Token = Token Int\ninstance Eq Token where\n  (==) _ _ = True\nlimit :: Int\nlimit = 1\n";
     let (original, library, mut probes) = setup(source);
     let bool_ = Ty::Named("Bool".into(), vec![]);
     let (request, _) = probes.evaluate_lazy("Just (Main.Token 1)", None).unwrap();
@@ -465,7 +465,7 @@ fn prepared_validator_refreshes_candidate_dictionaries_but_preserves_old_request
 }
 #[test]
 fn revisions_preserve_lazy_closures_dictionaries_and_cumulative_usage() {
-    let source = "module Main exposing (..)\ntype Token = Token Int\ninstance Eq Token where\n  (==) _ _ = True\nnumber :: Int\nnumber = 1\n";
+    let source = "module Main where\ndata Token = Token Int\ninstance Eq Token where\n  (==) _ _ = True\nnumber :: Int\nnumber = 1\n";
     let (original, library, mut probes) = setup(source);
     let expression = r"\() -> (Main.number, Main.Token 1 == Main.Token 1)";
     let (old, _) = probes.evaluate_lazy(expression, None).unwrap();
@@ -521,7 +521,7 @@ fn revisions_preserve_lazy_closures_dictionaries_and_cumulative_usage() {
 }
 #[test]
 fn failed_revision_limits_cancellation_and_abi_changes_leave_live_values_intact() {
-    let source = "module Main exposing (..)\nnumber :: Int\nnumber = 1\n";
+    let source = "module Main where\nnumber :: Int\nnumber = 1\n";
     let (original, library, mut probes) = setup(source);
     let (old, _) = probes.evaluate_lazy(r"\() -> Main.number", None).unwrap();
     let next = snapshot(&source.replace("number = 1", "number = 2"));
@@ -584,7 +584,7 @@ fn failed_revision_limits_cancellation_and_abi_changes_leave_live_values_intact(
 
 #[test]
 fn an_oversized_helper_keeps_the_checked_route_prefix() {
-    let (_, _, mut cold) = setup("module Main exposing (..)\nprogram = 1\n");
+    let (_, _, mut cold) = setup("module Main where\nprogram = 1\n");
     let context = cold.context.clone();
     let int = Ty::Named("Int".into(), vec![]);
     cold.enable_route().unwrap();
@@ -629,7 +629,7 @@ fn a_candidate_of_a_snapshot_with_an_entry_suffix_shares_its_checked_queries() {
         )
         .unwrap()
     };
-    let source = "module Main exposing (..)\nwidth :: Int\nwidth = 1\n";
+    let source = "module Main where\nwidth :: Int\nwidth = 1\n";
     let suffix = "\nhost_width :: Int\nhost_width = width\n";
     let library = crate::libraries::Libraries::load(None).unwrap().0.core;
     let original = ProbeContext::new(&load(source, suffix), &library).unwrap();

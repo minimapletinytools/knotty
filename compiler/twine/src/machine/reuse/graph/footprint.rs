@@ -273,7 +273,7 @@ mod tests {
         }
     }
     fn session() -> Session {
-        let ast = knot_syntax::parse("module Test exposing (..)\nmake :: Int -> Int -> Int -> Int\nmake ignored kept later = kept\nbox = make (error \"unused\") 7\nones :: List Int\nones = 1 : ones\npair = (box, ones)\nanswer = box 3\nfailure :: Int\nfailure = error \"kept error\"\n").unwrap();
+        let ast = knot_syntax::parse("module Test where\nmake :: Int -> Int -> Int -> Int\nmake ignored kept later = kept\nbox = make (error \"unused\") 7\nones :: List Int\nones = 1 : ones\npair = (box, ones)\nanswer = box 3\nfailure :: Int\nfailure = error \"kept error\"\n").unwrap();
         let canonical = knot_canonical::canonicalize_module(&ast, None).unwrap();
         let program = knot_core::lower(&[
             knot_checker::check::check_library_program("Prelude").unwrap(),

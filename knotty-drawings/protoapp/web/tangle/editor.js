@@ -331,7 +331,7 @@ function bobbin(input, local, inArm = false) {
     }
     return [...items, tail];
   }
-  // `pattern as name` tacks a small bobbin for the name beneath the pattern it
+  // `name@pattern` tacks a small bobbin for the name beneath the pattern it
   // names, joined by an `as` dot. The name is the whole value, so it has one
   // round eyelet and nothing to break down.
   function named(shape, box) {
@@ -1097,7 +1097,9 @@ function makeExpression(expr, canvas, sources, forwarded = []) {
       const unused = endpoint(base.labels?.[args.length + i] || '', 'left');
       unused.mark.classList.add('open-input');
       describe(unused.mark, { ty, label: 'Unconnected input' });
-      rail.append(unused.row);
+      // `(op e)` leaves out the operator's first operand.
+      if (i === 0 && base.kind === 'section-right') rail.prepend(unused.row);
+      else rail.append(unused.row);
     }
     item.out = functionOutput();
     knot.append(item.out);

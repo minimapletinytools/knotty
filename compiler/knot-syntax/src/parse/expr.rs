@@ -16,7 +16,7 @@
 //! *previous* one, since it sits at the block's reference column rather than
 //! strictly past it.
 
-use crate::ast::expr::{DoStmt, Expr};
+use crate::ast::expr::{DoStmt, Expr, SectionSide};
 use crate::ast::pattern::Pattern;
 use crate::ast::Name;
 use crate::error::{ErrorKind, ParseError};
@@ -80,6 +80,11 @@ impl<'a> ParseState<'a> {
                 break;
             };
             self.skip_trivia()?;
+            // `(a + b *)`: the operator belongs to the enclosing section.
+            if self.peek() == Some(b')') {
+                *self = checkpoint;
+                break;
+            }
             // As in Haskell, the last operand may be a lambda or a
             // block-forming expression (`xs |> \x -> ...`); it extends as
             // far right as it can, so it ends the chain.
@@ -159,6 +164,9 @@ impl<'a> ParseState<'a> {
         if symbol == "-" && self.classify_minus() != MinusKind::Subtraction {
             return Ok(None);
         }
+        if symbol == "." && self.touches_previous_token() {
+            self.reject_tight_dot()?;
+        }
         for _ in 0..symbol.len() {
             self.bump();
         }
@@ -168,11 +176,40 @@ impl<'a> ParseState<'a> {
         )))
     }
 
+    /// Fails if the `.` at the cursor has no space after it. Call this where
+    /// there is no space before the `.` either, and the name grammar did not
+    /// read it as a field access or a qualified name. A `.` right before `)`
+    /// is the operator of a section.
+    fn reject_tight_dot(&self) -> Result<(), ParseError> {
+        match self.peek_at(1) {
+            None | Some(b')') => Ok(()),
+            Some(b) if b.is_ascii_whitespace() => Ok(()),
+            Some(_) => Err(ParseError::new(
+                ErrorKind::Custom(
+                    "a `.` without spaces is field access or a qualified name; write \
+                     composition as `f . g`, and an accessor function as `\\r -> r.field`"
+                        .to_string(),
+                ),
+                Span::new(self.pos.offset, self.pos.offset + 1),
+            )
+            .fatal()),
+        }
+    }
+
     /// Classifies a `-` at the current position by its surrounding whitespace,
     /// per spec §7.5. Must be called with the cursor positioned exactly at the
     /// `-` (after `skip_trivia`, never before).
     fn classify_minus(&self) -> MinusKind {
         debug_assert_eq!(self.peek(), Some(b'-'));
+        // `(2 -)` is a section, and `(- 2)` is a negative number.
+        let mut after = 1;
+        while self.peek_at(after) == Some(b' ') {
+            after += 1;
+        }
+        let opens_group = self.pos.offset > 0 && self.src[self.pos.offset as usize - 1] == b'(';
+        if self.peek_at(after) == Some(b')') || opens_group {
+            return MinusKind::Subtraction;
+        }
         let space_before = self.pos.offset > 0
             && matches!(
                 self.src[self.pos.offset as usize - 1],
@@ -232,11 +269,12 @@ impl<'a> ParseState<'a> {
         Ok(result)
     }
 
-    /// An atom, plus any immediately-following (no whitespace) `.field` chain —
-    /// field access binds tighter than application. A qualified name like
-    /// `List.map` is already fully consumed by the identifier lexer itself before
-    /// this ever runs; this only handles chains on top of a *value*, e.g.
-    /// `point.x.y` or `(getPoint x).x`.
+    /// An atom, plus any immediately-following (no whitespace) `.field` chain
+    /// and any `{ field = value }` braces — both bind tighter than application.
+    /// A qualified name like `List.map` is already fully consumed by the
+    /// identifier lexer itself before this ever runs; this only handles chains
+    /// on top of a *value*, e.g. `point.x.y` or `(getPoint x).x`. Braces after
+    /// a constructor build its record; after anything else they update one.
     ///
     /// Also where prefix `@annotation`s attach (spec §13.3): a leading `@`
     /// here binds only to the single atom this call recurses into next
@@ -280,11 +318,89 @@ impl<'a> ParseState<'a> {
                 let field = self.lower_ident()?.node;
                 let span = Span::new(current.span.start, self.pos.offset);
                 current = Spanned::new(span, Expr::FieldAccess(Box::new(current), field));
-            } else {
+                continue;
+            }
+            let checkpoint = self.clone();
+            self.skip_trivia()?;
+            if self.peek() != Some(b'{') || !self.continues_layout() {
+                *self = checkpoint;
                 break;
             }
+            current = self.expr_record_braces(current)?;
         }
         Ok(current)
+    }
+
+    /// The braces of `Ctor { field = value, ... }` (construction, including
+    /// `Ctor {}`) or `base { path = value, ... }` (update), with the cursor on
+    /// the `{`.
+    fn expr_record_braces(&mut self, head: Spanned<Expr>) -> Result<Spanned<Expr>, ParseError> {
+        let open = self.pos.offset;
+        self.bump(); // '{'
+        self.skip_trivia()?;
+        if let Expr::Ctor(name) = &head.node {
+            let fields = if self.peek() == Some(b'}') {
+                Vec::new()
+            } else {
+                self.expr_record_field_list()?
+            };
+            self.expect_byte(b'}')?;
+            let span = Span::new(head.span.start, self.pos.offset);
+            let ctor = Spanned::new(head.span, name.clone());
+            return Ok(Spanned::new(span, Expr::Record(ctor, fields)));
+        }
+        if self.peek() == Some(b'}') {
+            return Err(ParseError::new(
+                ErrorKind::Custom("a record update needs at least one field".to_string()),
+                Span::new(open, self.pos.offset + 1),
+            )
+            .fatal());
+        }
+        let mut fields = vec![self.expr_update_field()?];
+        self.skip_trivia()?;
+        while self.peek() == Some(b',') {
+            self.bump();
+            self.skip_trivia()?;
+            fields.push(self.expr_update_field()?);
+            self.skip_trivia()?;
+        }
+        self.expect_byte(b'}')?;
+        let span = Span::new(head.span.start, self.pos.offset);
+        Ok(Spanned::new(span, Expr::RecordUpdate(Box::new(head), fields)))
+    }
+
+    /// `x = value` or the nested `a.b = value`.
+    fn expr_update_field(
+        &mut self,
+    ) -> Result<(Spanned<Vec<String>>, Spanned<Expr>), ParseError> {
+        let first = self.lower_ident()?;
+        let mut path = vec![first.node];
+        while self.peek() == Some(b'.') && self.value_ident_at(1) {
+            self.bump();
+            path.push(self.lower_ident()?.node);
+        }
+        let path = Spanned::new(Span::new(first.span.start, self.pos.offset), path);
+        self.skip_trivia()?;
+        if self.peek() == Some(b'|') {
+            return Err(self.old_record_syntax(first.span.start));
+        }
+        self.expect_byte(b'=')?;
+        self.skip_trivia()?;
+        let value = self.expr()?;
+        Ok((path, value))
+    }
+
+    /// The error for braces that are not attached to a constructor or a value.
+    fn old_record_syntax(&self, start: u32) -> ParseError {
+        ParseError::new(
+            ErrorKind::Custom(
+                "records are built with their constructor and updated without `|`: \
+                 write `Point { x = 1 }` or `record { x = 1 }`"
+                    .to_string(),
+            ),
+            Span::new(start, self.pos.offset),
+        )
+        .fatal()
     }
 
     fn expr_atom_base(&mut self) -> Result<Spanned<Expr>, ParseError> {
@@ -307,7 +423,7 @@ impl<'a> ParseState<'a> {
             }
             Some(b'(') => self.expr_paren_tuple_or_unit(),
             Some(b'[') => self.expr_list(),
-            Some(b'{') => self.expr_record_or_update(),
+            Some(b'{') => Err(self.old_record_syntax(start.offset)),
             Some(b'"') => {
                 let lit = self.string_literal()?;
                 Ok(Spanned::new(lit.span, Expr::StringLit(lit.node)))
@@ -382,6 +498,13 @@ impl<'a> ParseState<'a> {
         }
         let first = self.expr()?;
         self.skip_trivia()?;
+        if let Some(op) = self.section_operator(&first)? {
+            self.expect_byte(b')')?;
+            return Ok(Spanned::new(
+                Span::new(start.offset, self.pos.offset),
+                Expr::Section(SectionSide::Left, op, Box::new(first)),
+            ));
+        }
         if self.peek() == Some(b',') {
             let mut elements = vec![first];
             while self.peek() == Some(b',') {
@@ -406,52 +529,101 @@ impl<'a> ParseState<'a> {
         }
     }
 
-    /// A bare operator section (`(+)`, `(:)`, `(+++)`): a first-class
-    /// reference to that operator's own function -- `Expr::OpRef`, not a
-    /// synthesized lambda (spec §7.6: this does not desugar). Elm-style
-    /// only -- no Haskell partial sections (`(+ 1)`/`(1 +)`), by spec
-    /// decision. Must be called with the cursor immediately after `(`
-    /// (trivia already skipped, already confirmed not to be `)`) -- returns
-    /// `Ok(None)` with the cursor untouched if no operator symbol follows,
-    /// so the caller parses an ordinary parenthesized expression.
+    /// The operator of a left section, `+` in `(a +)`: an infix operator with
+    /// only `)` after it. Consumes nothing if there is none.
     ///
-    /// A bare `(-)` is the subtraction function, matching Haskell. A `-`
-    /// followed by anything else (`(-40.0)`, `(-x)`) isn't a failed section:
-    /// it falls through to the ordinary expression path, which reads it as
-    /// negation.
+    /// A lambda, `if`, `let`, `case` or `do` extends as far right as it can, so
+    /// one that ends `operand` would have to own the operator. Reject that, as
+    /// Haskell does: `(\x -> x +)` needs parentheses around the lambda.
+    fn section_operator(
+        &mut self,
+        operand: &Spanned<Expr>,
+    ) -> Result<Option<Spanned<Name>>, ParseError> {
+        let checkpoint = self.clone();
+        let op = self.infix_operator()?;
+        self.skip_trivia()?;
+        let Some(op) = op.filter(|_| self.peek() == Some(b')')) else {
+            *self = checkpoint;
+            return Ok(None);
+        };
+        if self.ends_with_block_expr(operand) {
+            return Err(ParseError::new(
+                ErrorKind::Expected("an operand after the operator"),
+                Span::new(op.span.end, op.span.end),
+            )
+            .fatal());
+        }
+        Ok(Some(op))
+    }
+
+    fn ends_with_block_expr(&self, expr: &Spanned<Expr>) -> bool {
+        match &expr.node {
+            Expr::Lambda(..) | Expr::If(..) | Expr::Let(..) | Expr::Case(..) | Expr::Do(..) => {
+                self.src[expr.span.start as usize] != b'('
+            }
+            _ => expr
+                .open_chain()
+                .and_then(|(_, rest)| rest.last())
+                .is_some_and(|(_, last)| self.ends_with_block_expr(last)),
+        }
+    }
+
+    /// `(+)`, a reference to the operator's function (`Expr::OpRef`), or a right
+    /// section `(+ 2)` / `` (`div` 2) `` (`Expr::Section`). Call it with the
+    /// cursor on the first token after `(`. Returns `Ok(None)` and consumes
+    /// nothing if that token is not an operator.
+    ///
+    /// `(-)` is the subtraction function, but a `-` with anything after it is
+    /// negation: `(-x)` and `(- 2)` are left to the ordinary expression path.
     fn try_operator_section(
         &mut self,
         start: crate::span::Cursor,
     ) -> Result<Option<Spanned<Expr>>, ParseError> {
         let checkpoint = self.clone();
-        let Some(symbol) = self.peek_operator_symbol() else {
+        let backticked = self.peek() == Some(b'`');
+        let op = if backticked {
+            self.infix_operator()?
+        } else {
+            let op_start = self.pos.offset;
+            self.peek_operator_symbol().map(|symbol| {
+                for _ in 0..symbol.len() {
+                    self.bump();
+                }
+                Spanned::new(Span::new(op_start, self.pos.offset), symbol.to_string())
+            })
+        };
+        let Some(op) = op else {
             return Ok(None);
         };
-        let op_start = self.pos;
-        for _ in 0..symbol.len() {
-            self.bump();
-        }
-        let op_end = self.pos;
         self.skip_trivia()?;
-        if self.peek() != Some(b')') {
-            if symbol == "-" {
-                *self = checkpoint;
-                return Ok(None);
+        if self.peek() == Some(b')') {
+            if backticked {
+                return Err(ParseError::new(
+                    ErrorKind::Custom(format!(
+                        "a section needs an operand; the function itself is just `{}`",
+                        op.node
+                    )),
+                    op.span,
+                )
+                .fatal());
             }
-            return Err(ParseError::new(
-                ErrorKind::Custom(
-                    "operator sections only support the bare form `(op)` -- partial \
-                     application like `(+ 1)` isn't supported; write a lambda instead, \
-                     e.g. `(\\x -> x + 1)`"
-                        .to_string(),
-                ),
-                Span::new(op_start.offset, op_end.offset),
-            )
-            .fatal());
+            self.bump(); // ')'
+            let span = Span::new(start.offset, self.pos.offset);
+            return Ok(Some(Spanned::new(span, Expr::OpRef(op.node))));
         }
-        self.bump(); // ')'
-        let span = Span::new(start.offset, self.pos.offset);
-        Ok(Some(Spanned::new(span, Expr::OpRef(symbol.to_string()))))
+        if op.node == "-" {
+            *self = checkpoint;
+            return Ok(None);
+        }
+        if op.node == "." && self.pos.offset == op.span.end {
+            checkpoint.reject_tight_dot()?;
+        }
+        let operand = self.expr()?;
+        self.expect_byte(b')')?;
+        Ok(Some(Spanned::new(
+            Span::new(start.offset, self.pos.offset),
+            Expr::Section(SectionSide::Right, op, Box::new(operand)),
+        )))
     }
 
     fn expr_list(&mut self) -> Result<Spanned<Expr>, ParseError> {
@@ -480,63 +652,8 @@ impl<'a> ParseState<'a> {
         ))
     }
 
-    /// `{ field = expr, ... }` (construction, including `{}`) or
-    /// `{ base | field = expr, ... }` (update). Both start with `{`; disambiguated
-    /// by one identifier of lookahead then a peek for `=` vs `|`. An update's base
-    /// must be a plain lowercase variable reference, matching Elm's own
-    /// restriction (not an arbitrary expression).
-    fn expr_record_or_update(&mut self) -> Result<Spanned<Expr>, ParseError> {
-        let start = self.pos;
-        self.bump(); // '{'
-        self.skip_trivia()?;
-        if self.peek() == Some(b'}') {
-            self.bump();
-            return Ok(Spanned::new(
-                Span::new(start.offset, self.pos.offset),
-                Expr::Record(Vec::new()),
-            ));
-        }
-        let first_name = self.lower_ident()?;
-        self.skip_trivia()?;
-        match self.peek() {
-            Some(b'|') => {
-                self.bump();
-                self.skip_trivia()?;
-                let base = Spanned::new(first_name.span, Expr::Var(first_name.node));
-                let fields = self.expr_record_field_list()?;
-                self.expect_byte(b'}')?;
-                let span = Span::new(start.offset, self.pos.offset);
-                Ok(Spanned::new(
-                    span,
-                    Expr::RecordUpdate(Box::new(base), fields),
-                ))
-            }
-            Some(b'=') => {
-                self.bump();
-                self.skip_trivia()?;
-                let value = self.expr()?;
-                self.skip_trivia()?;
-                let mut fields = vec![(first_name.node, value)];
-                while self.peek() == Some(b',') {
-                    self.bump();
-                    self.skip_trivia()?;
-                    fields.push(self.expr_record_field()?);
-                    self.skip_trivia()?;
-                }
-                self.expect_byte(b'}')?;
-                let span = Span::new(start.offset, self.pos.offset);
-                Ok(Spanned::new(span, Expr::Record(fields)))
-            }
-            _ => Err(ParseError::new(
-                ErrorKind::Expected("`=` or `|`"),
-                Span::new(self.pos.offset, self.pos.offset),
-            )),
-        }
-    }
-
-    /// `pub(crate)`: M6's `@{ key = value, ... }` annotation block is
-    /// identical grammar to a record's field list, so `annotation.rs` reuses
-    /// this directly rather than duplicating it.
+    /// `field = expr, ...`: the entries of record construction and of an
+    /// `@{ key = value, ... }` annotation block.
     pub(crate) fn expr_record_field_list(
         &mut self,
     ) -> Result<Vec<(String, Spanned<Expr>)>, ParseError> {
@@ -642,6 +759,9 @@ impl<'a> ParseState<'a> {
         self.skip_trivia()?;
         let pat = self.pattern()?;
         self.skip_trivia()?;
+        if !matches!(pat.node, Pattern::Var(_)) {
+            self.reject_as_keyword()?;
+        }
 
         let mut params = Vec::new();
         if matches!(pat.node, Pattern::Var(_)) {
@@ -718,6 +838,7 @@ impl<'a> ParseState<'a> {
     ) -> Result<(Spanned<crate::ast::pattern::Pattern>, Spanned<Expr>), ParseError> {
         let pat = self.pattern()?;
         self.skip_trivia()?;
+        self.reject_as_keyword()?;
         self.expect_arrow()?;
         self.skip_trivia()?;
         let body = self.expr()?;
@@ -869,8 +990,7 @@ mod tests {
             Err(e) => e,
             Ok(v) if !s.is_eof() => {
                 // Treat "parsed something but left input over" as a failure too,
-                // for the fixtures where that's how invalidity actually shows up
-                // (e.g. `.`/`$` aren't recognized tokens at all).
+                // for the fixtures where that's how invalidity actually shows up.
                 ParseError::new(ErrorKind::Custom("leftover input".to_string()), v.span)
             }
             Ok(v) => panic!("expected a parse failure, got {v:?}"),
@@ -883,6 +1003,16 @@ mod tests {
             Expr::OpChain(_, rest) => rest.iter().map(|(op, _)| op.node.clone()).collect(),
             other => panic!("expected an OpChain, got {other:?}"),
         }
+    }
+
+    /// The expression's debug text without spans, to compare groupings.
+    fn shape(e: &Expr) -> String {
+        let text = format!("{e:?}");
+        let mut parts = text.split("span: Span { ");
+        let first = parts.next().unwrap_or_default().to_string();
+        parts.fold(first, |shape, part| {
+            shape + part.split_once("}, ").map_or(part, |(_, rest)| rest)
+        })
     }
 
     fn chain1(l: Spanned<Expr>, op: Spanned<String>, r: Spanned<Expr>) -> Expr {
@@ -1087,12 +1217,11 @@ mod tests {
     }
 
     #[test]
-    fn bare_operator_section_is_an_opref_not_a_lambda() {
-        // "(+)" -- Elm-style bare section only, no Haskell partial sections.
-        // Does not desugar (spec §7.6): it's a first-class reference to the
-        // operator's own function, the same "regular function call"
-        // representation any other name would have, not a synthesized lambda.
+    fn a_bare_operator_in_parens_is_an_opref() {
         assert_eq!(ex("(+)"), Expr::OpRef("+".to_string()));
+        assert_eq!(ex("(.)"), Expr::OpRef(".".to_string()));
+        assert_eq!(ex("($)"), Expr::OpRef("$".to_string()));
+        assert_eq!(ex("( + )"), Expr::OpRef("+".to_string()));
     }
 
     #[test]
@@ -1125,14 +1254,78 @@ mod tests {
         assert_eq!(arg.node, Expr::Var("xs".to_string()));
     }
 
+    fn section(src: &str) -> (SectionSide, String, Expr) {
+        let Expr::Section(side, op, operand) = ex(src) else {
+            panic!("expected a Section for {src}")
+        };
+        (side, op.node, operand.node)
+    }
+
     #[test]
-    fn partial_section_is_a_fatal_parse_error_not_silently_dropped() {
-        // "(+ 1)" -- Knot deliberately doesn't support Haskell-style partial
-        // sections; this must hard-fail with a helpful message, not silently
-        // parse as something else or leave confusing leftover input.
-        let mut s = ParseState::new("(+ 1)");
-        let e = s.expr().unwrap_err();
-        assert!(e.fatal);
+    fn sections_keep_their_side_operator_and_operand() {
+        let two = Expr::IntLit(2.into());
+        for (src, side, op) in [
+            ("(+ 2)", SectionSide::Right, "+"),
+            ("(+2)", SectionSide::Right, "+"),
+            ("(2 +)", SectionSide::Left, "+"),
+            ("(2+)", SectionSide::Left, "+"),
+            ("(2 -)", SectionSide::Left, "-"),
+            ("(2-)", SectionSide::Left, "-"),
+            ("(2- )", SectionSide::Left, "-"),
+            ("(`div` 2)", SectionSide::Right, "div"),
+            ("(2 `div`)", SectionSide::Left, "div"),
+            ("(`Map.member` 2)", SectionSide::Right, "Map.member"),
+            ("(. 2)", SectionSide::Right, "."),
+            ("(2 .)", SectionSide::Left, "."),
+            ("($ 2)", SectionSide::Right, "$"),
+            ("(: 2)", SectionSide::Right, ":"),
+        ] {
+            assert_eq!(section(src), (side, op.to_string(), two.clone()), "{src}");
+        }
+        assert_eq!(section("(f.)").2, Expr::Var("f".to_string()));
+    }
+
+    #[test]
+    fn a_section_operand_may_be_a_chain_or_end_in_a_lambda() {
+        let (_, op, operand) = section("(a * b +)");
+        assert_eq!(op, "+");
+        assert_eq!(chain_ops(&operand), ["*"]);
+        let (_, _, operand) = section("(+ a * b)");
+        assert_eq!(chain_ops(&operand), ["*"]);
+        assert!(matches!(section("(>>= \\x -> f x)").2, Expr::Lambda(..)));
+        assert!(matches!(section("((\\x -> x) .)").2, Expr::Lambda(..)));
+        assert!(err("(\\x -> x +)").fatal);
+        assert!(err("(a + \\x -> x +)").fatal);
+    }
+
+    #[test]
+    fn parentheses_close_a_chain() {
+        let chain = |src: &str| {
+            let mut state = ParseState::new(src);
+            state.expr().unwrap().open_chain().is_some()
+        };
+        assert!(chain("a + b"));
+        assert!(chain("(a) + b"));
+        assert!(!chain("(a + b)"));
+        assert!(!chain("((a) + b)"));
+    }
+
+    #[test]
+    fn malformed_sections_are_rejected() {
+        for src in ["(+ 2, 3)", "(+ 2 +)", "(`div`)", "(+", "[2 +]"] {
+            err(src);
+        }
+    }
+
+    #[test]
+    fn minus_with_an_operand_is_negation_not_a_section() {
+        for src in ["(- 2)", "(-2)", "( - 2)", "( -2)"] {
+            let Expr::Negate(inner) = ex(src) else {
+                panic!("expected Negate for {src}")
+            };
+            assert_eq!(inner.node, Expr::IntLit(2.into()));
+        }
+        assert_eq!(chain_ops(&ex("(- x + 1)")), ["+"]);
     }
 
     #[test]
@@ -1274,21 +1467,73 @@ mod tests {
     }
 
     #[test]
-    fn dot_composition_is_gone() {
-        // "f . g" -- `.` is never a recognized standalone token, so this leaves
-        // " . g" unconsumed after parsing just `f`.
-        let mut s = ParseState::new("f . g");
-        let result = s.expr().unwrap();
-        assert_eq!(result.node, Expr::Var("f".to_string()));
-        assert!(!s.is_eof());
+    fn a_dot_with_a_space_beside_it_is_composition() {
+        for src in ["f . g", "f .g", "f. g", "f\n  . g"] {
+            assert_eq!(chain_ops(&ex(src)), ["."], "{src}");
+        }
+        assert_eq!(chain_ops(&ex("r.f . Map.lookup k . M.g")), [".", "."]);
     }
 
     #[test]
-    fn dollar_is_not_supported() {
-        let mut s = ParseState::new("f $ y");
-        let result = s.expr().unwrap();
-        assert_eq!(result.node, Expr::Var("f".to_string()));
-        assert!(!s.is_eof());
+    fn a_dot_without_spaces_is_not_an_operator() {
+        assert!(matches!(ex("f.g"), Expr::FieldAccess(..)));
+        assert!(matches!(ex("(f x).g"), Expr::FieldAccess(..)));
+        assert_eq!(ex("Map.lookup"), Expr::Var("Map.lookup".to_string()));
+        for src in ["f.(g)", "f.Just", "(.g)", "(.g x)"] {
+            assert!(err(src).fatal, "{src}");
+        }
+    }
+
+    #[test]
+    fn field_access_and_updates_bind_tighter_than_dot_and_dollar() {
+        for (src, grouped, operator) in [
+            ("f . g $ p.x.y", "f . g $ (p.x.y)", "$"),
+            ("(f . g) p.x", "(f . g) (p.x)", ""),
+            ("f $ r { x = 1 }", "f $ (r { x = 1 })", "$"),
+            ("f $ r { a.b = v.c }", "f $ (r { a.b = (v.c) })", "$"),
+            ("f . g $ P { x = h . k }", "f . g $ (P { x = (h . k) })", "$"),
+        ] {
+            let parsed = ex(src);
+            assert_eq!(shape(&parsed), shape(&ex(grouped)), "{src}");
+            match parsed {
+                Expr::OpChain(..) => {
+                    assert_eq!(*chain_ops(&ex(src)).last().unwrap(), operator, "{src}")
+                }
+                _ => assert_eq!(operator, "", "{src}"),
+            }
+        }
+    }
+
+    #[test]
+    fn dollar_takes_a_trailing_lambda_or_block() {
+        let Expr::OpChain(_, rest) = ex("forEach xs $ \\x -> print x") else {
+            panic!("expected OpChain")
+        };
+        assert!(matches!(rest[0].1.node, Expr::Lambda(_, _)));
+        assert_eq!(chain_ops(&ex("f $ g $ x")), ["$", "$"]);
+        assert_eq!(chain_ops(&ex("f <$> x")), ["<$>"]);
+    }
+
+    #[test]
+    fn an_annotation_needs_a_space_before_it() {
+        assert!(matches!(ex("f @cleat x"), Expr::App(..)));
+        assert!(matches!(ex("(@cleat x)"), Expr::Annotated(..)));
+        for src in ["f@cleat x", "f (x)@cleat", "@splice@cleat x"] {
+            assert!(err(src).fatal, "{src}");
+        }
+    }
+
+    #[test]
+    fn as_patterns_bind_in_every_pattern_position() {
+        assert!(matches!(ex("\\all@(x : _) -> all"), Expr::Lambda(..)));
+        assert!(matches!(ex("let p@(a, b) = q in p"), Expr::Let(..)));
+        assert!(matches!(ex("do\n  m@(Just x) <- q\n  pure m"), Expr::Do(..)));
+        assert!(matches!(
+            ex("case q of\n  m@(Just _) -> @cleat m\n  other -> other"),
+            Expr::Case(..)
+        ));
+        let message = format!("{:?}", err("case q of\n  (x : _) as all -> all").kind);
+        assert!(message.contains("name@pattern"), "{message}");
     }
 
     #[test]
@@ -1440,25 +1685,77 @@ mod tests {
 
     #[test]
     fn record_construct() {
-        let Expr::Record(fields) = ex("{ x = 0.0, y = 0.0 }") else {
+        let Expr::Record(ctor, fields) = ex("Point { x = 0.0, y = 0.0 }") else {
             panic!("expected Record")
         };
+        assert_eq!(ctor.node, "Point");
         assert_eq!(fields.len(), 2);
         assert_eq!(fields[0].0, "x");
     }
 
     #[test]
     fn empty_record() {
-        assert_eq!(ex("{}"), Expr::Record(Vec::new()));
+        assert!(matches!(ex("Unit {}"), Expr::Record(_, fields) if fields.is_empty()));
     }
 
     #[test]
     fn record_update() {
-        let Expr::RecordUpdate(base, fields) = ex("{ point | x = 1.0 }") else {
+        let Expr::RecordUpdate(base, fields) = ex("point { x = 1.0 }") else {
             panic!("expected RecordUpdate")
         };
         assert_eq!(base.node, Expr::Var("point".to_string()));
         assert_eq!(fields.len(), 1);
+        assert_eq!(fields[0].0.node, vec!["x".to_string()]);
+    }
+
+    #[test]
+    fn nested_record_update_keeps_the_field_path() {
+        let Expr::RecordUpdate(_, fields) = ex("c { center.x = 0.0, radius = 1.0 }") else {
+            panic!("expected RecordUpdate")
+        };
+        assert_eq!(fields[0].0.node, vec!["center".to_string(), "x".to_string()]);
+        assert_eq!(fields[1].0.node, vec!["radius".to_string()]);
+    }
+
+    #[test]
+    fn record_update_binds_tighter_than_application() {
+        let Expr::App(f, arg) = ex("f r { x = 1 }") else {
+            panic!("expected App")
+        };
+        assert_eq!(f.node, Expr::Var("f".to_string()));
+        assert!(matches!(arg.node, Expr::RecordUpdate(..)));
+    }
+
+    #[test]
+    fn record_construction_is_an_application_argument() {
+        let Expr::App(_, arg) = ex("Just Point { x = 1, y = 2 }") else {
+            panic!("expected App")
+        };
+        assert!(matches!(arg.node, Expr::Record(..)));
+    }
+
+    #[test]
+    fn field_access_and_update_chain() {
+        let Expr::FieldAccess(base, field) = ex("(c.center) { x = 1.0 }.x") else {
+            panic!("expected FieldAccess")
+        };
+        assert_eq!(field, "x");
+        assert!(matches!(base.node, Expr::RecordUpdate(..)));
+    }
+
+    #[test]
+    fn a_dot_with_space_around_it_is_not_field_access() {
+        for src in ["p .x", "p. x", "p . x"] {
+            assert_eq!(chain_ops(&ex(src)), ["."], "{src}");
+        }
+    }
+
+    #[test]
+    fn anonymous_records_and_bar_updates_are_rejected() {
+        for src in ["{ x = 0.0 }", "{}", "{ point | x = 1.0 }", "point { r | x = 1.0 }", "r {}"] {
+            let mut s = ParseState::new(src);
+            assert!(s.expr().is_err(), "{src}");
+        }
     }
 
     #[test]

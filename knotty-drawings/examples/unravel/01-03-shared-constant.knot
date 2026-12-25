@@ -3,10 +3,10 @@
 -- status: works
 -- try: Change x on either rect. Both move, because both read margin.
 -- check: edit 0 x 50
-module Story exposing (..)
+module Story where
 
-import KnottyDrawings exposing (..)
-import Types exposing (..)
+import KnottyDrawings
+import Types
 
 margin :: Float
 margin = 30

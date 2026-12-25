@@ -190,7 +190,7 @@ mod tests {
         let snapshot = ProjectSnapshot::load(
             &app.join("tests/fixtures/demo.knot"), &[app.join("..")],
             &Default::default(),
-            Some("module Main exposing (..)\nimport Scene\nexported = Scene.JsonArray (replicate 128 (Scene.JsonInt 1))\n".into()),
+            Some("module Main where\nimport qualified Scene\nexported = Scene.JsonArray (replicate 128 (Scene.JsonInt 1))\n".into()),
             &Default::default(),
         ).unwrap();
         let modules = snapshot

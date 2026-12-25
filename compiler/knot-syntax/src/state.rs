@@ -80,7 +80,7 @@ impl<'a> ParseState<'a> {
     }
 
     /// Skips trivia, then requires and consumes `..` atomically (same rationale
-    /// as `expect_arrow`) — used by `exposing (..)` and `Type(..)`.
+    /// as `expect_arrow`) — used by `Type(..)` in export and import lists.
     pub fn expect_dotdot(&mut self) -> Result<(), ParseError> {
         self.skip_trivia()?;
         if !(self.peek() == Some(b'.') && self.peek_at(1) == Some(b'.')) {
@@ -127,6 +127,16 @@ impl<'a> ParseState<'a> {
         let byte = self.peek()?;
         self.pos.advance(byte);
         Some(byte)
+    }
+
+    /// True if the byte just before the cursor ends a token such as a name, a
+    /// literal or a closing bracket, with no space between it and the cursor.
+    pub(crate) fn touches_previous_token(&self) -> bool {
+        self.pos.offset > 0
+            && match self.src[self.pos.offset as usize - 1] {
+                b')' | b']' | b'}' | b'"' | b'\'' | b'_' => true,
+                b => b.is_ascii_alphanumeric() || !b.is_ascii(),
+            }
     }
 
     /// Skip whitespace and comments (`--` line comments, nestable `{- -}` block

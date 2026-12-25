@@ -5,7 +5,7 @@ Knot Tangle and Twine are works in progress. The spec and reference implementati
 
 Knot is a programming language designed for programmatic CAD applications. Designs are represented as knot programs running in an application specific runtime. 
 
-Knot is essentially a generous subset of Haskell with record syntax from Elm and annotations. 
+Knot is essentially a generous subset of Haskell with annotations. 
 
 Knot omits many of haskell's advanced type featurese but keeps typeclasses. 
 

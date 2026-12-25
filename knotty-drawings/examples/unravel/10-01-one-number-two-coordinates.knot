@@ -4,10 +4,10 @@
 -- try: Drag the circle. Its x decides centre. Its y is centre + drop, and centre is already decided
 --   by then, so the drag's y goes to drop.
 -- check: geometry 0 {"cx":100,"cy":120,"r":30}
-module Story exposing (..)
+module Story where
 
-import KnottyDrawings exposing (..)
-import Types exposing (..)
+import KnottyDrawings
+import Types
 
 centre :: Float
 centre = 80

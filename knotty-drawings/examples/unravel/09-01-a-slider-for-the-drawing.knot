@@ -3,10 +3,10 @@
 -- status: works
 -- try: Clear the selection. The Dots slider is in the properties pane.
 -- check: whip 0 - 6
-module Story exposing (..)
+module Story where
 
-import KnottyDrawings exposing (..)
-import Types exposing (..)
+import KnottyDrawings
+import Types
 
 @whip(IntSlider "Dots" 1 8)
 count :: Int

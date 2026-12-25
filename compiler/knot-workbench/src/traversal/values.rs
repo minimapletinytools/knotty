@@ -351,38 +351,16 @@ impl Walker<'_> {
             return Ok(());
         };
         for (i, child) in children.iter().enumerate() {
-            let projection = match (&parent.expr.node, parent.ty.as_ref()) {
-                (CExpr::Tuple(_), Some(Ty::Tuple(_))) => {
-                    let names = (0..children.len())
-                        .map(|j| {
-                            if i == j {
-                                "selected".into()
-                            } else {
-                                "_".into()
-                            }
-                        })
-                        .collect::<Vec<_>>();
-                    format!("case parent of\n  {} -> selected", group(&names))
-                }
-                (CExpr::Record(fields), Some(Ty::Record(_))) => {
-                    // Custom rules order feeds by label, not source position.
-                    let (name, _) = fields
-                        .iter()
-                        .find(|(_, expression)| expression.span == child.expr.span)
-                        .ok_or_else(|| {
-                            EditError::Internal("record child source identity".into())
-                        })?;
-                    format!("parent.{name}")
-                }
-                (_, Some(Ty::Record(fields))) => {
-                    format!("parent.{}", fields.keys().nth(i).unwrap())
-                }
-                _ => {
-                    return Err(EditError::Internal(
-                        "original product projection shape".into(),
-                    ))
-                }
-            };
+            let names = (0..children.len())
+                .map(|j| {
+                    if i == j {
+                        "selected".into()
+                    } else {
+                        "_".into()
+                    }
+                })
+                .collect::<Vec<_>>();
+            let projection = format!("case parent of\n  {} -> selected", group(&names));
             self.remember_projection(parent_id, child, projection)?;
         }
         self.source_value(parent)?;

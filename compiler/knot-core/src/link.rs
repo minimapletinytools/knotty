@@ -169,7 +169,7 @@ fn append(
         for decl in &module.canonical.decls {
             let values = match &decl.node {
                 CDecl::Primitive(n, _) => vec![n],
-                CDecl::TypeDecl(_, _, ctors, _) => ctors.iter().map(|(n, _)| n).collect(),
+                CDecl::TypeDecl(_, _, ctors, _, _) => ctors.iter().map(|(n, _)| n).collect(),
                 _ => vec![],
             };
             for name in values {

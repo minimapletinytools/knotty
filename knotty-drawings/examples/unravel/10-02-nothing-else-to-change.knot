@@ -5,10 +5,10 @@
 --   anywhere else and it is refused. Both coordinates are centre and nothing else can give.
 -- check: geometry 0 {"cx":100,"cy":100,"r":30}
 -- reject: geometry 0 {"cx":100,"cy":120,"r":30}
-module Story exposing (..)
+module Story where
 
-import KnottyDrawings exposing (..)
-import Types exposing (..)
+import KnottyDrawings
+import Types
 
 centre :: Float
 centre = 80

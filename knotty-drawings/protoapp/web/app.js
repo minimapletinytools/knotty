@@ -106,6 +106,7 @@ async function displayScene(data) {
   renderTree();
   renderProperties();
   if (!geometryDrag) scheduleGeometryCheck();
+  showDelete();
 }
 
 function showError(error) {
@@ -165,6 +166,101 @@ function select(key) {
     if (row) row.scrollIntoView({ block: "nearest" });
   }
   scheduleGeometryCheck();
+  showDelete();
+}
+
+// Deleting -------------------------------------------------------------------------
+// Selecting a node asks the engine nothing: checking a deletion costs from 20 ms
+// to over a second on the example drawings, and a deletion follows few selections. The button is
+// enabled for any node but the root. The engine checks the deletion, without
+// saving it, when the pointer or the focus reaches the button, and a deletion it
+// refuses disables the button with the reason as its title.
+
+let deleteSequence = 0, deleting = false;
+// The snapshot that `deleteRefusals` and `deleteChecked` describe.
+let deleteSnapshot = null;
+// The reason the engine gave for each key of that snapshot that it refused to delete.
+const deleteRefusals = new Map();
+// The keys of that snapshot that the engine has checked or is checking.
+const deleteChecked = new Set();
+
+function setDelete(enabled, reason) {
+  const button = $("delete-node");
+  button.disabled = !enabled;
+  button.title = reason;
+}
+
+// Show what is known about deleting the selection. What the engine said about
+// another snapshot of the source is dropped.
+function showDelete() {
+  ++deleteSequence;
+  if (state.snapshot !== deleteSnapshot) {
+    deleteSnapshot = state.snapshot;
+    deleteRefusals.clear();
+    deleteChecked.clear();
+  }
+  const key = state.selected;
+  if (key === null) return setDelete(false, "Select a shape to delete it");
+  if (key === state.sourceRootKey || key === "") return setDelete(false, "The drawing's root cannot be deleted.");
+  if (!state.snapshot || state.error) return setDelete(false, "The drawing has an error.");
+  if (deleteRefusals.has(key)) return setDelete(false, deleteRefusals.get(key));
+  setDelete(true, "Delete the selected shape (Delete)");
+}
+
+// Ask the engine whether the selection can be deleted, once for each key of a scene.
+async function checkDelete() {
+  const key = state.selected, snapshot = state.snapshot, sequence = deleteSequence, button = $("delete-node");
+  if (button.disabled || deleteChecked.has(key)) return;
+  if (deleting || geometryDrag || scaleDrag || paintPicker || shapeTool) return;
+  // The geometry check decides the handles, so it goes first. Ask again after
+  // it if the pointer or the focus is still on the button.
+  if (geometryPending) {
+    if (button.matches(":hover, :focus")) setTimeout(checkDelete, 200);
+    return;
+  }
+  deleteChecked.add(key);
+  button.title = "Checking whether this can be deleted…";
+  let refusal = null;
+  try {
+    const result = await (await fetch("/api/delete/check", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ snapshot, key }),
+    })).json();
+    if (!result.ok) refusal = result.reason;
+  } catch (error) {
+    refusal = error.message;
+  }
+  // Another snapshot has replaced the one the engine checked.
+  if (snapshot !== deleteSnapshot) return;
+  if (refusal !== null) deleteRefusals.set(key, refusal);
+  if (sequence === deleteSequence) showDelete();
+}
+
+async function deleteSelected() {
+  const key = state.selected, snapshot = state.snapshot, status = $("edit-status");
+  if (key === null || deleting || paintPicker || shapeTool || geometryDrag || scaleDrag) return;
+  deleting = true;
+  try {
+    const result = await (await fetch("/api/delete", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ snapshot, key }),
+    })).json();
+    if (!result.ok) throw new Error(result.reason);
+    await load();
+    select(findNode(result.select) ? result.select : null);
+    status.textContent = "Deleted. Undo restores it.";
+    status.classList.remove("error");
+  } catch (error) {
+    status.textContent = error.message;
+    status.classList.add("error");
+    // The engine refused this deletion of this scene: say so on the button.
+    if (key === state.selected && state.snapshot === snapshot) {
+      deleteRefusals.set(key, error.message);
+      showDelete();
+    }
+  } finally {
+    deleting = false;
+  }
 }
 
 function elementFor(key) {
@@ -1366,6 +1462,12 @@ function setupStats() {
   $("stats-clear").onclick = () => { window.knotPaintProfile.length = 0; renderStats(); };
 }
 
+// Delete and Backspace act on the selection only from the canvas, the layers
+// list, or with nothing focused: elsewhere they belong to the focused control.
+function deleteFocus(target) {
+  return target === document.body || Boolean(target.closest("#canvas, #tree-panel"));
+}
+
 function logDrawing(message, error = false) {
   if (!message) return;
   const log = $("drawing-log");
@@ -1469,8 +1571,14 @@ function setupControls() {
       actualSize();
     } else if (event.key === "Escape") {
       select(null);
+    } else if ((event.key === "Delete" || event.key === "Backspace") && deleteFocus(event.target)) {
+      event.preventDefault();
+      deleteSelected();
     }
   });
+  $("delete-node").addEventListener("click", deleteSelected);
+  $("delete-node").addEventListener("pointerenter", checkDelete);
+  $("delete-node").addEventListener("focus", checkDelete);
   document.addEventListener("keyup", (event) => {
     if (event.code === "Space") {
       spaceHeld = false;

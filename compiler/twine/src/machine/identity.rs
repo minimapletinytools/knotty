@@ -344,7 +344,7 @@ mod tests {
     use super::*;
     fn session(source: &str, bytes: usize) -> Session {
         use knot_checker::check::{check_library_program, check_program};
-        let ast = knot_syntax::parse(&format!("module Test exposing (..)\n{source}")).unwrap();
+        let ast = knot_syntax::parse(&format!("module Test where\n{source}")).unwrap();
         let canonical = knot_canonical::canonicalize_module(&ast, None).unwrap();
         let program = knot_core::lower(&[
             check_library_program("Prelude").unwrap(),

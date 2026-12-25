@@ -188,6 +188,34 @@ mod tests {
     }
 
     #[test]
+    fn a_section_is_its_operator_with_one_operand_connected() {
+        let result = edit("operator_sections", &story("operator_sections"));
+        let mut sections = Vec::new();
+        let mut pending = vec![&result["graph"]];
+        while let Some(value) = pending.pop() {
+            match value {
+                serde_json::Value::Object(fields) => {
+                    if value["kind"].as_str().is_some_and(|k| k.starts_with("section")) {
+                        let inputs = value["inputs"].as_array().unwrap();
+                        let open = value["open_inputs"].as_array().unwrap();
+                        assert_eq!((inputs.len(), open.len()), (1, 1), "{value}");
+                        sections.push(format!(
+                            "{} {} {}",
+                            value["kind"].as_str().unwrap(),
+                            value["label"].as_str().unwrap(),
+                            inputs[0]["label"].as_str().unwrap(),
+                        ));
+                    }
+                    pending.extend(fields.values());
+                }
+                serde_json::Value::Array(items) => pending.extend(items),
+                _ => {}
+            }
+        }
+        sections.sort();
+        assert_eq!(sections, ["section-left - 10", "section-right + 2"]);
+    }
+    #[test]
     fn stories_carry_an_optional_description_that_edits_can_change() {
         let stories = catalog()["stories"].as_array().unwrap();
         assert_eq!(stories[0]["group"], "Start Here");

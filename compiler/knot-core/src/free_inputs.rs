@@ -107,10 +107,6 @@ impl<'a> Layouts<'a> {
                         Box::new(std::iter::once(*s).chain(xs.iter().map(|(_, e)| *e)))
                     }
                     Kind::Tuple(xs) => Box::new(xs.iter().copied()),
-                    Kind::Record(xs) => Box::new(xs.iter().map(|(_, e)| *e)),
-                    Kind::RecordUpdate(b, xs) => {
-                        Box::new(std::iter::once(*b).chain(xs.iter().map(|(_, e)| *e)))
-                    }
                     Kind::Dict(xs) => Box::new(xs.iter().map(|(_, e)| *e)),
                     Kind::Unsupported(_) => return None,
                     Kind::Rational(_)
@@ -185,18 +181,7 @@ impl<'a> Layouts<'a> {
                     include(*x, &empty)?;
                 }
             }
-            Kind::Record(xs) => {
-                for (_, x) in xs {
-                    include(*x, &empty)?;
-                }
-            }
             Kind::Dict(xs) => {
-                for (_, x) in xs {
-                    include(*x, &empty)?;
-                }
-            }
-            Kind::RecordUpdate(e, xs) => {
-                include(*e, &empty)?;
                 for (_, x) in xs {
                     include(*x, &empty)?;
                 }
@@ -241,10 +226,6 @@ fn binders(pattern: &Pattern, remaining: &mut usize) -> Option<BTreeSet<LocalId>
                 charge(remaining, ps.len())?;
                 todo.extend(ps);
             }
-            Pattern::Record(xs) => {
-                charge(remaining, xs.len())?;
-                bound.extend(xs.iter().map(|(_, l)| *l));
-            }
             Pattern::Wildcard | Pattern::Lit(_) => {}
         }
     }
@@ -258,7 +239,7 @@ mod tests {
     fn push(p: &mut Program, kind: Kind) -> ExprId {
         static ORIGIN: std::sync::OnceLock<crate::Origin> = std::sync::OnceLock::new();
         let origin = *ORIGIN.get_or_init(|| {
-            let parsed = knot_syntax::parse("module Test exposing (..)\nx = ()\n").unwrap();
+            let parsed = knot_syntax::parse("module Test where\nx = ()\n").unwrap();
             let canonical = knot_canonical::canonicalize_module(&parsed, None).unwrap();
             let checked = knot_checker::check::check_program(&canonical).unwrap();
             crate::lower(&[checked]).expressions[0].origin

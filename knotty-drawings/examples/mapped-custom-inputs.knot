@@ -1,23 +1,23 @@
-module CustomInputs exposing (..)
+module CustomInputs where
 
-import KnottyDrawings exposing (..)
-import Types exposing (..)
+import KnottyDrawings
+import Types
 
 -- This schema is entirely application-authored Knot.
 -- Select the root and use Circle (C). The callback doubles the stored x value.
--- A record's default comes from its fields. Label is a type of our own, so it
--- declares what a new dot is called.
-type Label = Label String deriving Eq
+-- Dot derives its default from the defaults of its fields. Label is a type of
+-- our own, so it declares what a new dot is called.
+data Label = Label String deriving Eq
 
 instance Default Label where
   default = Label "new dot"
 
-type alias Dot = { x : Float, y : Float, size : Float, color : Color, label : Label }
+data Dot = Dot { x :: Float, y :: Float, size :: Float, color :: Color, label :: Label } deriving (Eq, Default)
 
 dots :: List Dot
 dots =
-  [ { x = 40, y = 80, size = 24, color = tomato, label = Label "first dot" }
-  , { x = 100, y = 120, size = 32, color = rgb 70 130 180, label = Label "second dot" }
+  [ Dot { x = 40, y = 80, size = 24, color = tomato, label = Label "first dot" }
+  , Dot { x = 100, y = 120, size = 32, color = rgb 70 130 180, label = Label "second dot" }
   ]
 
 program = svg 300 200 (growMap (\d -> circle (d.x * 2) d.y d.size |> set_fill d.color) dots)

@@ -6,7 +6,8 @@
 //! application of a resolved operator. This stage is scope resolution only,
 //! not type checking (see crate root docs).
 
-use knot_syntax::ast::decl::{Exposing, Import};
+use knot_syntax::ast::decl::{Exports, Import};
+use knot_syntax::ast::expr::SectionSide;
 use knot_syntax::ast::pattern::PatternLiteral;
 use knot_syntax::span::Spanned;
 use std::sync::Arc;
@@ -23,7 +24,7 @@ pub enum Ref {
     /// A function/type/constructor defined at this module's own top level.
     TopLevel(String),
     /// Brought in from another module, either via qualification (`List.map`)
-    /// or an `exposing` list — `module` is the real dotted path, already
+    /// or unqualified — `module` is the real dotted path, already
     /// resolved through any `as` alias.
     Imported { module: Vec<String>, name: String },
     /// Provided by the always-in-scope prelude (built-in types, constructors,
@@ -56,6 +57,10 @@ pub enum CExpr {
     /// from `App` because it was written infix; it means `op l r`. A bare
     /// `(op)` needs no such variant: it is just `Var`.
     BinOp(Ref, Arc<Spanned<CExpr>>, Arc<Spanned<CExpr>>),
+    /// `(e op)` or `(op e)`, kept as written; `knot-core` lowers it. The
+    /// operand is already grouped, and resolution has checked that it binds
+    /// tighter than the operator.
+    Section(SectionSide, Ref, Arc<Spanned<CExpr>>),
     Negate(Arc<Spanned<CExpr>>),
     If(
         Arc<Spanned<CExpr>>,
@@ -73,7 +78,12 @@ pub enum CExpr {
     Do(Vec<CDoStmt>, Arc<Spanned<CExpr>>),
     List(Vec<Spanned<CExpr>>),
     Tuple(Vec<Spanned<CExpr>>),
-    Record(Vec<(String, Spanned<CExpr>)>),
+    /// `Point { x = 1.0, y = 2.0 }`, fields in source order. Every declared
+    /// field is present exactly once.
+    Record(Ref, Vec<(String, Spanned<CExpr>)>),
+    /// `r { x = 1.0 }`. A nested `r { a.b = v }` is already rewritten to
+    /// `r { a = r.a { b = v } }`, whose inner update has the span of
+    /// `a.b = v` and whose `r.a` has the span of `r`.
     RecordUpdate(Arc<Spanned<CExpr>>, Vec<(String, Spanned<CExpr>)>),
     FieldAccess(Arc<Spanned<CExpr>>, String),
     Annotated(Vec<CAnnotation>, Arc<Spanned<CExpr>>),
@@ -104,12 +114,10 @@ pub enum CPattern {
     Tuple(Vec<Spanned<CPattern>>),
     Cons(Box<Spanned<CPattern>>, Box<Spanned<CPattern>>),
     Nil,
-    /// `{ x, y }` — see `knot_syntax::ast::pattern::Pattern::Record`. Field
-    /// names are never resolved against anything global (same as
-    /// `CExpr::Record`'s own fields) — this is a straight passthrough, with
-    /// duplicate-name checking already done by `resolve::pattern` (each name
-    /// goes through the same `bind_checked` a `Var` pattern does).
-    Record(Vec<String>),
+    /// `Point { x, y }` — see `knot_syntax::ast::pattern::Pattern::Record`.
+    /// Each name is a declared field of the constructor and binds a variable
+    /// of the same name.
+    Record(Ref, Vec<String>),
     As(Box<Spanned<CPattern>>, String),
     Unit,
 }
@@ -127,7 +135,6 @@ pub enum CType {
     VarApp(String, Vec<CType>),
     Fn(Box<CType>, Box<CType>),
     Tuple(Vec<CType>),
-    Record(Vec<(String, CType)>, Option<String>),
     Unit,
 }
 
@@ -185,20 +192,27 @@ pub enum CDecl {
     /// (`UnknownInterface` reported otherwise, same as an instance's own
     /// constraint list); whether the ADT's own shape actually qualifies for
     /// it is a `knot-checker` policy question, not checked here.
-    TypeDecl(String, Vec<String>, Vec<(String, Vec<CType>)>, Vec<String>),
+    /// The last field holds a record's field names in declaration order.
+    TypeDecl(
+        String,
+        Vec<String>,
+        Vec<(String, Vec<CType>)>,
+        Vec<String>,
+        Option<Vec<String>>,
+    ),
     Instance(CInstanceDecl),
     Interface(CInterfaceDecl),
     /// A value the runtime provides: a signature with no definition.
     Primitive(String, Spanned<CTypeSignature>),
 }
 
-/// `imports`/`exposing` are carried over verbatim from the source module —
+/// `imports`/`exports` are carried over verbatim from the source module —
 /// they're bookkeeping consumed while building the `Env` (see `env.rs`), not
 /// something with names left to resolve on the `CModule` itself.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CModule {
     pub name: Vec<String>,
-    pub exposing: Exposing,
+    pub exports: Exports,
     pub imports: Vec<Import>,
     pub decls: Vec<Spanned<CDecl>>,
 }
