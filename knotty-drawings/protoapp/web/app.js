@@ -222,7 +222,7 @@ async function checkDelete() {
   button.title = "Checking whether this can be deleted…";
   let refusal = null;
   try {
-    const result = await (await fetch("/api/delete/check", {
+    const result = await (await drawingRequest("/api/delete/check", {
       method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ snapshot, key }),
     })).json();
@@ -241,7 +241,7 @@ async function deleteSelected() {
   if (key === null || deleting || paintPicker || shapeTool || geometryDrag || scaleDrag) return;
   deleting = true;
   try {
-    const result = await (await fetch("/api/delete", {
+    const result = await (await drawingRequest("/api/delete", {
       method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ snapshot, key }),
     })).json();
