@@ -88,6 +88,7 @@ impl ModuleRegistry for HostDeclarations {
             types,
             values,
             constructors: Default::default(),
+            fields: Default::default(),
         };
         if iface.types.is_empty() && iface.values.is_empty() {
             None

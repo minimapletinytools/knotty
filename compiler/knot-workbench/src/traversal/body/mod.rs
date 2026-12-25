@@ -375,11 +375,6 @@ impl Compiler<'_, '_> {
                     let (constructor, fields) = self.walker.record_fields(&site)?;
                     self.constructed(&site, &constructor, fields, request, &forward)?
                 }
-                CExpr::List(_) if list_arrangement::element(request).is_some() => {
-                    let element = list_arrangement::element(request).unwrap().clone();
-                    let node = self.list_request(site.clone(), request, &element)?;
-                    format!("{} input current request", node.unravel)
-                }
                 CExpr::List(_) => {
                     let fields = site.list_fields().ok_or_else(|| {
                         EditError::Unsupported("empty generated list has no editable fields".into())
@@ -449,11 +444,6 @@ impl Compiler<'_, '_> {
             self.walker
                 .checked_call(site, fun, args, request, "undefined", &self.metadata())?;
         let Some(definition) = &call.definition else {
-            // `head : tail` keeps the list's shape, as a list literal does.
-            if let Some(element) = list_arrangement::element(request) {
-                let node = self.list_request(site.clone(), request, &element.clone())?;
-                return Ok(format!("{} input current request", node.unravel));
-            }
             let typed_site = Site {
                 ty: Some(call.output),
                 ..site.clone()

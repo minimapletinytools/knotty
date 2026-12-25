@@ -144,6 +144,7 @@ fn exposes(exports: &Exports, name: &str, with_ctors: bool) -> bool {
         Exports::Some(items) => items.iter().any(|item| match item {
             ExposedItem::Value(n) | ExposedItem::TypeOnly(n) => n == name && !with_ctors,
             ExposedItem::TypeWithVariants(n) => n == name,
+            ExposedItem::TypeWithItems(n, items) => n == name && (!with_ctors || !items.is_empty()),
         }),
     }
 }
@@ -340,6 +341,9 @@ pub fn library_exports(module: &[String]) -> Option<ModuleInterface> {
                             .entry(ctor.type_name.clone())
                             .or_default()
                             .push(ctor.name.clone());
+                        if let Some(fields) = &ctor.fields {
+                            exports.fields.insert(ctor.type_name.clone(), fields.clone());
+                        }
                     }
                 }
                 exports

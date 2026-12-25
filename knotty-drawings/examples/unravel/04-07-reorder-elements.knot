@@ -2,8 +2,8 @@
 -- group: 4. Lists
 -- status: needs-work
 -- try: There is no bring-to-front or send-to-back. The slate square stays under the circle.
--- note: A list request can name old elements in a new order, and a list literal moves their
---   source text. The editor has no bring-to-front or drag in the layers list to ask for it yet.
+-- note: Elements are matched by position. Reordering needs elements to be matched by identity, so a
+--   moved element keeps its source expression.
 module Story where
 
 import KnottyDrawings

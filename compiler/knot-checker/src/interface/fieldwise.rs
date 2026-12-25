@@ -3,12 +3,13 @@
 //! An instance that leaves out `fits` gets a `fits` that validates field by
 //! field, in the value record's declaration order, with each field pair's
 //! own `Constriction`. A `materialize` left out with it is built the same
-//! way. Both records must have exactly the same field names.
+//! way. Both records must have exactly the same field names, all in scope.
 
 use knot_canonical::ast::{CDecl, CInstanceDecl, CType};
 use knot_syntax::span::Spanned;
 
 use crate::error::{TypeError, TypeErrorKind};
+use crate::print::ref_name;
 use crate::record::{RecordInfo, RecordTable};
 
 /// Whether `inst` takes the fieldwise `fits`.
@@ -47,10 +48,17 @@ pub fn check(decls: &[Spanned<CDecl>], records: &RecordTable) -> Vec<TypeError> 
                         .collect()
                 };
                 let (in_request, in_value) = (missing(request, value), missing(value, request));
-                if in_request.is_empty() && in_value.is_empty() {
+                let hidden = [request, value].into_iter().find_map(|info| {
+                    let field = info.field_names().find(|f| info.hidden.contains_key(*f))?;
+                    Some(format!("field {field} of {} is not in scope", ref_name(&info.ty)))
+                });
+                if hidden.is_none() && in_request.is_empty() && in_value.is_empty() {
                     continue;
                 }
                 let mut parts = Vec::new();
+                if let Some(hidden) = hidden {
+                    parts.push(hidden);
+                }
                 if !in_request.is_empty() {
                     parts.push(format!("the request has no field {}", in_request.join(", ")));
                 }

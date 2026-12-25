@@ -269,7 +269,7 @@ mod tests {
         let (mut env, table) = crate::prelude::seed(&mut sub);
         crate::constrain::decl::seed_user_constructors(&mut sub, &mut env, &cs);
         let (tree, members) = crate::constrain::decl::constrain_module(&mut sub, &cs);
-        let records = crate::record::RecordTable::for_module(&cs, &[], |name| {
+        let records = crate::record::RecordTable::for_module(&cs, &[], &[], |name| {
             knot_canonical::ast::Ref::TopLevel(name.to_string())
         });
         let result = crate::solve::solve_module(&mut sub, &mut env, &table, &records, &tree);

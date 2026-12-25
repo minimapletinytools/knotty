@@ -3,6 +3,7 @@
 //! does not grow with a collection's length. No collection names select policy.
 use super::*;
 use knot_canonical::ast::CModule;
+use knot_checker::record::RecordTable;
 use std::collections::HashMap;
 use twine::{Session, ThunkHandle, ValueHandle, ValueView};
 pub(super) struct Materialized {
@@ -29,6 +30,7 @@ pub(super) fn read(
     root: ValueHandle,
     module: &CModule,
     records: &records::RecordIndex,
+    scope: &RecordTable,
     remaining: &mut usize,
     bytes: usize,
 ) -> Result<Materialized, EditError> {
@@ -76,8 +78,12 @@ pub(super) fn read(
                     ValueView::Literal(l) => (Shape::Literal(l.clone()), 0),
                     ValueView::Constructor(n, count) => (
                         match records.of_ctor(n) {
-                            Some(shape) => Shape::Record(shape.clone()),
-                            None => Shape::Constructor(n.clone()),
+                            // Print a record positionally if `module` can't name
+                            // all of its fields.
+                            Some(shape) if fields_in_scope(scope, n) => {
+                                Shape::Record(shape.clone())
+                            }
+                            _ => Shape::Constructor(n.clone()),
                         },
                         count,
                     ),
@@ -117,6 +123,14 @@ pub(super) fn read(
     Ok(Materialized {
         edit: render(&nodes, &order, root, flat, module, bytes)?,
     })
+}
+fn fields_in_scope(scope: &RecordTable, constructor: &GlobalName) -> bool {
+    scope
+        .of_ctor(&Ref::Imported {
+            module: constructor.module.clone(),
+            name: constructor.name.clone(),
+        })
+        .is_none_or(|record| record.hidden.is_empty())
 }
 pub(super) fn constructor(name: &GlobalName, module: &CModule) -> Result<String, EditError> {
     if name.module == ["Prelude"] {

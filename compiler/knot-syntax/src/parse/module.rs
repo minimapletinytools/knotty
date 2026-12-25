@@ -96,6 +96,7 @@ impl<'a> ParseState<'a> {
                 qualified,
                 alias,
                 names,
+                generated: false,
             })
         })
     }
@@ -158,7 +159,8 @@ impl<'a> ParseState<'a> {
         Ok(items)
     }
 
-    /// `distance`, `(+++)`, `Point`, or `Shape(..)`. An operator is listed
+    /// `distance`, `(+++)`, `Point`, `Shape(..)`, or `Point(Point, x)`, which
+    /// names constructors and fields of the type. An operator is listed
     /// by its parenthesized name, like Haskell's `module M ((+++)) where`.
     fn exposed_item(&mut self) -> Result<ExposedItem, ParseError> {
         self.skip_trivia()?;
@@ -170,12 +172,36 @@ impl<'a> ParseState<'a> {
         if self.peek() == Some(b'(') {
             self.bump();
             self.skip_trivia()?;
-            self.expect_dotdot()?;
-            self.skip_trivia()?;
+            if self.peek() == Some(b'.') {
+                self.expect_dotdot()?;
+                self.skip_trivia()?;
+                self.expect_byte(b')')?;
+                return Ok(ExposedItem::TypeWithVariants(name));
+            }
+            let mut items = Vec::new();
+            if self.peek() != Some(b')') {
+                items.push(self.type_item()?);
+                self.skip_trivia()?;
+                while self.peek() == Some(b',') {
+                    self.bump();
+                    self.skip_trivia()?;
+                    items.push(self.type_item()?);
+                    self.skip_trivia()?;
+                }
+            }
             self.expect_byte(b')')?;
-            Ok(ExposedItem::TypeWithVariants(name))
+            Ok(ExposedItem::TypeWithItems(name, items))
         } else {
             Ok(ExposedItem::TypeOnly(name))
+        }
+    }
+
+    /// A constructor or a field, inside the parentheses of `Point(Point, x)`.
+    fn type_item(&mut self) -> Result<String, ParseError> {
+        if self.starts_value_ident() {
+            Ok(self.lower_ident()?.node)
+        } else {
+            Ok(self.upper_ident_segment()?.node)
         }
     }
 }
@@ -219,6 +245,41 @@ mod tests {
             ])
         );
         assert_eq!(module("module M () where").exports, Exports::Some(vec![]));
+    }
+
+    #[test]
+    fn a_type_may_list_its_constructors_and_fields() {
+        let with = |items: &[&str]| {
+            ExposedItem::TypeWithItems(
+                "Point".to_string(),
+                items.iter().map(|i| i.to_string()).collect(),
+            )
+        };
+        for (list, items) in [
+            ("Point(Point)", &["Point"][..]),
+            ("Point ( Point , x )", &["Point", "x"]),
+            ("Point(x)", &["x"]),
+            ("Point()", &[]),
+        ] {
+            let expected = vec![with(items)];
+            assert_eq!(
+                module(&format!("module M ({list}) where")).exports,
+                Exports::Some(expected.clone()),
+                "{list}"
+            );
+            assert_eq!(
+                import(&format!("import M ({list})")).names,
+                ImportNames::Only(expected.clone())
+            );
+            assert_eq!(
+                import(&format!("import M hiding ({list})")).names,
+                ImportNames::Hiding(expected)
+            );
+        }
+        for list in ["Point(x,)", "Point(.., x)", "Point(x y)", "Point((+))", "Point(M.x)"] {
+            let source = format!("module M ({list}) where");
+            assert!(ParseState::new(&source).parse_module().is_err(), "{list}");
+        }
     }
 
     #[test]

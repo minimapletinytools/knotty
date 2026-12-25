@@ -164,8 +164,8 @@ impl<'a> ParseState<'a> {
         if symbol == "-" && self.classify_minus() != MinusKind::Subtraction {
             return Ok(None);
         }
-        if symbol == "." && self.touches_previous_token() {
-            self.reject_tight_dot()?;
+        if symbol == "." {
+            self.reject_unspaced_dot()?;
         }
         for _ in 0..symbol.len() {
             self.bump();
@@ -176,24 +176,30 @@ impl<'a> ParseState<'a> {
         )))
     }
 
-    /// Fails if the `.` at the cursor has no space after it. Call this where
-    /// there is no space before the `.` either, and the name grammar did not
-    /// read it as a field access or a qualified name. A `.` right before `)`
-    /// is the operator of a section.
-    fn reject_tight_dot(&self) -> Result<(), ParseError> {
-        match self.peek_at(1) {
-            None | Some(b')') => Ok(()),
-            Some(b) if b.is_ascii_whitespace() => Ok(()),
-            Some(_) => Err(ParseError::new(
-                ErrorKind::Custom(
-                    "a `.` without spaces is field access or a qualified name; write \
-                     composition as `f . g`, and an accessor function as `\\r -> r.field`"
-                        .to_string(),
-                ),
-                Span::new(self.pos.offset, self.pos.offset + 1),
-            )
-            .fatal()),
+    /// Fails if the `.` at the cursor has no space after it, as GHC's
+    /// `OverloadedRecordDot` does. Composition is `f . g`, `f. g`, or `.` at the
+    /// end of a section `(f .)`. The caller has already tried to read the `.`
+    /// as a field access or a qualified name.
+    fn reject_unspaced_dot(&self) -> Result<(), ParseError> {
+        match (self.peek_at(1), self.peek_at(2)) {
+            (None | Some(b')'), _) | (Some(b'{'), Some(b'-')) | (Some(b'-'), Some(b'-')) => {
+                return Ok(())
+            }
+            (Some(b), _) if b.is_ascii_whitespace() => return Ok(()),
+            _ => {}
         }
+        let problem = if self.touches_previous_token() {
+            "a `.` without spaces is field access or a qualified name"
+        } else {
+            "a `.` with no space after it needs a value before it, as in `r.x`"
+        };
+        Err(ParseError::new(
+            ErrorKind::Custom(format!(
+                "{problem}; write composition as `f . g`, and a field function as `\\r -> r.x`"
+            )),
+            Span::new(self.pos.offset, self.pos.offset + 1),
+        )
+        .fatal())
     }
 
     /// Classifies a `-` at the current position by its surrounding whitespace,
@@ -616,7 +622,7 @@ impl<'a> ParseState<'a> {
             return Ok(None);
         }
         if op.node == "." && self.pos.offset == op.span.end {
-            checkpoint.reject_tight_dot()?;
+            checkpoint.reject_unspaced_dot()?;
         }
         let operand = self.expr()?;
         self.expect_byte(b')')?;
@@ -1467,11 +1473,24 @@ mod tests {
     }
 
     #[test]
-    fn a_dot_with_a_space_beside_it_is_composition() {
-        for src in ["f . g", "f .g", "f. g", "f\n  . g"] {
+    fn a_dot_with_a_space_after_it_is_composition() {
+        for src in ["f . g", "f. g", "f\n  . g", "f.\n  g", "f{- c -}. g", "f.{- c -}g"] {
             assert_eq!(chain_ops(&ex(src)), ["."], "{src}");
         }
         assert_eq!(chain_ops(&ex("r.f . Map.lookup k . M.g")), [".", "."]);
+    }
+
+    #[test]
+    fn a_dot_with_a_space_only_before_it_is_rejected() {
+        for src in [
+            "map .x ps", "f .g", "f .Just", "f .M.g", "f .(g)", "f\n  .g", "f{- c -}.g", "(f .g)",
+            "(.x)", "( .x)", "(.(g))",
+        ] {
+            let e = err(src);
+            assert!(e.fatal, "{src}");
+            let message = e.render(src);
+            assert!(message.contains("`f . g`") && message.contains("`\\r -> r.x`"), "{message}");
+        }
     }
 
     #[test]
@@ -1745,9 +1764,10 @@ mod tests {
 
     #[test]
     fn a_dot_with_space_around_it_is_not_field_access() {
-        for src in ["p .x", "p. x", "p . x"] {
+        for src in ["p. x", "p . x"] {
             assert_eq!(chain_ops(&ex(src)), ["."], "{src}");
         }
+        assert!(err("p .x").fatal);
     }
 
     #[test]

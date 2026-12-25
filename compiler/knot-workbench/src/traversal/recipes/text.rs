@@ -1,6 +1,6 @@
 //! Checked byte-range relocation while composing and indenting source fragments.
 use super::*;
-pub(in crate::traversal) struct Text {
+pub(super) struct Text {
     pub text: String,
     pub locations: Vec<((u32, u32), Span)>,
     limit: usize,

@@ -45,7 +45,7 @@ use crate::constrain::{Constraint, LetMember};
 use crate::error::{TypeError, TypeErrorKind, UnifyError};
 use crate::interface::instance::{reduce, reduce_error_kind, InstanceTable, Residual};
 use crate::print::Printer;
-use crate::record::RecordTable;
+use crate::record::{Hidden, RecordInfo, RecordTable};
 use crate::ty::{Scheme, Structure};
 use crate::unify::{structure_children, unify};
 use crate::var::{Substitution, TypeVarId};
@@ -365,8 +365,14 @@ impl Solver<'_> {
         if self.sub.head_normal(f.record).is_none() && !self.sub.is_rigid(f.record) {
             return false;
         }
-        match self.records.field_of(self.sub, f.record, &f.field) {
-            Some(ty) => self.unify_or_report(f.span, f.result, ty),
+        let records = self.records;
+        let found = records.fields_of(self.sub, f.record);
+        let found = found.and_then(|(info, types)| Some((info, types[info.index(&f.field)?])));
+        match found {
+            Some((info, ty)) => {
+                self.check_field_scope(f.span, info, &f.field);
+                self.unify_or_report(f.span, f.result, ty)
+            }
             None => {
                 let ty = Printer::new().ty(self.sub, f.record);
                 self.error(
@@ -379,6 +385,20 @@ impl Solver<'_> {
             }
         }
         true
+    }
+
+    /// Reports `field` of the record `info` if it is not in scope.
+    fn check_field_scope(&mut self, span: Span, info: &RecordInfo, field: &str) {
+        let (Some(hidden), Ref::Imported { module, name }) = (info.hidden.get(field), &info.ty)
+        else {
+            return;
+        };
+        let (module, type_name, field) = (module.clone(), name.clone(), field.to_string());
+        let kind = match hidden {
+            Hidden::NotExported => TypeErrorKind::FieldNotExported { module, type_name, field },
+            Hidden::NotImported => TypeErrorKind::FieldNotImported { module, type_name, field },
+        };
+        self.error(span, kind);
     }
 
     /// Retries the waiting field constraints until none makes progress, then
@@ -438,7 +458,10 @@ impl Solver<'_> {
         self.unify_or_report(span, result, record);
         for (field, ty) in fields {
             match info.index(field) {
-                Some(index) => self.unify_or_report(span, args[index], *ty),
+                Some(index) => {
+                    self.check_field_scope(span, &info, field);
+                    self.unify_or_report(span, args[index], *ty)
+                }
                 None => {
                     let ty = Printer::new().ty(self.sub, record);
                     self.error(

@@ -1,7 +1,7 @@
 <!-- 🤖🤖🤖🤖🤖🤖 -->
 # Unravel design follow-ups
 
-Updated 2026-12-25 · Open work only.
+Updated 2026-11-26 · Open work only.
 
 The design itself is in [unravel-design.md](unravel-design.md). What works
 today, and what does not, is shown one case at a time by the
@@ -205,8 +205,10 @@ Not covered by the audit: inputs supplied by the host, and `IO` programs.
 
 ### Candidate, P0: granular pins, and `Sensitivity` built for real
 
-Priority: P0. This is the first candidate to build. Nothing below is built;
-the list rearrangement of §6 works on the pins the engine has today.
+Priority: P0. This is the first candidate to build. Nothing below is built.
+The paragraphs on the spine of a list literal, on deletion and on
+`SimpleListConstriction` describe the list rearrangement of pull request #142,
+which was reverted (§6). Read them as notes on that build.
 
 **The problem.** An unravel with several inputs sees each input as
 `Feed a`, so an input is pinned as a whole or not at
@@ -407,10 +409,10 @@ value. For those, a value that fits does not mean that nothing needs editing:
 - A request to remove a lash (see the candidate above) asks for a node with no
   stroke. A node whose lash sets the default stroke fits it already.
 
-The engine handles the list case by name. It looks through the type of each
-request for the Prelude's arranged list request and asks a Prelude function
-whether the request moves, deletes or inserts an element. No other type can
-take part.
+The list rearrangement of pull request #142, which was reverted (§6), handled
+the list case by name. Its engine looked through the type of each request for
+the Prelude's arranged list request and asked a Prelude function whether the
+request moves, deletes or inserts an element. No other type could take part.
 
 The proposal is one more method on `Constriction`, with a default:
 
@@ -586,8 +588,7 @@ to a different constructor is replacement by the engine (§0).
 ## 2. Sensitivity
 
 `Sensitivity a` is a stub type in the Prelude and the checker. Nothing is
-generated from it. Building it is part of the P0 candidate in §0, "granular
-pins, and `Sensitivity` built for real".
+generated from it.
 
 - Generate recursive `Sensitivity` request types and validators for records,
   tuples of any length and ADTs; use `ListConstriction` for lists. Specify the
@@ -750,9 +751,8 @@ Open:
   default spelling, and a naming scheme for "same function, different unravel".
   Making plain `map` grow needs the engine to look up `Default` optionally, so
   that element types without one still unravel.
-- **Insertion and reordering in the editor** (`04-05-insert-in-the-middle`,
-  `04-07-reorder-elements`). The request and the engine handle both; the
-  drawing app has no gesture for them. See the open items below.
+- **Insertion, deletion and reordering** (`04-05-insert-in-the-middle`,
+  `04-06-delete-an-element`, `04-07-reorder-elements`). See the proposal below.
 - **Branch choice** (`08-04-create-the-other-branch`). The default value fixes
   which branch of a callback runs, so creation only reaches outputs on that
   branch. Lifting this needs the engine to try other branches, not a different
@@ -765,65 +765,225 @@ Open:
   such as `\d -> f d` loses the inner function's stock; what the expression may
   refer to on a local lambda; several arguments take a tuple.
 
-### List requests that rearrange: what is still open
+### Proposal: a list request that says where each element came from
 
-The general list request, `ListConstriction`, is in the
-[design](unravel-design.md) (§7, List requests) and built: deletion,
+Today's list request, `ListConstriction`, describes the new list position by
+position. That is enough to say what the list should be, and `fits` only needs
+that. It is not enough to edit source well: asking `[a, b, c]` to become
+`[a, c]` reads as "change `b` into `c`, then drop the last element", so the
+engine rewrites `b`'s expression to look like `c` and throws `c`'s own
+expression away.
+
+The proposal has two request types for a list:
+
+| Type | Identifies an element by | Use it when |
+| --- | --- | --- |
+| `SimpleListConstriction s` | its position in the new list | the unravel keeps the list's shape, or only grows it at the end |
+| `ListConstriction s` | its index in the old list | the unravel can move, delete or insert elements |
+
+`SimpleListConstriction` is today's `ListConstriction` under a new name, with
+no other change. The name `ListConstriction` goes to the new type.
+
+```knot
+data SimpleListConstriction s
+    = AnyRemainder
+    | ExactEnd
+    | Prepend s (SimpleListConstriction s)
+
+data Placed s = From Int s | New s
+data ArrangedTail = ThenEnd | ThenRest
+
+data ListConstriction s
+    = Positional (SimpleListConstriction s)
+    | Arranged (List (Placed s)) ArrangedTail
+```
+
+- `From i s` is the element that was at index `i`, now fitting `s`.
+- `New s` is an element that did not exist.
+- `ThenEnd` deletes every old element that no `From` names.
+- `ThenRest` keeps every old element that no `From` names, in the old order,
+  after the listed elements.
+- An old index may appear in one `From` at most.
+- `Positional r` is a request that names no origins. It means what `r` means
+  today.
+
+Examples on `[a, b, c]`:
+
+| Gesture | Request |
+| --- | --- |
+| Delete `b` | `Arranged [From 0 any, From 2 any] ThenEnd` |
+| Swap the first two | `Arranged [From 1 any, From 0 any] ThenRest` |
+| Move `c` to the front | `Arranged [From 2 any] ThenRest` |
+| Insert after `a` | `Arranged [From 0 any, New s] ThenRest` |
+| Delete `b`, move `c` to the front and set its radius | `Arranged [From 2 (radius 6), From 0 any] ThenEnd` |
+| Set the third element's radius | `Positional (Prepend any (Prepend any (Prepend (radius 6) AnyRemainder)))` |
+
+`ListConstriction` is a `Constriction`:
+
+- `fits` checks the result only. For `Arranged` with `ThenEnd`, the new list
+  has one element per entry and each element fits its `s`. With `ThenRest`
+  the listed entries are a prefix of the new list. `fits` cannot check where
+  an element came from and does not need to.
+- `materialize` returns `Nothing` for an `Arranged` request that has a
+  `From` entry. `From 2 any` names an existing expression and not a value to
+  write. So an arrangement snags where there is no list to rearrange, for
+  example at a splice. An `Arranged` request of only `New` entries with
+  `ThenEnd` materializes when every entry does. `Positional r` materializes as
+  `r` does.
+
+Conversions between the two types:
+
+| From | To | Conversion |
+| --- | --- | --- |
+| `SimpleListConstriction` | `ListConstriction` | Wrap in `Positional`. Always succeeds and needs no list. |
+| `Positional r` | `Arranged` | A helper that takes the old list: position `i` inside the old list becomes `From i s`, a position past its end becomes `New s`, `ExactEnd` becomes `ThenEnd`, `AnyRemainder` becomes `ThenRest`. An unravel that handles arrangements calls this first and then has one case to handle. |
+| `ListConstriction` | `SimpleListConstriction` | Succeeds for `Positional r`, and for an `Arranged` request whose entries are `From 0`, `From 1`, ... in order with `New` entries only after them. Every other arrangement fails to convert, and the unravel snags: a function that keeps the list's shape cannot rearrange it. |
+
+`Sensitivity (List T)` becomes `ListConstriction (Sensitivity T)`, so the
+application can ask for moves and deletions. An unravel written for
+`SimpleListConstriction` receives its request through the conversion above,
+declared as a `FromSensitivity` instance. Both conversions narrow or keep the
+request, so they obey the conversion law.
+
+What each place does with an arrangement:
+
+| Where | Behaviour |
+| --- | --- |
+| A list literal | The engine rebuilds the literal: each `From i s` keeps expression `i` and unravels `s` into it; each `New s` is created (with a lasher, §0); the engine removes the expressions that the request deletes. |
+| `map` | `From i s` runs the callback's unravel on element `i` and passes `From i` on with the callback's answer. The arrangement of the input has the same shape. `New s` needs growth, so plain `map` snags and `growMap` creates from `default`. |
+| `<>` | Split by old index: entries from the left list stay left. A `New` between the two goes to the side the unravel prefers, informed by pins. An entry that moves from one side to the other snags. |
+| `filter` | `From i` maps back to the input index it came from. Deleting removes the input element. `New` snags: the unravel cannot know the element would pass. Elements that did not pass the filter keep their places. |
+| `reverse` | `From i` maps to index `n - 1 - i`, and the order of the entries reverses. |
+| A range or other computed list | Snags, as now. |
+
+Decisions this proposal makes that are open to change:
+
+- The powerful type has the short name. Most unravels in the Prelude are
+  written against the simple type, so the rename touches each of them (167
+  uses in 49 files on 2026-12-24).
+- There is no entry that deletes one element. Deleting one element of a long
+  list with `ThenRest` is not expressible; the request lists the survivors
+  with `ThenEnd`. A `Drop Int` entry would fix that and can be added later.
+- An old index appears once. Duplicating an element would need a decision on
+  whether the engine copies the source expression.
+
+Open questions:
+
+- How the application identifies elements. The drawing app keys nodes by
+  position today, so it has to send old indices from the scene it shows.
+- An unravel sees indices of its own output. Through a pipeline such as
+  `xs |> filter p |> map f`, each unravel rewrites the indices for its input.
+  Whether every list unravel in the Prelude can do that needs a pass over
+  them.
+- `Map`: deleting or inserting a key is the same idea keyed by key instead of
+  index. Decide lists first.
+- Editor gestures: delete, reorder in the layers view, insert at a position.
+
+Order to build it in: deletion on a list literal and through `map`, then
+reordering in the layers view, then insertion.
+
+### The proposal was built once and reverted
+
+Pull request #142 built the proposal above: the two types, deletion,
 reordering and insertion at a list literal and through `map`, `growMap`, `<>`,
-`filter` and `reverse`. Each list function has one unravel, on the general
-request, and the engine converts nothing. What remains:
+`filter` and `reverse`, and a Delete command in the drawing app. It was merged
+on 2026-12-25 and reverted the same day, because the open question in the next
+section showed that the request type needs more thought. The pull request
+holds the code, the specification text and corpus cases `200` to `303`.
 
-- **A `Drop` entry.** Deletion is said by leaving an index out under `ThenEnd`,
-  so deleting one element of a long list names every other element. An entry
-  that names the deleted index would make the request as small as the change
-  and let `ThenRest` delete too. It also gives an unravel a place to refuse one
-  deletion.
-- **Duplicates.** An index may appear once. Naming it twice would copy an
-  element's source, and it is refused as an invalid arrangement today. Decide
-  whether a copy is an arrangement or a `New` with a value.
-- **`Map` keys.** Deleting or inserting a key is the same idea keyed by key
-  instead of index. Lists came first.
-- **Makers for `New`.** A `New` element is written from `materialize` only. A
-  lasher or maker (§0) should be asked first, as it is for growth at the end.
-- **Passes and several candidate values.** A rearrangement is refused as
-  unsupported in a pass and when the edit has more than one candidate value,
-  because its indices name the list before the edit. Rewriting the indices
-  between passes would lift this. Until then a request that needs passes for
-  another reason cannot rearrange, and a rearrangement after the first output
-  of a request with several outputs is refused the same way.
-- **More unravels.** `take`, `drop`, `zipWith` and `concatMap` keep the list's
-  shape and snag on a rearrangement, as `:` does. `take` and `drop` can shift
-  indices; `concatMap` needs each output index traced to the input that
-  produced it.
-- **Callbacks.** The unravel generated for a callback answers with a new input
-  value. A list literal in a callback body takes a request that keeps the
-  list's shape, and a rearrangement inside the request for a callback's value
-  snags before the callback runs.
-- **An in-order arrangement that deletes or appends, inside a request for a
-  callback.** The engine snags before it runs a callback on a request that
-  holds a rearrangement. It tells by the entries alone, without the list: an
-  arrangement that names `From 0`, `From 1`, ... in order passes, and any
-  other snags, including one that only appends a `New` at the end.
-- **Deleting every element of a list with no type annotation** is refused as
-  a candidate that does not type check, because `[]` alone changes the
-  inferred type of the definition. It should be a snag.
-- **The cost of the general request.** A `Positional` request converts
-  without the old output: evaluation is lazy and the conversion returns before
-  it reads the list. What an edit pays, measured with `knot-bench` on the
-  pull request that made the change:
-  - Two more checked queries for an edit that reaches a list literal: one
-    unwraps `Positional`, and `fits` is checked at `SimpleListConstriction`
-    for the tail of the literal as well as at `ListConstriction`. A cons
-    unravel on the general request would remove both.
-  - Every edit pays for every global of the loaded libraries, in session setup
-    and in the linking of each query, whether or not the edit uses it. The
-    Prelude gained 48 globals, which adds about 0.1 ms to an edit of 0.6 ms
-    that touches no list. 60 unused functions added to the Prelude of `main`
-    add 0.07 ms to the same edit. Making setup and linking independent of the library's size is
-    engine work, not a change to the list request.
-- **Editor gestures.** The drawing app deletes the selected node. Reordering in
-  the layers view and inserting at a position are not built, and the app still
-  keys nodes by position.
+What that build found, for whoever builds it again:
+
+- **One unravel per list function.** Each list function had one `@unravel`,
+  typed on `ListConstriction`, and converted a positional request with a
+  Prelude helper. Two unravels per function were not needed.
+- **The engine still knew the type by name.** It looked for an arrangement
+  inside a request before it took the shortcut for a value that already fits,
+  at a list literal, at `head : tail`, and in the unravels it generates for
+  callbacks. The `alreadyFits` candidate in §0 removes the first of these.
+- **A rearrangement of read-only source is a snag,** with no shortcut for a
+  value that already fits. A request that changes nothing does take the
+  shortcut.
+- **Two arrangements of one literal** merge when they keep the same old
+  elements in the same order, and conflict otherwise. A change by position
+  from one use and a reorder from another use conflict by design. The use
+  that wants its change to follow the element says so with `From i s`.
+- **A repeated old index** is its own failure, an invalid arrangement, and
+  not a snag.
+- **A literal in a function body** is shared by every call. Deleting an
+  element for one call fails validation, and deleting it for every call is
+  accepted. A literal in a callback body takes no rearrangement.
+- **Not solved:** passes and several candidate values, because the indices
+  name the list before the edit; `take`, `drop`, `zipWith` and `concatMap`;
+  makers for `New`; deleting every element of a list with no type annotation,
+  which fails to type check instead of snagging.
+- **Cost.** Drags in the drawing app took 1 to 3% longer and small benchmark
+  edits about 10% longer. The causes were two more checked queries at each
+  list literal and 48 more Prelude globals, which every edit pays for in
+  session setup and linking.
+
+### Open question, needs more thought: a list request that does not care which elements exist
+
+The proposed `ListConstriction` cannot say "delete this element, and accept any
+other change to the list". Nothing here is decided. Do not build the proposal
+again, or add `Drop` or a new tail to it, until this question has an answer.
+
+The case that raised it is a list literal in a function body that several
+calls share:
+
+```
+row y = [circle 0 y, circle 10 y, circle 20 y]
+scene = row 0 <> row 50
+```
+
+The scene shows six circles and the source holds three. The only edit that
+deletes the middle circle of the first row removes `circle 10 y` from the
+literal, and that also deletes the middle circle of the second row. The
+drawing app of #142 sent
+`Arranged [From 0 s, From 2 s, From 3 s, From 4 s, From 5 s] ThenEnd`. The
+engine reran the program, found four circles where the request names five,
+and reported `ValidationFailed`. A request that deletes the middle circle of
+both rows is accepted.
+
+`From i s` has two parts, and only one of them can be left open:
+
+| Part | What it states | Can the request leave it open? |
+| --- | --- | --- |
+| `s` | the value of the element | Yes, with the "don't care" case of the element's constriction. |
+| `From i` at a position | old element `i` exists in the new list, at this position | No. |
+
+Neither tail leaves the unnamed elements open:
+
+| Tail | What it states about old elements that no entry names |
+| --- | --- |
+| `ThenEnd` | The edit deletes them, and the new list has exactly as many elements as the request has entries. |
+| `ThenRest` | The edit keeps them, after the entries, in their old order. |
+
+Questions to answer before any change:
+
+- **What the request states.** One reading is "old element 1 is gone and
+  every other element is open". Another is "old element 1 is gone, the
+  elements I name are kept, and the others are open". The first is `Drop 1`
+  with a tail that accepts anything. The second needs entries that are open
+  about existence.
+- **How a list function splits an open request.** `<>` sends each list the
+  entries whose old index came from it. An open tail has no index, so `<>`
+  needs a way to decide which list receives it, and `map`, `filter` and
+  `reverse` need an answer too.
+- **How open requests converge.** Two calls of `row` send the same literal two
+  requests. The engine of #142 merged them only when they keep the same old
+  elements in the same order. An open request has to merge with a delete, or
+  the second call's "anything" conflicts with the first call's delete.
+- **What `fits` checks.** `fits` ignores indices and looks at the new list
+  only. A request that is open about existence fits almost every list, so the
+  check after the rerun no longer catches an edit that went wrong.
+- **Whether the request type is the place for it.** The drawing app could
+  send the exact request first and, when the engine refuses, ask for every
+  element that shares the same source to be deleted, after telling the user
+  how many other shapes go. That needs the app to know which output elements
+  share a source element, and no change to the proposed `ListConstriction`.
+- **How this meets the P0 work on pins.** A pin on part of a list says which
+  elements an edit must leave alone, which is the opposite statement from the
+  same kind of request. Design the two together.
 
 ## 7. Source edits
 

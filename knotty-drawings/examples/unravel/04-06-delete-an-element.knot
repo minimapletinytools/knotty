@@ -1,11 +1,9 @@
 -- story: Delete an element
 -- group: 4. Lists
--- status: works
--- try: Select the middle circle and press Delete, or use the Delete button above the layers list.
---   Its line leaves the source and the other two circles stay as written.
--- check: delete 1
--- source: [ circle 50 80 18 |> set_fill tomato
--- source: , circle 190 80 18 |> set_fill tomato
+-- status: needs-work
+-- try: There is no delete. Removing a shape means editing the source by hand.
+-- note: Unravel rules keep or grow a list's length. A shorter list is not something a request can
+--   ask for yet.
 module Story where
 
 import KnottyDrawings

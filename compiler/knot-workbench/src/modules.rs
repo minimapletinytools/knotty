@@ -5,7 +5,7 @@ use knot_canonical::{
 };
 use knot_checker::{
     host::HostDeclarations,
-    modules::{exported_names, select_exports, CheckedInterface},
+    modules::{check_import_list, exported_names, CheckedInterface},
     program::TypedProgram,
 };
 use knot_syntax::ast::decl::{Decl, Exports, Fixity, Import, ImportNames, Module};
@@ -16,7 +16,9 @@ use std::{
 };
 
 /// Extra imports, each a module and its qualifier, are added to the AST as
-/// qualified imports; suffix declarations are appended verbatim.
+/// qualified imports; suffix declarations are appended verbatim. The extra
+/// imports bring no record fields into scope, so the entry's own field uses are
+/// checked against its own imports. The suffix cannot use those fields either.
 /// Original source bytes and their offsets never move.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct EntryExtension {
@@ -132,6 +134,7 @@ impl ModuleGraph {
                 qualified: true,
                 alias: Some(alias.clone()),
                 names: ImportNames::All,
+                generated: true,
             });
         }
         let mut loader = Loader {
@@ -333,14 +336,14 @@ impl Loader<'_> {
         for import in imports {
             self.dependency(&import.module)?;
             if let ImportNames::Only(names) | ImportNames::Hiding(names) = &import.names {
-                select_exports(
+                check_import_list(
                     &Registry {
                         modules: &self.modules,
                         hosts: self.hosts,
                     }
                     .exports(&import.module)
                     .expect("loaded import"),
-                    &Exports::Some(names.clone()),
+                    names,
                 )
                 .map_err(|e| {
                     format!(

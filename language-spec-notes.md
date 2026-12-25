@@ -96,12 +96,16 @@ layout and diagnostic columns count Unicode scalars.
 Operators are maximal runs of `! # $ % & * + - . / : < = > ? ^ | ~`, except reserved
 `=`, `|`, `->`, `<-`, `::`, `=>`, `..`. User `:`-leading operators are ordinary functions.
 
-A `.` or `@` with no space on either side is not an operator:
+The spaces around a `.` decide its meaning, as with GHC's `OverloadedRecordDot`:
 
-- `record.field` is field access (§5.4) and `Module.name` is a qualified name.
-  `f . g` and `f.g` therefore differ; write composition with spaces.
-- `name@pattern` is an as-pattern (§8.1). `@name` after a space or an opening
-  bracket starts an annotation (§15).
+| Written | Meaning |
+|---|---|
+| `r.x`, `M.name` | field access (§5.4) or a qualified name |
+| `f . g`, `f. g` | composition |
+| `f .x`, `(.x)` | parse error; write `f . g`, or `\r -> r.x` for a field function |
+
+`name@pattern` is an as-pattern (§8.1). `@name` after a space or an opening
+bracket starts an annotation (§15).
 
 Reserved words: `module`, `import`, `data`, `type`, `let`, `in`,
 `if`, `then`, `else`, `case`, `of`, `do`, `deriving`, `class`, `where`,
@@ -175,9 +179,8 @@ c2 = c { center.x = 0.0 }
 - The constructor is also an ordinary function of the fields in declaration
   order: `Point 1.0 2.0`.
 - Several types may use the same field name. A field is not a function, so the
-  name stays free for other definitions. No `.field` accessor-function syntax;
-  use `\record -> record.field`. A `.` after a space composes, so `map .x ps` is
-  `map . (x ps)`.
+  name stays free for other definitions. Unlike GHC, there is no `(.field)`
+  accessor function; use `\record -> record.field`.
 - In `e.field` and `e { field = value }` the type of `e` must already be
   known from a signature, a constructor or a pattern. Otherwise it is an
   error that asks for a signature. There is no `HasField`-style constraint.
@@ -185,8 +188,9 @@ c2 = c { center.x = 0.0 }
   It binds tighter than application: `f r { x = 1 }` is `f (r { x = 1 })`.
 - `r { a.b = v }` is shorthand for `r { a = r.a { b = v } }`, to any depth.
 - Only a type with a single constructor may name its fields.
-- Another module can use a record's fields exactly when the record's module
-  exports the constructor (§14.1).
+- Another module can use a field, in access, update, construction or a pattern,
+  only if the record's module exports it (§14.1) and an import brings it in
+  (§14.2). Positional construction and patterns need only the constructor.
 
 ### 5.5 Tuples
 
@@ -443,7 +447,7 @@ class Constriction s t where
 Builtins: `Eq t => Constriction t t` (exact), `Constriction (Maybe t) t`
 (optional exact), and `Constriction (List t) t` (alternatives); the latter two also
 require `Eq t`. Authors can add relations such as
-`Constriction s t => Constriction (SimpleListConstriction s) (List t)`.
+`Constriction s t => Constriction (ListConstriction s) (List t)`.
 
 The compiler also supplies fieldwise `Constriction` for equal-arity tuples,
 recursively using component relations. Identical constraint/value types keep exact
@@ -524,13 +528,17 @@ Without the list, `module Geometry where` exports all local names. `Shape`
 exports the type alone; `Shape(..)` includes constructors. Re-exporting imported
 names is unsupported.
 
-A record's fields follow its constructor. `Point(..)` lets importers build,
-match, read and update a `Point`; `Point` alone makes it opaque, and `p.x` is an
-error outside its module. Fields are not listed themselves, in exports or
-imports. An importer's own list does not hide fields: after
-`import Geometry (origin)`, `origin.x` works, although `Point { x = 1 }` needs
-the constructor's name in scope. GHC differs here and requires the field to be
-imported.
+A record's fields are listed with its type, like constructors, as in GHC:
+
+| Item | Constructor | Fields |
+|---|---|---|
+| `Point` | no | none |
+| `Point(..)` | yes | all |
+| `Point(Point)` | yes | none |
+| `Point(Point, x)` | yes | `x` |
+| `Point(x)` | no | `x` |
+
+In an export list, a field name outside a `T(...)` item is an error.
 
 ### 14.2 Imports
 
@@ -546,6 +554,16 @@ import Drawing hiding (circle)
 - `qualified` gives only the qualified names. `as M` changes the qualifier.
 - A list brings in only the names in it; `hiding` brings in all but those.
   Operators use parentheses: `import Vector ((+++))`.
+- Both lists take the items of §14.1. After `import Geometry (origin)`,
+  `origin.x` is an error; `import Geometry (Point(x), origin)` allows it.
+  `hiding (Point(x))` hides the type `Point` and `x`; `hiding (Point)` hides the
+  type and the constructor, but no fields.
+- A bare name in either list covers every export spelled that way: the field `x`
+  of each type that exports one, and a value `x`. `import Geometry (x, origin)`
+  allows `origin.x` without importing the type `Point`.
+- A field is in scope if any import brings it in, `qualified` or not: `p.x`
+  works after `import qualified Geometry`. Knot has no `p { Geometry.x = 1 }`,
+  so `p { x = 1 }` works there too, unlike in GHC.
 - An unqualified name that two imports provide, or an import and the Prelude,
   is an error where it is used. Qualify it, or leave it out with a list or
   `hiding`. A definition in the module itself still shadows the Prelude (§12).
@@ -811,8 +829,11 @@ reported separately; see the [runtime guide](compiler/twine/README.md).
 - Structured logging and richer application IO; basic console IO already works.
 - Whether to add range syntax or user constructor operators. Today use
   `enumFromTo`, and user `:`-leading operators remain functions.
+- Qualified field names in record braces, `p { M.x = v }` and
+  `M.Point { M.x = 1 }`. GHC requires them after a qualified-only import. Knot
+  finds a field by the record's type, so it accepts the unqualified form (§14.2);
+  it could accept the qualified one too.
 - Syntax still undecided:
-  - A trailing `'` in names, as in Haskell.
   - `newtype`.
   - `[a]` beside `List a` in types.
   - A `Rational` type (it could live in the Prelude).

@@ -13,7 +13,7 @@ use std::{collections::HashMap, sync::Arc};
 use crate::interface::instance::InstanceTable;
 use crate::modules::CheckedInterface;
 use knot_canonical::ast::{CDecl, Ref};
-use knot_syntax::span::Spanned;
+use knot_syntax::{ast::decl::Import, span::Spanned};
 
 use crate::constrain::decl::{constrain_program, seed_user_constructors, ConstrainedModule};
 use crate::error::TypeError;
@@ -137,7 +137,7 @@ fn check_decls_state_with_hosts(
     is_prelude: bool,
     hosts: &crate::host::HostDeclarations,
 ) -> CheckedModule {
-    check_decls_with_imports(decls, is_prelude, hosts, &[])
+    check_decls_with_imports(decls, &[], is_prelude, hosts, &[])
 }
 
 /// Check against owned dependency interfaces, freshening all imported schemes.
@@ -149,18 +149,19 @@ pub fn check_program_with_imports(
 ) -> Result<crate::program::TypedProgram, CheckReport> {
     crate::program::export(
         module,
-        check_decls_with_imports(&module.decls, false, hosts, imports),
+        check_decls_with_imports(&module.decls, &module.imports, false, hosts, imports),
     )
 }
 
 fn check_decls_with_imports(
     decls: &[Spanned<CDecl>],
+    import_decls: &[Import],
     is_prelude: bool,
     hosts: &crate::host::HostDeclarations,
     imports: &[&crate::modules::CheckedInterface],
 ) -> CheckedModule {
     let scope = ImportScope::new(imports);
-    check_in_scope(decls, is_prelude, hosts, imports, &scope)
+    check_in_scope(decls, import_decls, is_prelude, hosts, imports, &scope)
 }
 
 /// Immutable import evidence for a batch of modules checked against the same
@@ -188,7 +189,7 @@ impl PreparedImports {
         let imports = self.interfaces.iter().map(Arc::as_ref).collect::<Vec<_>>();
         crate::program::export(
             module,
-            check_in_scope(&module.decls, false, hosts, &imports, &self.scope),
+            check_in_scope(&module.decls, &module.imports, false, hosts, &imports, &self.scope),
         )
     }
 }
@@ -218,6 +219,7 @@ impl ImportScope {
 
 fn check_in_scope(
     decls: &[Spanned<CDecl>],
+    import_decls: &[Import],
     is_prelude: bool,
     hosts: &crate::host::HostDeclarations,
     imports: &[&CheckedInterface],
@@ -252,7 +254,7 @@ fn check_in_scope(
             }
         }
     }
-    let records = RecordTable::for_module(decls, imports, |name| {
+    let records = RecordTable::for_module(decls, import_decls, imports, |name| {
         if is_prelude {
             Ref::Builtin(name.to_string())
         } else {

@@ -78,32 +78,6 @@ impl Compiler<'_, '_> {
             .ok_or(EditError::RuleFailed)?;
         self.unravel_apply(&rule, children, input, forward)
     }
-    /// Unravel a `ListConstriction` request at a list literal or `head : tail`
-    /// in generated callback code. That code keeps a list's shape: it takes a
-    /// request that converts to a positional one, and fails for one that
-    /// rearranges the list. A call is given the request as it is.
-    pub(super) fn list_request(
-        &mut self,
-        site: Site,
-        request: &Ty,
-        element: &Ty,
-    ) -> Result<Node, EditError> {
-        let simple = Ty::Named("SimpleListConstriction".into(), vec![element.clone()]);
-        let child = self.emit(site, &simple)?;
-        let name = format!("{}Positional", child.unravel);
-        let result = Ty::Tuple(vec![
-            self.input.clone(),
-            Ty::Function(
-                Box::new(self.input.clone()),
-                Box::new(Ty::Named("Bool".into(), vec![])),
-            ),
-        ]);
-        self.declarations.push_str(&format!("{name} :: {} -> {} -> {} -> {}\n{name} input current request = case Prelude.makeSimpleListConstrictionFromListConstriction ({} {}) request of\n  Nothing -> Nothing\n  Just simple -> {} input current simple\n", Ty::feed(&self.input).source(), self.input.source(), request.source(), optional(result).source(), child.forward, self.current_value(), child.unravel));
-        Ok(Node {
-            unravel: name,
-            ..child
-        })
-    }
     pub(super) fn field(&mut self, site: Site, request: &Ty) -> Result<Node, EditError> {
         if let Some(inner) = field_requests::payload(request) {
             let child = self.emit(site, inner)?;

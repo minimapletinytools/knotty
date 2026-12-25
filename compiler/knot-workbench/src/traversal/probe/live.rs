@@ -579,18 +579,6 @@ impl Probes {
             decode(session.runtime_mut(), shell, 0, &mut 0)
         })
     }
-    /// True if `value` holds a list arrangement that can move, delete or
-    /// insert an element. See `holds_rearrangement`.
-    pub(in crate::traversal) fn holds_rearrangement_live(
-        &mut self,
-        value: &TypedValue,
-        below_root: bool,
-    ) -> Result<bool, EditError> {
-        self.with_live(|session| {
-            let shell = session.force(value).map_err(operation_error)?;
-            holds_rearrangement(session.runtime_mut(), shell, below_root)
-        })
-    }
     pub(in crate::traversal) fn materialize_live(
         &mut self,
         value: &TypedValue,
@@ -603,14 +591,20 @@ impl Probes {
             .saturating_sub(self.materialized_values);
         let before = remaining;
         let bytes = self.limits.source_bytes;
-        let records = self.context.records.clone();
+        let context = self.context.clone();
+        let program = context
+            .type_modules
+            .iter()
+            .find(|program| program.canonical.name == module.name)
+            .ok_or_else(|| EditError::Internal("edited module is not loaded".into()))?;
         let result = self.with_live(|session| {
             let root = session.force(value).map_err(operation_error)?;
             materialization::read(
                 session.runtime_mut(),
                 root,
                 module,
-                &records,
+                &context.records,
+                &program.records,
                 &mut remaining,
                 bytes,
             )

@@ -29,9 +29,6 @@ pub enum EditError {
     /// `Int` literal past the largest `Int`. The engine refuses the request
     /// before it unravels anything.
     OutOfRange(String),
-    /// The request arranges a list by an index it names twice, or by an
-    /// index the list does not have. The message says which, with the index.
-    InvalidArrangement(String),
     Runtime(Outcome),
     SourceTooLarge,
     StaleRevision,

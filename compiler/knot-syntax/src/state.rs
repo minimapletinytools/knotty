@@ -134,7 +134,9 @@ impl<'a> ParseState<'a> {
     pub(crate) fn touches_previous_token(&self) -> bool {
         self.pos.offset > 0
             && match self.src[self.pos.offset as usize - 1] {
-                b')' | b']' | b'}' | b'"' | b'\'' | b'_' => true,
+                // The `}` of a comment's `-}` ends no token.
+                b'}' => self.pos.offset < 2 || self.src[self.pos.offset as usize - 2] != b'-',
+                b')' | b']' | b'"' | b'\'' | b'_' => true,
                 b => b.is_ascii_alphanumeric() || !b.is_ascii(),
             }
     }

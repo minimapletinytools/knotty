@@ -4,6 +4,7 @@ use crate::{
     interface::instance::InstanceEntry,
     kind::Kind,
     program::TypedProgram,
+    record::Hidden,
     solve::{SchemeEnv, SchemeKey},
     ty::{Scheme, Structure},
     var::{Substitution, TypeVarId},
@@ -22,8 +23,12 @@ pub struct CheckedInterface {
     pub aliases: HashMap<String, (Vec<String>, CType)>,
     pub fixities: HashMap<String, Fixity>,
     pub constructors: HashMap<String, CtorInfo>,
-    /// The records whose constructor is exported, as an importer names them.
+    /// Every record the module declares, as an importer names them. Each one
+    /// marks the fields that the module does not export.
     pub records: Vec<crate::record::RecordInfo>,
+    /// The name and arity of every constructor of each type that exports one,
+    /// including the constructors the module hides.
+    pub(crate) variants: Vec<Vec<(String, usize)>>,
     pub(crate) kinds: HashMap<Ref, Kind>,
     pub(crate) instances: Vec<(String, Ref, InstanceEntry)>,
     substitution: Substitution,
@@ -44,8 +49,11 @@ pub fn exported_names(raw: &Module) -> Result<ModuleInterface, String> {
             Decl::TypeAlias(n, _, _) => {
                 all.types.insert(n.clone());
             }
-            Decl::TypeDecl(n, _, variants, _, _) => {
+            Decl::TypeDecl(n, _, variants, _, fields) => {
                 all.types.insert(n.clone());
+                if let Some(fields) = fields {
+                    all.fields.insert(n.clone(), fields.clone());
+                }
                 all.constructors
                     .insert(n.clone(), variants.iter().map(|(n, _)| n.clone()).collect());
             }
@@ -58,47 +66,118 @@ pub fn exported_names(raw: &Module) -> Result<ModuleInterface, String> {
     select_exports(&all, &raw.exports)
 }
 
-/// Return the exports that `list` names, or an error for a name that isn't
-/// among them or is listed twice. Import and `hiding` lists are checked with
-/// this too, even if a name is never used.
+/// Return the names in `all` that the export list `list` names, or an error for
+/// a name that isn't among them or is listed twice.
 pub fn select_exports(
     all: &ModuleInterface,
     list: &Exports,
 ) -> Result<ModuleInterface, String> {
-    let Exports::Some(items) = list else {
-        return Ok(all.clone());
-    };
+    match list {
+        Exports::Some(items) => select(all, items, false),
+        _ => Ok(all.clone()),
+    }
+}
+
+/// Return an error if an import or `hiding` list names something that isn't in
+/// `exports`, or names it twice. Unlike an export list, it may name a field
+/// without its type.
+pub fn check_import_list(exports: &ModuleInterface, items: &[ExposedItem]) -> Result<(), String> {
+    select(exports, items, true).map(drop)
+}
+
+/// Return the names in `all` that `items` names. If `bare_fields` is true, a
+/// lowercase name also selects the field of that name of every type.
+fn select(
+    all: &ModuleInterface,
+    items: &[ExposedItem],
+    bare_fields: bool,
+) -> Result<ModuleInterface, String> {
     let mut result = ModuleInterface::default();
     let mut seen = HashSet::new();
     for item in items {
         let (space, name) = match item {
             ExposedItem::Value(n) => ("value", n),
-            ExposedItem::TypeOnly(n) | ExposedItem::TypeWithVariants(n) => ("type", n),
+            ExposedItem::TypeOnly(n)
+            | ExposedItem::TypeWithVariants(n)
+            | ExposedItem::TypeWithItems(n, _) => ("type", n),
         };
         if !seen.insert((space, name)) {
             return Err(format!("duplicate {space} {name}"));
         }
         match item {
+            ExposedItem::Value(n) if bare_fields && field_owner(all, n).is_some() => {
+                if all.values.contains(n) {
+                    result.values.insert(n.clone());
+                }
+                for (ty, _) in all.fields.iter().filter(|(_, fields)| fields.contains(n)) {
+                    let selected = result.fields.entry(ty.clone()).or_default();
+                    if !selected.contains(n) {
+                        selected.push(n.clone());
+                    }
+                }
+            }
             ExposedItem::Value(n) if all.values.contains(n) => {
                 result.values.insert(n.clone());
             }
             ExposedItem::TypeOnly(n) if all.types.contains(n) => {
                 result.types.insert(n.clone());
             }
-            ExposedItem::TypeWithVariants(n) if all.constructors.contains_key(n) => {
+            ExposedItem::TypeWithVariants(n)
+                if all.constructors.contains_key(n) || all.fields.contains_key(n) =>
+            {
                 result.types.insert(n.clone());
-                result
-                    .constructors
-                    .insert(n.clone(), all.constructors[n].clone());
+                if let Some(constructors) = all.constructors.get(n) {
+                    result.constructors.insert(n.clone(), constructors.clone());
+                }
+                if let Some(fields) = all.fields.get(n) {
+                    result.fields.insert(n.clone(), fields.clone());
+                }
+            }
+            ExposedItem::TypeWithItems(n, items) if all.types.contains(n) => {
+                result.types.insert(n.clone());
+                for (i, item) in items.iter().enumerate() {
+                    if items[..i].contains(item) {
+                        return Err(format!("duplicate {item} in {n}(...)"));
+                    }
+                    let has = |table: &HashMap<String, Vec<String>>| {
+                        table.get(n).is_some_and(|names| names.contains(item))
+                    };
+                    let table = if has(&all.constructors) {
+                        &mut result.constructors
+                    } else if has(&all.fields) {
+                        &mut result.fields
+                    } else {
+                        return Err(format!(
+                            "{item} is not an exported constructor or field of type {n}"
+                        ));
+                    };
+                    table.entry(n.clone()).or_default().push(item.clone());
+                }
+            }
+            ExposedItem::Value(field) if field_owner(all, field).is_some() => {
+                let owner = field_owner(all, field).expect("checked by the guard");
+                return Err(format!(
+                    "value {field} is not exported; {field} is a field, so list it with its \
+                     type, as {owner}({field})"
+                ));
             }
             _ => {
                 return Err(format!(
-                    "{space} {name} is not exported (or its constructors are hidden)"
+                    "{space} {name} is not exported (or its constructors and fields are hidden)"
                 ))
             }
         }
     }
     Ok(result)
+}
+
+/// The first type, by name, that has a field `field`.
+fn field_owner<'a>(all: &'a ModuleInterface, field: &str) -> Option<&'a String> {
+    all.fields
+        .iter()
+        .filter(|(_, fields)| fields.iter().any(|f| f == field))
+        .map(|(ty, _)| ty)
+        .min()
 }
 
 fn qualify(r: &Ref, module: &[String]) -> Ref {
@@ -138,6 +217,7 @@ impl CheckedInterface {
         let mut aliases = HashMap::new();
         let mut constructors = HashMap::new();
         let mut records = Vec::new();
+        let mut coverage = Vec::new();
         for d in &program.canonical.decls {
             match &d.node {
                 CDecl::TypeAlias(n, ps, body) if exports.types.contains(n) => {
@@ -148,13 +228,16 @@ impl CheckedInterface {
                         module: raw.name.clone(),
                         name: name.to_string(),
                     };
-                    if let (Some(names), Some(true)) = (
-                        record,
-                        exports
-                            .constructors
-                            .get(n)
-                            .map(|cs| cs.contains(&variants[0].0)),
-                    ) {
+                    if exports.constructors.contains_key(n) {
+                        coverage.push(
+                            variants
+                                .iter()
+                                .map(|(ctor, fields)| (ctor.clone(), fields.len()))
+                                .collect(),
+                        );
+                    }
+                    if let Some(names) = record {
+                        let exported = exports.fields.get(n);
                         records.push(crate::record::RecordInfo {
                             ty: imported(n),
                             ctor: imported(&variants[0].0),
@@ -163,6 +246,11 @@ impl CheckedInterface {
                                 .iter()
                                 .cloned()
                                 .zip(variants[0].1.iter().map(|t| qualify_type(t, &raw.name)))
+                                .collect(),
+                            hidden: names
+                                .iter()
+                                .filter(|f| !exported.is_some_and(|fields| fields.contains(f)))
+                                .map(|f| (f.clone(), Hidden::NotExported))
                                 .collect(),
                         });
                     }
@@ -261,6 +349,7 @@ impl CheckedInterface {
             fixities,
             constructors,
             records,
+            variants: coverage,
             instances,
             kinds: program
                 .kinds

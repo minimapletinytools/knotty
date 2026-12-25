@@ -61,7 +61,8 @@ impl CtorInfo {
 }
 
 /// What another module actually exports, when known. `constructors` maps a
-/// *type* name to its variant names (for expanding a `Foo(..)` list item).
+/// *type* name to its exported variant names (for expanding a `Foo(..)` list
+/// item), and `fields` maps it to its exported record fields.
 ///
 /// Exported operators are plain `values` (`"+++"`). Additional alias, fixity
 /// and constructor metadata comes from the corresponding ModuleRegistry methods.
@@ -70,6 +71,7 @@ pub struct ModuleInterface {
     pub values: HashSet<String>,
     pub types: HashSet<String>,
     pub constructors: HashMap<String, Vec<String>>,
+    pub fields: HashMap<String, Vec<String>>,
 }
 
 /// Export metadata is treated as a snapshot for one name-resolution pass.
@@ -111,9 +113,17 @@ fn listed(
             (Namespace::Value, ExposedItem::Value(n)) => n == name,
             (
                 Namespace::Type,
-                ExposedItem::TypeOnly(n) | ExposedItem::TypeWithVariants(n),
+                ExposedItem::TypeOnly(n)
+                | ExposedItem::TypeWithVariants(n)
+                | ExposedItem::TypeWithItems(n, _),
             ) => n == name,
             (Namespace::Ctor, ExposedItem::TypeOnly(n)) => hiding && n == name,
+            (Namespace::Ctor, ExposedItem::TypeWithItems(t, items)) => {
+                items.iter().any(|i| i == name)
+                    && known.is_none_or(|iface| {
+                        iface.constructors.get(t).is_some_and(|cs| cs.iter().any(|c| c == name))
+                    })
+            }
             (Namespace::Ctor, ExposedItem::TypeWithVariants(t)) => match known {
                 Some(iface) => iface
                     .constructors
@@ -145,6 +155,25 @@ fn admits(
         ImportNames::All => true,
         ImportNames::Only(items) => listed(items, name, namespace, known, false) != Listed::No,
         ImportNames::Hiding(items) => listed(items, name, namespace, known, true) != Listed::Yes,
+    }
+}
+
+/// True if an import with this list brings in field `field` of type `ty`, given
+/// that the module exports it.
+pub fn admits_field(names: &ImportNames, ty: &str, field: &str) -> bool {
+    let listed = |items: &[ExposedItem]| {
+        items.iter().any(|item| match item {
+            ExposedItem::TypeWithVariants(t) => t == ty,
+            ExposedItem::TypeWithItems(t, items) => t == ty && items.iter().any(|i| i == field),
+            // A bare name covers the field of that name of every type.
+            ExposedItem::Value(n) => n == field,
+            ExposedItem::TypeOnly(_) => false,
+        })
+    };
+    match names {
+        ImportNames::All => true,
+        ImportNames::Only(items) => listed(items),
+        ImportNames::Hiding(items) => !listed(items),
     }
 }
 
@@ -633,6 +662,7 @@ mod tests {
                 values: ["value".into()].into(),
                 types: ["Thing".into()].into(),
                 constructors: [("Thing".into(), vec!["Make".into()])].into(),
+                ..Default::default()
             })),
         };
         let mut env = Env::for_module(&module.imports, Some(&registry));
@@ -757,6 +787,7 @@ mod tests {
                 values: ["value".into(), "map".into()].into(),
                 types: ["Thing".into()].into(),
                 constructors: [("Thing".into(), vec!["Make".into()])].into(),
+                ..Default::default()
             })),
         };
         check(Env::for_module(&module.imports, Some(&registry)));

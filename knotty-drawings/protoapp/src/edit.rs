@@ -3,8 +3,6 @@
 //! This is the app's single integration point for pullbacks and undo.
 mod creation;
 pub use creation::{CreateCircleRequest, CreateShapeRequest};
-mod deletion;
-pub use deletion::DeleteRequest;
 mod graph;
 pub use graph::GraphEdit;
 mod geometry;
@@ -77,9 +75,13 @@ const PREVIEW_EDITABLE: &[&str] = &[
 ];
 
 /// Drawing policy and materialization instances are Knot declarations. This host
-/// registration attaches the standard cons unravel and the drawing's constructor unravels.
+/// registration attaches the custom additions rule before the standard cons rule.
 pub fn new_engine() -> Result<SourceEditor, EditError> {
     Ok(SourceEditor::new()?.with_constructor_rules(vec![
+        ConstructorRule {
+            constructor: knot_core::prelude(":"),
+            expression: "DrawingUnravel.unravelShapeAdditions".into(),
+        },
         ConstructorRule {
             constructor: knot_core::prelude(":"),
             expression: "Prelude.unravelListCons".into(),
@@ -283,7 +285,6 @@ fn edit_error(error: EditError) -> String {
         EditError::Unsupported(reason) => reason,
         EditError::OutOfBudget(reason) => format!("This edit is too large for the editor's limits ({reason}). The source was left unchanged."),
         EditError::OutOfRange(reason) => format!("This value is out of range: {reason}. The source was left unchanged."),
-        EditError::InvalidArrangement(reason) => format!("This list cannot be arranged as asked: {reason}. The source was left unchanged."),
         other => other.to_string(),
     }
 }

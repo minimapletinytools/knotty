@@ -12,7 +12,6 @@ mod higher_order;
 mod lash;
 pub use lash::Lashing;
 use lash::{cleat_name, has, input_key};
-mod list_arrangement;
 mod list_route;
 mod passes;
 mod locks;
@@ -497,8 +496,6 @@ impl SourceEditor {
             patches: BTreeMap::new(),
             replacements: BTreeMap::new(),
             recipes: BTreeMap::new(),
-            arrangements: BTreeMap::new(),
-            positional: BTreeMap::new(),
             patch_locations: BTreeMap::new(),
             changed_spans: Default::default(),
             visits: 0,
@@ -852,11 +849,6 @@ struct Walker<'a> {
     patches: BTreeMap<(u32, u32), LiteralPatch>,
     replacements: BTreeMap<(u32, u32), Spanned<CExpr>>,
     recipes: BTreeMap<(u32, u32), recipes::PendingRecipe>,
-    /// The list literals this traversal rebuilds, by span.
-    arrangements: BTreeMap<(u32, u32), list_arrangement::Pending>,
-    /// The positional requests that reached each list literal written in
-    /// source, by the literal's span.
-    positional: BTreeMap<(u32, u32), Vec<(TypedValue, Ty)>>,
     patch_locations: recipes::Locations,
     changed_spans: std::collections::BTreeSet<(u32, u32)>,
     visits: usize,
@@ -1179,11 +1171,7 @@ impl Walker<'_> {
         loop {
             self.visit_site()?;
             self.obligations.push((s.clone(), r.clone(), t.clone()));
-            // A request that rearranges a list is carried to the place that
-            // rearranges it: `fits` sees the new list only, so a list whose
-            // elements are to change places fits already.
-            let rearranges = list_arrangement::element(&t).is_some() && self.rearranges(&s, &r)?;
-            if !rearranges && self.fits(&s, &r, &t)? && !self.holds_arrangement(&r, &t)? {
+            if self.fits(&s, &r, &t)? {
                 // An exact request that already fits is left alone for the
                 // rest of this pass, so a later request cannot break it. A
                 // request that asks for nothing (`Nothing`) holds nothing.
@@ -1576,19 +1564,6 @@ impl Walker<'_> {
         request: TypedValue,
         request_type: Ty,
     ) -> Result<(), EditError> {
-        let (request, request_type) = match list_arrangement::element(&request_type).cloned() {
-            None => (request, request_type),
-            Some(element) => {
-                match self.open_list_request(site, request, request_type, &element)? {
-                    list_arrangement::Opened::Simple(request, ty) => (request, ty),
-                    list_arrangement::Opened::Rearranges(request, ty) => {
-                        return self.arrange_list(site, request, ty)
-                    }
-                    list_arrangement::Opened::Replaced => return Ok(()),
-                }
-            }
-        };
-        self.note_positional(site, &request, &request_type)?;
         let Some(fields) = site.list_fields() else {
             return self.materialize(site, &request, &request_type);
         };
@@ -1613,16 +1588,6 @@ impl Walker<'_> {
             self.cleat(&s, name)?;
         }
         if call.definition.is_none() {
-            // `head : tail` takes the positional request. It has no list
-            // literal to rebuild, so a request that rearranges snags.
-            let (r, t) = match list_arrangement::element(&t).cloned() {
-                None => (r, t),
-                Some(element) => match self.open_list_request(&s, r, t, &element)? {
-                    list_arrangement::Opened::Simple(r, t) => (r, t),
-                    list_arrangement::Opened::Rearranges(_, _) => return self.snag(&s),
-                    list_arrangement::Opened::Replaced => return Ok(()),
-                },
-            };
             return self.constructor(&s, call.name, call.args, r, t, call.output);
         }
         let name = call.name.clone();
@@ -1630,14 +1595,6 @@ impl Walker<'_> {
             || !call.bodies.is_empty()
             || call.has_companions()
         {
-            // A callback is unravelled by generated code, which answers with
-            // a new input value and skips a request that the current value
-            // fits. It cannot keep an element's source or see that a list is
-            // to be rearranged, so an arrangement inside a request for the
-            // callback snags here.
-            if self.holds_arrangement(&r, &t)? {
-                return self.snag(&s);
-            }
             return self.higher_order_call(
                 higher_order::SourceCall {
                     name,

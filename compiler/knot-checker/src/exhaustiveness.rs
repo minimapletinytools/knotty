@@ -338,16 +338,16 @@ pub(crate) fn check_module_with_imports(
 ) -> Vec<Warning> {
     let mut ctors = CtorTable::from_decls(decls);
     for interface in imports {
-        for names in interface.exports.constructors.values() {
-            let group: Vec<_> = names
+        for variants in &interface.variants {
+            let group: Vec<_> = variants
                 .iter()
-                .map(|name| {
+                .map(|(name, arity)| {
                     (
                         Ref::Imported {
                             module: interface.name.clone(),
                             name: name.clone(),
                         },
-                        interface.constructors[name].arity,
+                        *arity,
                     )
                 })
                 .collect();

@@ -77,7 +77,7 @@ These are two different things, and the names keep them apart.
 
 - A **constriction** is a type that describes which values are acceptable. It
   has an instance of the `Constriction` class. Name these types
-  `...Constriction`: `SimpleListConstriction`, `NodeConstriction`,
+  `...Constriction`: `ListConstriction`, `NodeConstriction`,
   `RectConstriction`, `FieldConstriction`.
 - A **request** is a role, not a type: a constriction value travelling
   backwards through the program as a demand. Use "request" for values:

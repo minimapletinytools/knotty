@@ -115,10 +115,12 @@ pub enum Exports {
 #[derive(Debug, Clone, PartialEq)]
 pub enum ExposedItem {
     Value(String),
-    /// `Foo` — the type but not its constructors.
+    /// `Foo` — the type but not its constructors or fields.
     TypeOnly(String),
-    /// `Foo(..)` — the type and all its constructors.
+    /// `Foo(..)` — the type and all its constructors and fields.
     TypeWithVariants(String),
+    /// `Foo(Bar, baz)` — the type and the constructors and fields named.
+    TypeWithItems(String, Vec<String>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -129,6 +131,10 @@ pub struct Import {
     /// `import M as X`: the qualifier is `X` instead of `M`.
     pub alias: Option<String>,
     pub names: ImportNames,
+    /// True for an import that is not in the source: a tool added it. It
+    /// brings names into scope but no record fields, so a field that the
+    /// source itself does not import stays an error.
+    pub generated: bool,
 }
 
 /// Which of a module's exports an import brings in. The choice covers both the

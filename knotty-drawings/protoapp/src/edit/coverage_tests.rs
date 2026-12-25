@@ -1187,10 +1187,6 @@ fn unravel_stories_behave_as_their_headers_say() {
                     };
                     f.editor.create_circle(&mut f.drawing, &request, false)
                 }
-                ["delete", key] => {
-                    let request = crate::edit::DeleteRequest { snapshot: f.snapshot(), key: (*key).into() };
-                    f.editor.delete_node(&mut f.drawing, &request, false)
-                }
                 ["whip", index, key, value] => {
                     let edit = crate::whips::WhipEdit {
                         snapshot: f.snapshot(),
@@ -1256,33 +1252,4 @@ fn a_drag_on_one_axis_is_allowed_when_another_value_can_hold_the_other_axis() {
         assert_eq!(result["capabilities"][capability]["editable"], true, "{result}");
     }
     assert_eq!(std::fs::read_to_string(f.drawing.path()).unwrap(), f.original);
-}
-
-/// Print, for every node of a drawing, whether it can be deleted and how long
-/// the check took. `DRAWING=path` names the drawing.
-#[test]
-#[ignore]
-fn delete_check_survey() {
-    let path = std::env::var("DRAWING").unwrap();
-    let mut f = Fixture::source(std::fs::read_to_string(&path).unwrap());
-    fn keys(node: &Value, key: String, out: &mut Vec<(String, String)>) {
-        let label = format!("{} {}", node["kind"].as_str().unwrap_or("?"), node["props"]["id"].as_str().unwrap_or(""));
-        out.push((key.clone(), label));
-        for (i, child) in node["children"].as_array().into_iter().flatten().enumerate() {
-            keys(child, if key.is_empty() { i.to_string() } else { format!("{key}.{i}") }, out);
-        }
-    }
-    let mut all = Vec::new();
-    keys(&f.drawing.last_good().unwrap().scene.clone(), String::new(), &mut all);
-    let mut times = Vec::new();
-    for (key, label) in all {
-        let request = crate::edit::DeleteRequest { snapshot: f.snapshot(), key: key.clone() };
-        let started = std::time::Instant::now();
-        let result = f.editor.delete_node(&mut f.drawing, &request, true);
-        let ms = started.elapsed().as_secs_f64() * 1000.0;
-        times.push(ms);
-        println!("{key:12} {label:28} {ms:7.1} ms  {}", if result["ok"] == true { "ok".to_string() } else { result["reason"].as_str().unwrap_or("?").chars().take(90).collect() });
-    }
-    times.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    println!("checks {} median {:.1} ms max {:.1} ms", times.len(), times[times.len() / 2], times[times.len() - 1]);
 }

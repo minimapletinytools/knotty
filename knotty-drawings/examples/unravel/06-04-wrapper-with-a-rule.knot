@@ -23,13 +23,7 @@ scaled k nodes = map (map_circle (\c -> c { r = c.r * k })) nodes
 -- A new radius on any circle becomes a new factor. The radius is then taken
 -- out of the request, so the circles themselves are left alone.
 🧶scaled :: (Feed Float, Feed (List Node)) -> Nodes -> Unravelled (Maybe Float, Nodes)
-🧶scaled (k, nodes) =
-    makeListConstrictionUnravelFromSimpleListConstrictionUnravel (🧶scaledSimple nodes) (scaled k.value nodes.value)
-
--- `scaled` keeps the positions of its circles, so this is written for the
--- positional request and converted above.
-🧶scaledSimple :: Feed (List Node) -> SimpleListConstriction NodeConstriction -> Unravelled (Maybe Float, Nodes)
-🧶scaledSimple nodes request =
+🧶scaled (_, nodes) request =
     let
         walk values wanted = case (wanted, values) of
             (AnyRemainder, _) -> Just (Nothing, AnyRemainder)
@@ -40,9 +34,7 @@ scaled k nodes = map (map_circle (\c -> c { r = c.r * k })) nodes
                 shared <- merge next others
                 pure (shared, Prepend residual more)
             _ -> Nothing
-    in do
-        (shared, wanted) <- orSnag (walk nodes.value request)
-        pure (shared, makeListConstrictionFromSimpleListConstriction wanted)
+    in orSnag (walk nodes.value request)
 
 scaledRequest :: Node -> NodeConstriction -> Maybe (Maybe Float, NodeConstriction)
 scaledRequest node request = case (request, node) of

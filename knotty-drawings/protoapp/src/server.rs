@@ -275,8 +275,7 @@ fn handle(
                 .headers()
                 .iter()
                 .any(|h| h.field.equiv("X-Knot-Scene-Patch") && h.value.as_str() == "subtrees-v1");
-            // A delete check changes nothing, so geometry work stays valid.
-            if method == Method::Post && path != "/api/delete/check" {
+            if method == Method::Post {
                 geometry.cancel(None);
             }
             let result = api::dispatch(

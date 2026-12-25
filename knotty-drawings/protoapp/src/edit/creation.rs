@@ -139,11 +139,11 @@ impl Editor {
                 ));
             }
             let frames = geometry::frames(render, &key)?;
-            let mut container = container_request(parent, &format!("Positional tail{count}"))?;
+            let mut container = container_request(parent, &format!("tail{count}"))?;
             for (depth, index) in key.iter().enumerate().rev() {
                 container = container_request(
                     &frames[depth],
-                    &format!("Positional (Constrictions.slot {index} (Constrictions.ContainerNodeRequest ({container})))"),
+                    &format!("Constrictions.slot {index} (Constrictions.ContainerNodeRequest ({container}))"),
                 )?;
             }
             let request = Request {

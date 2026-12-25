@@ -128,7 +128,7 @@ pub(super) fn request_in_frame(
         for _ in 0..*index {
             children = format!("Prepend Constrictions.AnyNode ({children})");
         }
-        let mut frame_fields = vec![format!("children = Positional ({children})")];
+        let mut frame_fields = vec![format!("children = {children}")];
         if let Some(frame) = frames.get(depth) {
             let transform = decode_field("transform", &frame["props"]["transform"])?;
             frame_fields.push(format!(

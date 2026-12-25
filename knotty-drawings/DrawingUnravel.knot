@@ -3,72 +3,65 @@ module DrawingUnravel where
 import Types
 import Constrictions
 
+-- A distinct request type makes creation an explicit editableShapes policy.
+-- Registering its constructor recipe does not enable growth on every Node list.
+data ShapeAdditions = ShapeAdditions (ListConstriction NodeConstriction)
 
 finiteCoordinate :: Float -> Bool
 finiteCoordinate n = not (isNaN n || isInfinite n)
 
--- The node a creation request asks for: a rectangle, an ellipse or a circle
--- with default style. Nothing for any other request.
-makeNodeFromNodeConstriction :: NodeConstriction -> Maybe Node
-makeNodeFromNodeConstriction request = case request of
-  ShapeNodeRequest _ (RequestRect box) -> do
-    x <- box.x
-    y <- box.y
-    width <- box.width
-    height <- box.height
-    if width > 0 && height > 0 && all finiteCoordinate [x, y, width, height]
-    then pure (ShapeNode defaultCommon (RectShape Rect { x = x, y = y, width = width, height = height, rx = 0, ry = 0, fill = defaultFill, stroke = defaultStroke })) else Nothing
-  ShapeNodeRequest _ (RequestEllipse oval) -> do
-    cx <- oval.cx
-    cy <- oval.cy
-    rx <- oval.rx
-    ry <- oval.ry
-    if rx > 0 && ry > 0 && all finiteCoordinate [cx, cy, rx, ry]
-    then pure (ShapeNode defaultCommon (EllipseShape Ellipse { cx = cx, cy = cy, rx = rx, ry = ry, fill = defaultFill, stroke = defaultStroke })) else Nothing
-  _ -> do
-    (cx, cy, r) <- circleAdditionArguments request
-    pure (ShapeNode defaultCommon (CircleShape Circle { cx = cx, cy = cy, r = r, fill = defaultFill, stroke = defaultStroke }))
+instance Constriction ShapeAdditions (List Node) where
+  fits (ShapeAdditions request) actual = fits request actual
+  materialize (ShapeAdditions request) = case request of
+    Prepend (ShapeNodeRequest _ (RequestRect box)) ExactEnd -> do
+      x <- box.x
+      y <- box.y
+      width <- box.width
+      height <- box.height
+      if width > 0 && height > 0 && all finiteCoordinate [x, y, width, height]
+      then pure [ShapeNode defaultCommon (RectShape Rect { x = x, y = y, width = width, height = height, rx = 0, ry = 0, fill = defaultFill, stroke = defaultStroke })] else Nothing
+    Prepend (ShapeNodeRequest _ (RequestEllipse oval)) ExactEnd -> do
+      cx <- oval.cx
+      cy <- oval.cy
+      rx <- oval.rx
+      ry <- oval.ry
+      if rx > 0 && ry > 0 && all finiteCoordinate [cx, cy, rx, ry]
+      then pure [ShapeNode defaultCommon (EllipseShape Ellipse { cx = cx, cy = cy, rx = rx, ry = ry, fill = defaultFill, stroke = defaultStroke })] else Nothing
+    _ -> do
+      (cx, cy, r) <- circleAdditionArguments Feed { value = [], pinned = Nothing } (ShapeAdditions request)
+      pure [ShapeNode defaultCommon (CircleShape Circle { cx = cx, cy = cy, r = r, fill = defaultFill, stroke = defaultStroke })]
 
--- Creation is an explicit editableShapes policy: a request for exactly one
--- element past the end of `additions` becomes a `NewNode`, which the list
--- literal can write. Every other request is passed on as it is, so a list
--- of nodes anywhere else does not grow.
-makeAdditionsRequestFromSimpleListConstriction :: List Node -> SimpleListConstriction NodeConstriction -> SimpleListConstriction NodeConstriction
-makeAdditionsRequestFromSimpleListConstriction additions request = case request of
-  AnyRemainder -> AnyRemainder
-  ExactEnd -> ExactEnd
-  Prepend wanted more -> case additions of
-    _ : rest -> Prepend wanted (makeAdditionsRequestFromSimpleListConstriction rest more)
-    [] -> case more of
-      ExactEnd -> case makeNodeFromNodeConstriction wanted of
-        Just node -> Prepend (NewNode wanted node) ExactEnd
-        Nothing -> request
-      _ -> request
+🧶editableShapes :: (Feed (List Node), Feed (List Node)) -> ListConstriction NodeConstriction -> Unravelled (ListConstriction NodeConstriction, ShapeAdditions)
+🧶editableShapes (generated, additions) request = do
+  (left, right) <- orSnag (splitListRequest (effectiveFeed generated) request)
+  let wanted = ShapeAdditions right
+  if pinAllows generated left && pinAllows additions wanted
+  then Unravel (left, wanted) else Snag
 
--- New slots go to `additions`; existing shapes keep their routes. A request
--- that deletes or moves a shape splits by old index, as it does for `<>`.
-🧶editableShapes :: (Feed (List Node), Feed (List Node)) -> ListConstriction NodeConstriction -> Unravelled (ListConstriction NodeConstriction, ListConstriction NodeConstriction)
-🧶editableShapes (generated, additions) request = case classifyListConstriction (generated.value <> additions.value) request of
-  Rearranged _ _ -> 🧶appendList (generated, additions) request
-  KeepsShape simple -> do
-    (left, right) <- orSnag (splitListRequest (effectiveFeed generated) simple)
-    let wanted = makeAdditionsRequestFromSimpleListConstriction (effectiveFeed additions) right
-    if pinAllows generated left && pinAllows additions wanted
-    then Unravel (makeListConstrictionFromSimpleListConstriction left, makeListConstrictionFromSimpleListConstriction wanted) else Snag
+unravelShapeAdditions :: (Feed Node, Feed (List Node)) -> ShapeAdditions -> Unravelled (FieldConstriction NodeConstriction, FieldConstriction ShapeAdditions)
+unravelShapeAdditions _ (ShapeAdditions request) = case request of
+  AnyRemainder -> Unravel (NoRequest, NoRequest)
+  ExactEnd -> Snag
+  Prepend head tail -> Unravel (RequestField head, RequestField (ShapeAdditions tail))
 
--- The centre and radius of a new circle. Reuse the circle's own unravel with
--- a fixed starting circle, then take the values it asks for.
-circleAdditionArguments :: NodeConstriction -> Maybe (Float, Float, Float)
-circleAdditionArguments wanted = do
-  let x = Feed { value = 0.0, pinned = Nothing }
-  let y = Feed { value = 0.0, pinned = Nothing }
-  let radius = Feed { value = 10.0, pinned = Nothing }
-  (rx, ry, rr) <- unravelledToMaybe (🧶circle (x, y, radius) wanted)
-  cx <- chooseExact x rx
-  cy <- chooseExact y ry
-  r <- chooseExact radius rr
-  if r > 0 && all finiteCoordinate [cx, cy, r]
-  then Just (cx, cy, r) else Nothing
+-- One new circle per creation transaction. Existing slots are decomposed above;
+-- only an empty suffix is materialized. Reuse the circle's normal reverse rule
+-- with a fixed factory seed, then materialize the resulting constructor value.
+circleAdditionArguments :: Feed (List Node) -> ShapeAdditions -> Maybe (Float, Float, Float)
+circleAdditionArguments input (ShapeAdditions request) = case input.value of
+  _ : _ -> Nothing
+  [] -> case request of
+    Prepend wanted ExactEnd -> do
+      let x = Feed { value = 0.0, pinned = Nothing }
+      let y = Feed { value = 0.0, pinned = Nothing }
+      let radius = Feed { value = 10.0, pinned = Nothing }
+      (rx, ry, rr) <- unravelledToMaybe (🧶circle (x, y, radius) wanted)
+      cx <- chooseExact x rx
+      cy <- chooseExact y ry
+      r <- chooseExact radius rr
+      if r > 0 && all finiteCoordinate [cx, cy, r]
+      then Just (cx, cy, r) else Nothing
+    _ -> Nothing
 
 -- A colour back to hue, saturation and lightness. A grey has no hue, so the
 -- hue is left as it is and the saturation becomes zero.
@@ -194,11 +187,11 @@ plainEnough common rest plain = fits (ShapeNodeRequest common rest) (ShapeNode d
 -- Exact list requests preserve the original number of source elements. Growth
 -- still needs the engine's prepared-draft protocol; it is not silently invented.
 exactList :: Maybe (List a) -> ListConstriction (Maybe a)
-exactList request = makeListConstrictionFromSimpleListConstriction (case request of
+exactList request = case request of
   Nothing -> AnyRemainder
-  Just values -> exactItems values)
+  Just values -> exactItems values
 
-exactItems :: List a -> SimpleListConstriction (Maybe a)
+exactItems :: List a -> ListConstriction (Maybe a)
 exactItems values = case values of
   [] -> ExactEnd
   x : xs -> Prepend (Just x) (exactItems xs)
@@ -207,45 +200,45 @@ data PointConstriction = PointConstriction { x :: Maybe Float, y :: Maybe Float 
 instance Constriction PointConstriction Point
 
 pointList :: Maybe (List Point) -> ListConstriction PointConstriction
-pointList request = makeListConstrictionFromSimpleListConstriction (case request of
+pointList request = case request of
   Nothing -> AnyRemainder
-  Just values -> pointItems values)
+  Just values -> pointItems values
 
-pointItems :: List Point -> SimpleListConstriction PointConstriction
+pointItems :: List Point -> ListConstriction PointConstriction
 pointItems values = case values of
   [] -> ExactEnd
   p : ps -> Prepend PointConstriction { x = Just p.x, y = Just p.y } (pointItems ps)
 
 🧶polyline :: List Point -> NodeConstriction -> Unravelled (ListConstriction PointConstriction)
 🧶polyline _ request = case request of
-  AnyNode -> Unravel (Positional AnyRemainder)
+  AnyNode -> Unravel AnyRemainder
   ShapeNodeRequest _ geometry -> case geometry of
-    AnyShape -> Unravel (Positional AnyRemainder)
+    AnyShape -> Unravel AnyRemainder
     RequestPolyline r -> Unravel (pointList r.points)
     _ -> Snag
   _ -> Snag
 
 🧶polygon :: List Point -> NodeConstriction -> Unravelled (ListConstriction PointConstriction)
 🧶polygon _ request = case request of
-  AnyNode -> Unravel (Positional AnyRemainder)
+  AnyNode -> Unravel AnyRemainder
   ShapeNodeRequest _ geometry -> case geometry of
-    AnyShape -> Unravel (Positional AnyRemainder)
+    AnyShape -> Unravel AnyRemainder
     RequestPolyline r -> Unravel (pointList r.points)
     _ -> Snag
   _ -> Snag
 
 🧶path :: List PathCommand -> NodeConstriction -> Unravelled (ListConstriction (Maybe PathCommand))
 🧶path _ request = case request of
-  AnyNode -> Unravel (Positional AnyRemainder)
+  AnyNode -> Unravel AnyRemainder
   ShapeNodeRequest _ geometry -> case geometry of
-    AnyShape -> Unravel (Positional AnyRemainder)
+    AnyShape -> Unravel AnyRemainder
     RequestPath r -> Unravel (exactList r.commands)
     _ -> Snag
   _ -> Snag
 
 🧶group :: List Node -> NodeConstriction -> Unravelled (ListConstriction NodeConstriction)
 🧶group _ request = case request of
-  AnyNode -> Unravel (Positional AnyRemainder)
+  AnyNode -> Unravel AnyRemainder
   ContainerNodeRequest r -> Unravel r.children
   _ -> Snag
 
@@ -257,7 +250,7 @@ pointItems values = case values of
 
 🧶nested_svg :: (Feed Float, Feed Float, Feed (List Node)) -> NodeConstriction -> Unravelled (Maybe Float, Maybe Float, ListConstriction NodeConstriction)
 🧶nested_svg inputs request = case request of
-  AnyNode -> Unravel (Nothing, Nothing, Positional AnyRemainder)
+  AnyNode -> Unravel (Nothing, Nothing, AnyRemainder)
   ContainerNodeRequest r -> 🧶svg inputs r
   _ -> Snag
 
@@ -285,35 +278,12 @@ extract take request = case request of
   ContainerNodeRequest container -> case extractChildren take container.children of
     Nothing -> Nothing
     Just (value, children) -> Just (value, ContainerNodeRequest container { children = children })
-  -- A new node is written as a list element. No setter is applied to it.
-  NewNode _ _ -> Nothing
 
 extractChildren :: Eq a => (ShapeConstriction -> (Maybe a, ShapeConstriction)) -> ListConstriction NodeConstriction -> Maybe (Maybe a, ListConstriction NodeConstriction)
 extractChildren take children = case children of
-  Positional simple -> do
-    (value, rest) <- extractSimpleChildren take simple
-    pure (value, Positional rest)
-  Arranged entries tail -> do
-    (value, rest) <- extractPlacedChildren take entries
-    pure (value, Arranged rest tail)
-
-extractPlacedChildren :: Eq a => (ShapeConstriction -> (Maybe a, ShapeConstriction)) -> List (Placed NodeConstriction) -> Maybe (Maybe a, List (Placed NodeConstriction))
-extractPlacedChildren take entries = case entries of
-  [] -> Just (Nothing, [])
-  placed : more -> do
-    (a, nodeRest) <- extract take (placedRequest placed)
-    (b, others) <- extractPlacedChildren take more
-    value <- merge a b
-    let kept = case placed of
-          From index _ -> From index nodeRest
-          New _ -> New nodeRest
-    pure (value, kept : others)
-
-extractSimpleChildren :: Eq a => (ShapeConstriction -> (Maybe a, ShapeConstriction)) -> SimpleListConstriction NodeConstriction -> Maybe (Maybe a, SimpleListConstriction NodeConstriction)
-extractSimpleChildren take children = case children of
   AnyRemainder -> Just (Nothing, AnyRemainder)
   ExactEnd -> Just (Nothing, ExactEnd)
-  Prepend node rest -> case (extract take node, extractSimpleChildren take rest) of
+  Prepend node rest -> case (extract take node, extractChildren take rest) of
     (Just (a, nodeRest), Just (b, tailRest)) -> case merge a b of
       Nothing -> Nothing
       Just value -> Just (value, Prepend nodeRest tailRest)
@@ -534,14 +504,12 @@ commonRequest request = case request of
   ShapeNodeRequest common _ -> common
   ContainerNodeRequest c -> c.common
   AnyNode -> anyCommon
-  NewNode wanted _ -> commonRequest wanted
 
 withCommon :: CommonConstriction -> NodeConstriction -> NodeConstriction
 withCommon common request = case request of
   ShapeNodeRequest _ shape -> ShapeNodeRequest common shape
   ContainerNodeRequest c -> ContainerNodeRequest c { common = common }
   AnyNode -> AnyNode
-  NewNode wanted node -> NewNode (withCommon common wanted) node
 
 🧶set_id :: (Feed Id, Feed Node) -> NodeConstriction -> Unravelled (Maybe Id, NodeConstriction)
 🧶set_id _ request =

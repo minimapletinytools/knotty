@@ -2,19 +2,30 @@
 //! and their fields in declaration order (spec §5.4).
 //!
 //! The table holds each field's declared type, so a field type can be built
-//! in any type arena without the constructor's scheme. An imported record is
-//! present when the import exposes its constructor.
+//! in any type arena without the constructor's scheme. Every record of every
+//! imported module is present, and marks the fields that are not in scope.
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use knot_canonical::ast::{CDecl, CType, Ref};
+use knot_canonical::env::admits_field;
+use knot_syntax::ast::decl::Import;
 use knot_syntax::span::Spanned;
 
 use crate::constrain::decl::instantiate_flexible;
 use crate::modules::CheckedInterface;
 use crate::ty::Structure;
 use crate::var::{Substitution, TypeVarId};
+
+/// The reason a field is not in scope.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hidden {
+    /// The record's module does not export the field.
+    NotExported,
+    /// The module exports the field, but no import here brings it in.
+    NotImported,
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct RecordInfo {
@@ -26,6 +37,8 @@ pub struct RecordInfo {
     pub params: Vec<String>,
     /// Field names and declared types, in declaration order.
     pub fields: Vec<(String, CType)>,
+    /// The fields that are not in scope in the module that holds this table.
+    pub hidden: HashMap<String, Hidden>,
 }
 
 impl RecordInfo {
@@ -35,6 +48,24 @@ impl RecordInfo {
 
     pub fn field_names(&self) -> impl Iterator<Item = &str> {
         self.fields.iter().map(|(name, _)| name.as_str())
+    }
+
+    /// Marks each exported field that none of `imports` brings in. A qualified
+    /// import is enough to bring one in.
+    fn hide_unimported(&mut self, imports: &[Import]) {
+        let Ref::Imported { module, name: ty } = &self.ty else {
+            return;
+        };
+        for (field, _) in &self.fields {
+            let imported = imports.iter().any(|import| {
+                import.module == *module
+                    && !import.generated
+                    && admits_field(&import.names, ty, field)
+            });
+            if !imported {
+                self.hidden.entry(field.clone()).or_insert(Hidden::NotImported);
+            }
+        }
     }
 
     /// The type of every field when the record's type has arguments `args`.
@@ -58,6 +89,7 @@ impl RecordInfo {
             ctor: own(ctor),
             params: params.clone(),
             fields: names.iter().cloned().zip(types.iter().cloned()).collect(),
+            hidden: HashMap::new(),
         })
     }
 }
@@ -86,17 +118,22 @@ impl RecordTable {
         })
     }
 
-    /// The Prelude's records, the records `imports` expose and the records
-    /// `decls` declare. `own` makes the reference for a name declared here.
+    /// The Prelude's records, the records of the modules in `interfaces` and
+    /// the records `decls` declare. `imports` decides which fields are in
+    /// scope; the Prelude's always are, because `Prelude.name` needs no import.
+    /// `own` makes the reference for a name declared here.
     pub fn for_module(
         decls: &[Spanned<CDecl>],
-        imports: &[&CheckedInterface],
+        imports: &[Import],
+        interfaces: &[&CheckedInterface],
         own: impl Fn(&str) -> Ref,
     ) -> Self {
         let mut table = Self::builtin().clone();
-        for interface in imports {
+        for interface in interfaces {
             for info in &interface.records {
-                table.insert(info.clone());
+                let mut info = info.clone();
+                info.hide_unimported(imports);
+                table.insert(info);
             }
         }
         for decl in decls {
@@ -144,16 +181,5 @@ impl RecordTable {
             Structure::App(head, _) => self.of_type(&head),
             _ => None,
         }
-    }
-
-    /// The type of field `field` of the record `ty` is.
-    pub fn field_of(
-        &self,
-        sub: &mut Substitution,
-        ty: TypeVarId,
-        field: &str,
-    ) -> Option<TypeVarId> {
-        let (info, types) = self.fields_of(sub, ty)?;
-        Some(types[info.index(field)?])
     }
 }

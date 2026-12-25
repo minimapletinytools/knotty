@@ -217,17 +217,10 @@ data NodeConstriction
     = AnyNode
     | ShapeNodeRequest CommonConstriction ShapeConstriction
     | ContainerNodeRequest ContainerConstriction
-    -- A node to write as a new list element. The node fits what its request
-    -- fits. Only an unravel that allows creation makes one.
-    | NewNode NodeConstriction Node
 
 instance Constriction NodeConstriction Node where
-  materialize request = case request of
-    NewNode _ node -> Just node
-    _ -> Nothing
   fits request actual = case request of
     AnyNode -> True
-    NewNode wanted _ -> fits wanted actual
     ShapeNodeRequest common geometry -> case actual of
       ShapeNode c g -> fits common c && fits geometry g
       _ -> False
@@ -236,7 +229,7 @@ instance Constriction NodeConstriction Node where
       _ -> False
 
 anyContainer :: ContainerConstriction
-anyContainer = ContainerConstriction { kind = AnyKind, common = anyCommon, children = Positional AnyRemainder }
+anyContainer = ContainerConstriction { kind = AnyKind, common = anyCommon, children = AnyRemainder }
 
 -- Positions are revision-local. An out-of-range request fails validation;
 -- negative indices are rejected before building a constriction.
@@ -246,12 +239,12 @@ nodeAt path request = case path of
   index : rest ->
     if index < 0 then Nothing else
       case rest of
-        [] -> Just anyContainer { children = Positional (slot index request) }
+        [] -> Just anyContainer { children = slot index request }
         _ -> case nodeAt rest request of
           Nothing -> Nothing
-          Just child -> Just anyContainer { children = Positional (slot index (ContainerNodeRequest child)) }
+          Just child -> Just anyContainer { children = slot index (ContainerNodeRequest child) }
 
-slot :: Int -> NodeConstriction -> SimpleListConstriction NodeConstriction
+slot :: Int -> NodeConstriction -> ListConstriction NodeConstriction
 slot index request =
   if index <= 0 then Prepend request AnyRemainder
   else Prepend AnyNode (slot (index - 1) request)

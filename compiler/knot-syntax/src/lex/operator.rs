@@ -8,8 +8,8 @@
 //! symbol stops before it.
 //!
 //! `peek_operator_symbol` returns a lone `.` whatever surrounds it. The
-//! expression grammar decides whether that `.` is composition or field access
-//! (`ParseState::infix_operator`).
+//! expression grammar decides from the spaces around that `.` whether it is
+//! composition, field access or an error (`ParseState::infix_operator`).
 
 use crate::state::ParseState;
 

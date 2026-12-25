@@ -132,16 +132,7 @@ pub(super) fn rule_type(values: impl IntoIterator<Item = Ty>, request: &Ty, outp
 // distinction when converting their input request into an exact candidate.
 fn value_policy(value: &Ty, request: &Ty) -> String {
     if let (Ty::Named(v, elements), Ty::Named(r, requests)) = (value, request) {
-        // A positional request inside `Positional` updates the list the same
-        // way. An arrangement has no value to write unless it materializes.
         if v == "List" && r == "ListConstriction" && elements.len() == 1 && requests.len() == 1 {
-            let positional = value_policy(
-                value,
-                &Ty::Named("SimpleListConstriction".into(), requests.clone()),
-            );
-            return format!("(\\input request -> case request of\n  Positional simple -> ({positional}) input simple\n  _ -> Prelude.materialize request)");
-        }
-        if v == "List" && r == "SimpleListConstriction" && elements.len() == 1 && requests.len() == 1 {
             let child = value_policy(&elements[0], &requests[0]);
             return format!("(\\input request -> Prelude.applyListRequest (\\value constraint -> if fits constraint value then Just value else ({child}) {} constraint) (case input of\n  Prelude.Feed current _ -> current) request)", records::feed("value", "Nothing"));
         }

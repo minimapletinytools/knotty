@@ -1,4 +1,4 @@
-<!-- 🧑🧑🤖🤖🤖🤖 -->
+<!-- 🧑🧑🧑🧑🤖🤖 -->
 # Unravel design
 
 Intended design · 2026-11-26. Open work is tracked in
@@ -127,22 +127,7 @@ data Feed a = Feed { value :: a, pinned :: Maybe a }
 - pins are optional. An unravel that takes plain values works the same, it just can not route around a pinned input
 - the engine enforces pins either way. If an unravel requests `s` of a pinned input then `fits s p` must hold, otherwise it is a snag
 - an unravel with one input never takes a `Feed`. If its only input is pinned nothing can change, so the engine does not call the unravel: the request must already fit
-- TODO not built: `pinned` should describe which part of the input is fixed, as a `Sensitivity` request, in place of `Maybe`. A single-input unravel would then take a `Feed` too. The problem, the proposal and what it needs are in [unravel-design-followups.md](unravel-design-followups.md), "P0: granular pins, and `Sensitivity` built for real"
-
-#### What a pin holds in a list
-
-A list `[a, b, c]` is `a : b : c : []`. A request can change two things in it:
-
-- the value of an element
-- the spine: which elements the list has, and in what order. For a list literal the spine is the literal expression itself
-
-The engine pins source values, so it has these pins and no others:
-
-- **a pin on an element** holds that element's value. The pin belongs to the element's expression, or to a definition that expression refers to. It does not hold the spine: the element can be moved or deleted (§3, List rearrangement example)
-- **a pin on the whole list** holds the spine and every element. A list is pinned as a whole when its source is read-only, when a snag pinned it as an input, or when a pass has decided every source value in it
-- **nothing pins the spine alone.** The spine of a literal is decided by the first request that rearranges it, and stays decided for the rest of the request (§3, List rearrangement example)
-
-An unravel sees only `pinned : Maybe a`, so a list whose second element is pinned looks unpinned to it. The engine still enforces the element's pin after the unravel answers.
+- TODO the pinned type should be Sensitivy type rather than Maybe for more granularity, note that this means we must Feed in single input functions 
 
 Attach unravels using `@unravel(🧶name)` on functions or data constructors. An unravel is named 🧶 plus the name of the function it unravels.
 
@@ -167,9 +152,7 @@ TODO source syntax for attaching an unravel to a data constructor
 The unravel function to be used is chosen in the following order
 
 1. Prefer unravels accepting the output request type directly, including polymorphic specialization.
-2. Otherwise use declared `ToSensitivity` / `FromSensitivity` conversions (§5). TODO not built: there are no such
-   conversions, and the engine makes no conversion of its own. A request type that no unravel of the function
-   accepts is an unsupported request. A library converts between request types in its unravels (§7, List requests).
+2. Otherwise use declared `ToSensitivity` / `FromSensitivity` conversions (§5).
 3. Break ties within each group by annotation order. No ranking by input matches.
 4. If the selected unravel returns `Snag`, fail; do not try another unravel.
 
@@ -247,8 +230,6 @@ Each of the following is a snag:
 - the edit would land in read-only source
 - a splice whose request does not materialize (at a literal, an unravel that answered `Splice`, or a `@splice` use)
 - an unravel requests something of a pinned input, and the pinned value does not fit that request
-- a list request that rearranges (§7, List requests) reaches something that cannot rearrange: an unravel that keeps the list's shape, `x : xs`, a list that is computed and not written, a list that is pinned as a whole, or a callback (§4)
-- a list request places a `New` element whose request does not materialize
 - an unravel has no request it can send to one of its inputs, e.g. the value that input would need is not in the input's type. This is a snag in that input. No request was sent, so the unravel handles the snag itself: it treats that input as pinned and tries its other inputs, and answers `Snag` if none is left
 
 A snag does not fail the edit right away. It goes back up one call at a time, and unravelling always comes before splicing
@@ -275,14 +256,14 @@ The following failures are not snags and immediately end the unravel as a failur
 
 - **out of budget.** The application sets limits on how many places in the source the engine visits, how many passes and pins the engine tries, and how deeply an expression may nest. When the engine reaches a limit it reports that limit, not a snag or a conflict
 - **a runtime error** in an unravel, in `fits` or `materialize`, or in the parts of the candidate's output that `fits` evaluates
-- **a request out of range.** The engine refuses a request that names a value outside the range of its type, e.g. an `Int` literal past the largest `Int`.
-- **an invalid arrangement.** A list request that names one old index twice, or names an index the list does not have. The failure says which, with the index and the length of the list, e.g. "index 5 is outside the list of 3 elements". The engine checks the indices against the list's current value before an unravel or a list literal sees the request
-- **conflicting arrangements.** Two requests that reach one list literal with arrangements that do not merge, or a request that changes an element another request deletes (§3, List rearrangement example)
+- **a request out of range.** The engine refuses a request that names a value outside the range of its type, e.g. an `Int` literal past the largest `Int`
 - **a candidate that does not type check**, or that changes the type of a definition. This should never happen, because a source edit should never produce an invalid program. The check guards against a mistake in the engine
 
 A candidate can fit its request and still have a runtime error in a part of the output that `fits` did not evaluate. e.g. `(y, div x y)` asked for `(Just 0, Nothing)` sets `y = 0`. The engine evaluates the whole output of the candidate and reports that runtime error as it is, together with the edit. The application decides whether to refuse the edit, or to publish it and show the error.
 
 TODO not built: today the engine does not evaluate the parts of the output outside the request, so it returns the edit `y = (0)` as a success and reports no error.
+
+List insertion can preserve existing expressions through constructor-context recipes. TODO ?????
 
 ### Lashing
 
@@ -425,79 +406,6 @@ edits to `b`.
 The empty tail may have no separate source span in bracket-list syntax. The engine
 can replace the enclosing list expression while retaining the existing element expressions.
 
-### List rearrangement example
-
-```knot
-program = map (\x -> x * 2) [1, 2, 3]
-```
-
-Requesting the output without its second element, with the last element first and changed:
-
-```knot
-Arranged [From 2 (Just 8), From 0 Nothing] ThenEnd
-```
-
-- `map`'s unravel unravels each `From` request through the callback and keeps its index, because
-  output element `i` comes from input element `i`. It sends `Arranged [From 2 (Just 4), From 0 Nothing] ThenEnd`
-  to the list.
-- The list literal moves the source of element 2 to the front and unravels `Just 4` into it, keeps
-  the source of element 0, and removes element 1.
-
-The result is `map (\x -> x * 2) [(4), 1]`.
-
-At a list literal the engine
-
-- keeps the source text of each `From i s` element and unravels `s` into it
-- removes the elements the request does not name (with `ThenEnd`) and writes them after the named
-  ones in their old order (with `ThenRest`)
-- writes `materialize s` for each `New s`, and snags if `s` does not materialize
-- keeps the layout. When only whitespace separates the elements, each position keeps its
-  indentation and line breaks, so deleting a line of a multi-line list removes that line. When
-  comments or parentheses sit between the elements, the text around an element moves with it
-
-#### The spine and pins
-
-A rearrangement (a deletion, a move or an insertion) is a change to the spine (§2, What a pin holds in a list). What follows is what the engine does, each with its case in `corpus/unravel`.
-
-A rearrangement snags when the spine cannot change:
-
-- the literal is in read-only source (`251`)
-- the list is an input that is pinned as a whole. The engine checks the request an unravel sends to a pinned input `p` with `fits s p`, and `[1, 2, 3]` does not fit a request that ends after two elements, so a deletion through `map` of a pinned list is a snag (`271`). A swap is a snag too, although `p` fits it, because `fits` cannot see where an element came from (`272`). Through `<>` a deletion goes to the list the element is in: it succeeds when that list can change (`273`) and snags when that list is pinned (`274`). The unravel never deletes from the other list in its place
-
-A pin on an element does not hold the spine:
-
-- an element that refers to read-only source can be deleted (`252`) or moved (`275`). Only the literal changes. Asking a moved element for a new value is an ordinary request to that element, and snags if the element cannot change (`276`)
-- nothing is asked of a deleted element, so a pin on it is not checked. A definition the element referred to, e.g. `base` in `[base + 1, 2]`, keeps its pin, its value and its other uses (`253`, `254`, `277`)
-- an element whose own expression was changed earlier in the request cannot be deleted later in that request, and an element that was deleted cannot be changed. Either order is a conflict (`257`, `282`)
-
-The spine of a literal is decided once per request:
-
-- the first rearrangement that reaches the literal decides its spine. A later arrangement of the same literal merges with it when the two are compatible, and is a conflict otherwise. To compare them the engine writes both in full against the old list, so a `Positional`, a `ThenRest` and a `ThenEnd` form of one arrangement are equal. Two arrangements are compatible when they keep the same old elements in the same order and have `New` entries at the same places that materialize to the same source. The merged arrangement sends each kept element both requests, and those converge as two requests on any source value do (see Branching and Converging). (`263`, `264`; different orders `256`, `267`). A positional request that grows the list is, written in full, an arrangement with a `New` entry, so it conflicts with a swap of the same literal (`283`, `284`)
-- every request names elements by their index in the old list, before and after the spine is decided. A positional request that reaches a literal whose spine is decided is unravelled into the old elements at its positions. It is not shifted to the new positions
-- a change by position from one use and a reorder from another use conflict. This is the design, not a gap. Both requests describe the same list. One use asks for 9 at the first position while another swaps the first two elements: after the swap the first use sees another element first, so its request no longer fits the list. Carrying the 9 onto the element that moved would read a positional request as a request about an element's identity, which it is not. The engine reports `ConflictingRequests` in either order of the two uses (`266`, `302`), and also when both requests ask one old element for different values (`268`). A use that wants its change to follow the element says so with `From i s` in the arrangement, e.g. `Arranged [From 1 Nothing, From 0 (Just 9)] ThenRest`, and that merges with the swap (`303`)
-- a positional change at a position that the arrangement leaves alone is accepted. One use that changes the first element while another use deletes the last is accepted, because the changed element is still first (`265`). The final validation checks every request against the new list
-- another use that holds the whole list as it is, e.g. with an exact positional request, makes the final validation fail for any rearrangement (`270`). Another use that asks nothing of the list does not (`293`, `294`)
-- a list literal in a function body is one literal for every call of the function. A rearrangement that reaches it through one call rebuilds it for every call. The final validation then refuses the edit unless the output of every call still fits the request, so deleting the second element of one call's list is refused (`290`), and deleting the second element of every call's list is accepted (`291`)
-
-#### Other decisions at the edges
-
-- **`fits` at read-only source.** A request that the current value fits stops where it is, read-only or not. This holds for a `Positional` request and for an arrangement that keeps every element in place (`260`, `261`). It does not hold for a rearrangement: every list of two elements fits a swap, and the swap is still carried to the list and snags if the list is read-only (`262`). A request that fits and holds a rearrangement deeper inside is carried down as well (`269`, `280`), also when a function sits beside the rearrangement in the request (`301`). An arrangement that names `From 0`, `From 1`, ... in order does not count as one deeper inside: a list that fits it has every element in place (`298`, `300`)
-- **Bad indices** are an invalid arrangement (see Failures that are not snags), refused before any unravel runs (`246`, `247`, `248`).
-- **`x : xs`, computed lists, shape-keeping unravels** snag on a rearrangement. A positional request, and an arrangement that keeps the list's shape, still reach them (`243`, `244`, `245`, `278`, `279`).
-- **Callbacks.** An arrangement inside the request of a value that goes through a callback snags, because the unravel generated for a callback answers with a new input value and cannot keep an element's source (`281`). A list literal in a callback's body snags on a rearrangement for the same reason (`292`).
-- **Splicing.** An arrangement with a `From` entry does not materialize, so a splice point that
-  receives one snags.
-
-TODO not built:
-
-- A `New` element is only made by `materialize`. Makers and lashers (see Lashing) are not asked for it.
-- A rearrangement is refused as unsupported in a pass (see Branching and Converging) and when the edit has more
-  than one candidate value, because the indices name the list before the edit. So a rearrangement is only
-  handled by the first traversal of a request, and a request that needs passes for another reason cannot rearrange.
-- Deleting every element of a literal leaves `[]`. When the definition has no type annotation and the elements
-  gave the list its type, the edit changes the definition's inferred type and is refused as a candidate that does
-  not type check (`297`). With an annotation it is accepted (`203`). It should be a snag.
-
 
 ## 4. Higher-order functions
 
@@ -521,10 +429,7 @@ For example, the default `map` unravel for lists has the following signature
   ListConstriction sOut -> Unravelled (ListConstriction sIn)
 ```
 
-A function has one unravel. A list function's unravel takes the general list request and sends the general list
-request to its list inputs (§7, List requests).
-
-A callback's unravel is only called by the unravel it was passed to, so that unravel decides what a `Splice` from the callback means. Passing it on splices the whole higher-order call (e.g. all of `map f xs`). The default `map` unravel turns it into a `Snag`.
+A callback's unravel is only called by the unravel it was passed to, so that unravel decides what a `Splice` from the callback means. Passing it on splices the whole higher-order call (e.g. all of `map f xs`). The default `map` unravels turn it into a `Snag`.
 
 `map` keeps the shape of the list. Growing a list through a callback is a different policy, so it is a different function: `growMap` uses `Default` (§1) to create the new input.
 
@@ -568,18 +473,12 @@ data HigherUnraveller a b c d sA sB sC sD = HigherUnraveller
 
 TODO rename to Tension or and TensionConversion, the only thing I don't like about "Tension" is it doesn't describe the binary nature of the Constriction... So maybe we need something better (you could do `TautOrNot` or just Taut)
 
-TODO not built: nothing in this section exists. `Sensitivity a` is an opaque type with no constructors, declared in
-the Prelude (`type Sensitivity a` in `compiler/knot-canonical/lib/Prelude.knot`) and resolved as a built-in type name by
-the checker. No request type is generated from it, and the `ToSensitivity` and `FromSensitivity` classes are not
-declared anywhere. Applications write their request types by hand. The follow-up that builds it is in
-[unravel-design-followups.md](unravel-design-followups.md), "P0: granular pins, and `Sensitivity` built for real".
-
 Applications default to the compiler-generated `Sensitivity T`; unravels may use
-other constriction types. Its expansion is (TODO not built):
+other constriction types. Its expansion is:
 
 ```text
 Sensitivity (T1, ..., Tn)  = (Sensitivity T1, ..., Sensitivity Tn)
-Sensitivity (List T)      = ListConstriction (Sensitivity T)   -- the general list request of §7
+Sensitivity (List T)      = ListConstriction (Sensitivity T)
 Sensitivity primitive    = Maybe primitive
 ```
 
@@ -602,8 +501,7 @@ data Box = Box Box | Empty
 Derivation fails for function or opaque types, including fields containing them.
 
 `Sensitivity` is an optional shared conversion representation. Conversions may
-narrow a request; they need not represent every constriction losslessly. TODO not built: the two classes below
-are not declared, and the engine converts no request.
+narrow a request; they need not represent every constriction losslessly.
 
 ```knot
 class ToSensitivity s t where
@@ -636,8 +534,8 @@ instance Eq t => Constriction (Maybe t) t
 instance Eq t => Constriction (List t) t
 
 -- see below
-data SimpleListConstriction s = AnyRemainder | ExactEnd | Prepend s (SimpleListConstriction s)
-instance Constriction s t => Constriction (SimpleListConstriction s) (List t)
+data ListConstriction s = AnyRemainder | ExactEnd | Prepend s (ListConstriction s)
+instance Constriction s t => Constriction (ListConstriction s) (List t)
 
 ```
 
@@ -650,126 +548,6 @@ instance Constriction s t => Constriction (SimpleListConstriction s) (List t)
 data FieldConstriction s = NoRequest | RequestField s
 instance Constriction s a => Constriction (FieldConstriction s) a
 ```
-
-### List requests
-
-```knot
-data Placed s = From Int s | New s
-data ArrangedTail = ThenEnd | ThenRest
-data ListConstriction s
-  = Positional (SimpleListConstriction s)
-  | Arranged (List (Placed s)) ArrangedTail
-instance Constriction s t => Constriction (ListConstriction s) (List t)
-```
-
-`SimpleListConstriction` matches elements by position: it can change elements and grow the list at its end.
-`ListConstriction` is the general list request. `Positional r` is the simple request `r`. `Arranged entries tail`
-lists the wanted elements in order and says where each comes from:
-
-- `From i s` is the element at index `i` of the list as it is before the edit, and it must fit `s`
-- `New s` is an element that is not in the list yet, and it must fit `s`
-- `ThenEnd` means the list ends after the entries, so an old element that no entry names is deleted
-- `ThenRest` means the old elements that no entry names follow the entries, in their old order
-
-e.g. on `[a, b, c]`, `Arranged [From 0 Nothing, From 2 Nothing] ThenEnd` deletes `b`,
-`Arranged [From 2 Nothing] ThenRest` moves `c` to the front, and
-`Arranged [From 0 Nothing, New (Just 7)] ThenRest` inserts a 7 after `a`.
-
-`fits` only sees the result, so it checks each entry's request against the element at that entry's position and
-ignores the indices: with `ThenEnd` the list must have exactly as many elements as entries, with `ThenRest` at
-least as many. `materialize` gives a list for an arrangement of `New` entries with `ThenEnd`, and `Nothing` for
-any arrangement with a `From` entry, because there is no old list to take the element from.
-
-An index always names an element of the list an unravel's own output had before the edit. An unravel that sends an
-arrangement to an input rewrites the indices to that input's list.
-
-A request either keeps the list's shape or rearranges it. It keeps the shape when it is `Positional`, or an
-arrangement that keeps every old element in its place, deletes none and only adds at the end. Such an arrangement
-is equal to a simple request, so appending is the same edit whichever way it is asked. Any other arrangement is a
-rearrangement.
-
-#### One unravel, on the general request
-
-A list function has one unravel. It takes `ListConstriction` and sends `ListConstriction` to its list inputs, so
-an application can always send the general request and the engine never converts one list request to the other.
-The Prelude has the conversions an unravel needs:
-
-```knot
--- wrap a simple request
-makeListConstrictionFromSimpleListConstriction :: SimpleListConstriction s -> ListConstriction s
--- the simple request a general one is equal to, or Nothing for a rearrangement
-makeSimpleListConstrictionFromListConstriction :: List a -> ListConstriction s -> Maybe (SimpleListConstriction s)
--- any general request written as an arrangement: old elements in order, then `New` for growth
-makeArrangedListConstrictionFromListConstriction :: List a -> ListConstriction s -> ListConstriction s
--- either of the two above, chosen by what the request does
-data ClassifiedListConstriction s = KeepsShape (SimpleListConstriction s) | Rearranged (List (Placed s)) ArrangedTail
-classifyListConstriction :: List a -> ListConstriction s -> ClassifiedListConstriction s
--- turn an unravel written for the simple request into one for the general request
-makeListConstrictionUnravelFromSimpleListConstrictionUnravel ::
-  (SimpleListConstriction s -> Unravelled r) -> List a -> ListConstriction s -> Unravelled r
-```
-
-Each takes the old list, which is the function's current output, because `ThenEnd` only deletes nothing when the
-entries name every old element. An unravel computes the old list with its forward function.
-
-A function that keeps the list's shape is written against the simple request and wrapped. A rearrangement is a `Snag`:
-
-```knot
-@unravel(🧶take)
-take :: Int -> List a -> List a
-
-🧶take :: Constriction s a => (Feed Int, Feed (List a)) -> ListConstriction s -> Unravelled (Maybe Int, ListConstriction s)
-🧶take (count, input) =
-  makeListConstrictionUnravelFromSimpleListConstrictionUnravel (\simple -> do
-    (wantedCount, wanted) <- 🧶takeSimple (count, input) simple
-    pure (wantedCount, makeListConstrictionFromSimpleListConstriction wanted)) (take count.value input.value)
-```
-
-A function that handles rearrangements classifies the request, calls its simple unravel when the shape is kept,
-and handles the arrangement otherwise:
-
-```knot
-🧶reverse input request = case classifyListConstriction (reverse input) request of
-  KeepsShape simple -> map makeListConstrictionFromSimpleListConstriction (🧶reverseSimple input simple)
-  Rearranged entries tail -> ...
-```
-
-Library and application code follows the same pattern. `knotty-drawings` has one `🧶editableShapes`, and its
-shape-keeping unravels are wrapped the same way.
-
-#### What the engine knows about the general request
-
-The engine knows `ListConstriction` in these places and no others:
-
-1. **Before the `fits` shortcut.** A request that the current value fits is skipped (§3). For a list request the
-   engine first asks the Prelude's `checkArrangement` with the current value. This is where a bad index becomes an
-   invalid arrangement, and a rearrangement is not skipped, because `fits` cannot see where the elements came from:
-   `[1, 1]` fits `Arranged [From 1 (Just 1), From 0 (Just 1)] ThenEnd` and is still swapped. For the same reason
-   a request that fits is not skipped when it holds an `Arranged` deeper inside, unless that `Arranged` names
-   `From 0`, `From 1`, ... in order. The engine searches the request's constructors, tuples and records for one
-   and skips functions. These checks go by the name of the type. The `alreadyFits` candidate in
-   `unravel-design-followups.md` replaces them with a method that the request's own type answers.
-2. **At a list literal.** The engine unravels a request that keeps the shape into the elements by position, and
-   rebuilds the literal for a rearrangement (§3, List rearrangement example).
-3. **At `head : tail`.** A request that keeps the shape is unravelled by position. A rearrangement is a snag.
-4. **In the unravel generated for a callback** (§4). A list literal or `head : tail` in the callback's body takes
-   a request that keeps the shape. A call in the body is given the general request as it is. The engine snags
-   before it runs a callback on a request that holds a rearrangement.
-5. **Where the application's request is built and checked**, which is the application's own code.
-
-`Sensitivity` is not involved: it is not built (§5).
-
-#### What each unravel does with a rearrangement
-
-| Function | A rearrangement of the output |
-| --- | --- |
-| `map`, `growMap` on lists | is the same rearrangement of the input list, each request unravelled through the callback. `growMap` also unravels a `New` through the callback; `map` snags on a `New` |
-| `<>` on lists | splits by old index. An element stays in the list it came from, so an order that mixes the two lists is a snag. A `New` between left elements goes to the left list and one between right elements to the right list. A `New` between the two lists goes to the front of the right list, or to the end of the left list when the right list is pinned or `ThenRest` keeps unnamed left elements after it |
-| `filter` | rewrites each index to the index of the passing element. The unravel keeps every element that did not pass, removes a deleted element where it stands, and fills the places of the other passing elements with the kept elements in the order asked. e.g. `filter odd [1, 2, 3, 4, 5]` without its first element is `[2, 3, 4, 5]` |
-| `reverse` | is the mirrored rearrangement of the input |
-| `take`, `drop`, `zipWith`, `concatMap` | snags. These keep the list's shape |
-
-### Field requests
 
 `FieldConstriction` is for when a constriction has no "don't care" case of its own.
 `NoRequest` accepts any value and skips the input without forcing it. `RequestField s` routes `s` as usual.

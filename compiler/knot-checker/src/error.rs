@@ -88,6 +88,20 @@ pub enum TypeErrorKind {
     /// `e.field` or `e { field = v }` where the type of `e` is not a record
     /// with that field.
     NoField { ty: String, field: String },
+    /// A field of a record from `module` that `module` does not export.
+    FieldNotExported {
+        module: Vec<String>,
+        type_name: String,
+        field: String,
+    },
+    /// A field that `module` exports but no import here brings in. It needs
+    /// `type_name(field)` or `type_name(..)` in an import list, or an import
+    /// without a list.
+    FieldNotImported {
+        module: Vec<String>,
+        type_name: String,
+        field: String,
+    },
     /// `e.field` or `e { field = v }` where nothing says what record `e` is
     /// by the end of its binding group. A signature fixes it (spec §5.4).
     UnknownRecordType { field: String },
