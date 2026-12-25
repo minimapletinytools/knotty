@@ -471,6 +471,12 @@ primFloatToRational :: Float -> Ratio Integer
 primRationalToFloat :: Ratio Integer -> Float
 -- Rounds toward zero.
 primFloatTruncate :: Float -> Integer
+-- Rounds toward negative infinity.
+primFloatFloor :: Float -> Integer
+-- Rounds toward positive infinity.
+primFloatCeiling :: Float -> Integer
+-- Rounds to the nearest Integer, and a Float halfway between two to the even one.
+primFloatRound :: Float -> Integer
 primFloatExp :: Float -> Float
 primFloatLog :: Float -> Float
 primFloatSqrt :: Float -> Float
@@ -688,6 +694,13 @@ instance RealFrac Float where
       n = primFloatTruncate x
     in
       (fromInteger n, x - primIntegerToFloat n)
+  -- The four methods below return what the defaults of the interface return.
+  -- Each rounds in one primitive, where the defaults build the pair of
+  -- `properFraction` and do their arithmetic through `Integral b`.
+  truncate x = fromInteger (primFloatTruncate x)
+  round x = fromInteger (primFloatRound x)
+  ceiling x = fromInteger (primFloatCeiling x)
+  floor x = fromInteger (primFloatFloor x)
 
 instance RealFloat Float where
   isNaN = primFloatIsNaN

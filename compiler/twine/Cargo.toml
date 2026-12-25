@@ -5,6 +5,9 @@ edition = "2021"
 license = "GPL-3.0-only"
 
 [features]
+# Instrumentation for `knot-bench floor`: time every machine transition and
+# attribute it to an expression, an operation and a primitive.
+step-profile = []
 # Measurement-only prototype. Does not change memo admission or retention.
 cost-accounting = []
 # Representation experiment; does not alter cache keys or retention.

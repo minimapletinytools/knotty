@@ -9,6 +9,17 @@ pub struct ThunkHandle {
     pub(super) session: u64,
     pub(super) thunk: usize,
 }
+impl ThunkHandle {
+    pub(crate) fn new(session: u64, thunk: usize) -> Self {
+        Self { session, thunk }
+    }
+    pub(crate) fn session(self) -> u64 {
+        self.session
+    }
+    pub(crate) fn thunk(self) -> usize {
+        self.thunk
+    }
+}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Inspection {
     Unevaluated,
@@ -293,7 +304,13 @@ impl Session {
 /// install code, apply unchecked arguments or run IO. Forcing consumes the same
 /// cumulative execution budget; this is not a separate inspection transaction.
 pub struct ValueReader<'a> {
-    session: &'a mut Session,
+    source: Source<'a>,
+}
+/// The session a `ValueReader` reads: a `Session`, or a session of the
+/// evaluator in `crate::fast`.
+enum Source<'a> {
+    Machine(&'a mut Session),
+    Fast(&'a mut crate::fast::Session),
 }
 #[cfg(feature = "incremental")]
 mod observation;
@@ -301,24 +318,72 @@ mod observation;
 pub use observation::{DataObservation, DataObservationKey, ObservationBudget};
 impl Session {
     pub fn read_values(&mut self) -> ValueReader<'_> {
-        ValueReader { session: self }
+        ValueReader {
+            source: Source::Machine(self),
+        }
+    }
+}
+impl<'a> ValueReader<'a> {
+    pub(crate) fn fast(session: &'a mut crate::fast::Session) -> Self {
+        Self {
+            source: Source::Fast(session),
+        }
     }
 }
 impl ValueReader<'_> {
+    /// The `Session` this reader reads, or `Outcome::ForeignValue` if it
+    /// reads a session of `crate::fast`.
+    #[cfg(feature = "incremental")]
+    fn machine(&mut self) -> Result<&mut Session, Outcome> {
+        match &mut self.source {
+            Source::Machine(session) => Ok(session),
+            Source::Fast(_) => Err(Outcome::ForeignValue),
+        }
+    }
+    #[cfg(feature = "incremental")]
+    fn machine_ref(&self) -> Result<&Session, Outcome> {
+        match &self.source {
+            Source::Machine(session) => Ok(session),
+            Source::Fast(_) => Err(Outcome::ForeignValue),
+        }
+    }
     /// Cumulative runtime work, including demands made through this reader.
+    /// A reader of a `crate::fast` session fills in `Stats::steps`,
+    /// `Stats::thunk_evaluations`, `Stats::row_cells` and `Stats::row_hits`.
     pub fn stats(&self) -> Stats {
-        self.session.stats()
+        match &self.source {
+            Source::Machine(session) => session.stats(),
+            Source::Fast(session) => {
+                let stats = session.stats();
+                Stats {
+                    steps: stats.steps,
+                    thunk_evaluations: stats.cells,
+                    row_cells: stats.row_cells,
+                    row_hits: stats.row_hits,
+                    ..Stats::default()
+                }
+            }
+        }
     }
     /// The number of heap entries the session holds, including those that
     /// demands made through this reader allocated.
     pub fn heap_entries(&self) -> usize {
-        self.session.heap_entries()
+        match &self.source {
+            Source::Machine(session) => session.heap_entries(),
+            Source::Fast(session) => session.heap_entries(),
+        }
     }
     pub fn force(&mut self, value: ThunkHandle) -> Result<ValueHandle, Outcome> {
-        self.session.force(value)
+        match &mut self.source {
+            Source::Machine(session) => session.force(value),
+            Source::Fast(session) => session.force(value),
+        }
     }
     pub fn view(&self, value: ValueHandle) -> Result<ValueView<'_>, Outcome> {
-        self.session.view(value)
+        match &self.source {
+            Source::Machine(session) => session.view(value),
+            Source::Fast(session) => session.view(value),
+        }
     }
     pub fn children(
         &self,
@@ -326,6 +391,9 @@ impl ValueReader<'_> {
         offset: usize,
         count: usize,
     ) -> Result<Vec<Child>, Outcome> {
-        self.session.children(value, offset, count)
+        match &self.source {
+            Source::Machine(session) => session.children(value, offset, count),
+            Source::Fast(session) => session.children(value, offset, count),
+        }
     }
 }

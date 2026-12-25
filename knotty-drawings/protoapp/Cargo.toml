@@ -36,5 +36,16 @@ tiny_http = "0.12"
 [profile.dev.package."*"]
 opt-level = 3
 
+# The profile for published builds: `--profile dist`. Link-time optimisation
+# over one codegen unit makes the interpreter 5 to 6% faster as WebAssembly
+# and shrinks the module from 6.1 to 2.7 MB. A build takes about 40 seconds,
+# also after a small edit, so `release` stays as it is. Leave the panic
+# strategy alone: `twine` catches the panics of host functions with
+# `catch_unwind`.
+[profile.dist]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+
 [lib]
 crate-type = ["rlib", "cdylib"]

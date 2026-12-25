@@ -121,6 +121,17 @@ pub struct ValueHandle {
     session: u64,
     value: usize,
 }
+impl ValueHandle {
+    pub(crate) fn new(session: u64, value: usize) -> Self {
+        Self { session, value }
+    }
+    pub(crate) fn session(self) -> u64 {
+        self.session
+    }
+    pub(crate) fn value(self) -> usize {
+        self.value
+    }
+}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RuntimeErrorKind {
     Error(String),
@@ -154,6 +165,15 @@ pub struct Limits {
     pub steps: u64,
     pub heap_entries: usize,
     /// Combined call/expression/capture index slots; zero disables all indexes.
+    ///
+    /// Keep the call memo on in a session that a `Rerun` keeps: a kept run
+    /// finds the calls an edit left alone in the memo, and without it a
+    /// property edit of example-drawing.knot reran in 24.5 ms, not 0.76 ms.
+    /// In a session that runs one program once the memo costs 10 to 25% on
+    /// programs that repeat no call (`nqueens`, `laziness`, `dictionaries`)
+    /// and saves 20 to 30% on a scene that maps one function over similar
+    /// rows, in both session kinds (`KNOT_MEMO=0 knot-bench`, 24 December
+    /// 2026).
     pub application_cache_entries: usize,
     /// Minimum measured useful work for new optional call/expression entries.
     /// Zero preserves the admission control. This never disables thunk memoization
@@ -553,7 +573,7 @@ pub struct Session {
     inspection: Option<inspection::Checkpoint>,
     tracking: Option<Tracking>,
 }
-fn fresh_session_id() -> u64 {
+pub(crate) fn fresh_session_id() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
         .expect("Session ID space exhausted")
@@ -1116,6 +1136,10 @@ impl Session {
         let mut matches = Vec::new();
         let mut costs = cost::Meter::default();
         let mut reads = evidence::Recorder::default();
+        #[cfg(feature = "step-profile")]
+        let mut profile_expr = 0usize;
+        #[cfg(feature = "step-profile")]
+        let mut profile_now;
         let result = loop {
             if let Err(error) = self.tick() {
                 if let Some(tracking) = &mut self.tracking {
@@ -1127,6 +1151,60 @@ impl Session {
             if self.limits.evidence_pressure.is_some() {
                 self.maybe_collect_evidence(&reads, &state);
             }
+            #[cfg(feature = "step-profile")]
+            {
+                let mut entered = false;
+                let operation: &'static str = match &state {
+                    State::Eval(e, _) => {
+                        profile_expr = e.0;
+                        entered = true;
+                        match &program.expressions[e.0].kind {
+                            Kind::Rational(_) => "eval Rational",
+                            Kind::Lit(_) => "eval Lit",
+                            Kind::Local(_) => "eval Local",
+                            Kind::Global(_) => "eval Global",
+                            Kind::Prim(_) => "eval Prim",
+                            Kind::Host(..) => "eval Host",
+                            Kind::Ctor(..) => "eval Ctor",
+                            Kind::Lam(..) => match stack.last() {
+                                Some(Frame::Apply(..)) => "eval Lam (argument waiting)",
+                                _ => "eval Lam (closure built)",
+                            },
+                            Kind::App(..) => "eval App",
+                            Kind::Let(..) => "eval Let",
+                            Kind::Case(..) => "eval Case",
+                            Kind::Tuple(_) => "eval Tuple",
+                            Kind::Record(_) => "eval Record",
+                            Kind::RecordUpdate(..) => "eval RecordUpdate",
+                            Kind::Select(_, Field::Method(..) | Field::Super(_)) => "eval Select method",
+                            Kind::Select(..) => "eval Select field",
+                            Kind::Dict(_) => "eval Dict",
+                            Kind::Unsupported(_) => "eval Unsupported",
+                        }
+                    }
+                    State::Force(t) => match self.cell_state(*t) {
+                        ThunkState::Done(_) => "force done",
+                        _ => "force pending",
+                    },
+                    State::Return(v) => match stack.last() {
+                        None => "return top",
+                        Some(Frame::Update(..)) => "return Update",
+                        Some(Frame::RememberApplication(..)) => "return RememberApplication",
+                        Some(Frame::Apply(..)) => match &self.values[*v] {
+                            Value::Closure(..) => "return Apply closure",
+                            Value::Partial(Callable::Primitive(_), _) => "return Apply primitive",
+                            Value::Partial(Callable::Constructor(..), _) => "return Apply constructor",
+                            _ => "return Apply other",
+                        },
+                        Some(Frame::Select(..) | Frame::SelectIndex(..)) => "return Select",
+                        Some(Frame::Match(..)) => "return Match",
+                        Some(Frame::Primitive { .. } | Frame::PrimitiveMany { .. }) => "return Primitive",
+                        Some(_) => "return other",
+                    },
+                    State::Match => "match",
+                };
+                profile_now = (profile_expr, entered, operation, self.stats.steps, std::time::Instant::now());
+            }
             // A single step never recursively calls the evaluator.
             let step = self.step(
                 &program,
@@ -1136,6 +1214,13 @@ impl Session {
                 &mut costs,
                 &mut reads,
             );
+            #[cfg(feature = "step-profile")]
+            {
+                let (expr, entered, operation, steps, started) = profile_now;
+                let nanos = started.elapsed().as_nanos() as u64;
+                // The next `tick` adds the one step of this transition.
+                crate::step_profile::record(expr, entered, operation, self.stats.steps - steps, nanos);
+            }
             match step {
                 Ok(next) => state = next,
                 Err(StepEnd::Value(value)) => break Ok(value),
@@ -2310,6 +2395,8 @@ impl Session {
         stack: &mut Vec<Frame<'code>>,
     ) -> Result<State, StepEnd> {
         self.stats.primitive_calls += 1;
+        #[cfg(feature = "step-profile")]
+        crate::step_profile::primitive(format!("{prim:?}"));
         if prim == Prim::RationalToFloat {
             return match &self.values[values[0]] {
                 Value::DecimalRatio(_, literal, _) => {
@@ -2416,7 +2503,10 @@ impl Session {
         if prim == Prim::FloatShow {
             self.charge_bytes(1024)?;
         }
-        if prim == Prim::FloatTruncate {
+        if matches!(
+            prim,
+            Prim::FloatTruncate | Prim::FloatFloor | Prim::FloatCeiling | Prim::FloatRound
+        ) {
             self.charge_bytes(128)?;
         }
         let value = primitive::execute(

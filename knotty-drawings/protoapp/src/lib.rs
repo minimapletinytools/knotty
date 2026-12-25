@@ -5,6 +5,7 @@ mod edit;
 mod geometry_worker;
 mod graph_view;
 mod render_profile;
+mod scene_rerun;
 mod scene_response;
 mod scene_svg;
 mod scene_value;

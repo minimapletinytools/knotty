@@ -80,6 +80,9 @@ primitives! {
     FloatToRational = "primFloatToRational", 1, true;
     RationalToFloat = "primRationalToFloat", 1, true;
     FloatTruncate = "primFloatTruncate", 1, true;
+    FloatFloor = "primFloatFloor", 1, true;
+    FloatCeiling = "primFloatCeiling", 1, true;
+    FloatRound = "primFloatRound", 1, true;
     IntegerToFloat = "primIntegerToFloat", 1, true;
     FloatIsNaN = "primFloatIsNaN", 1, true;
     FloatIsInfinite = "primFloatIsInfinite", 1, true;
@@ -162,6 +165,20 @@ pub(crate) fn float(v: &Value) -> Result<f64, Error> {
         Err(invalid())
     }
 }
+/// Round `x` to an Integer the way `prim` does: `FloatFloor` toward negative
+/// infinity, `FloatCeiling` toward positive infinity, `FloatRound` to the
+/// nearest Integer and a tie to the even one, and `FloatTruncate` toward
+/// zero. NaN and the infinities are an error.
+pub(crate) fn round(prim: Prim, x: f64) -> Result<BigInt, Error> {
+    // Round to a whole Float first: every whole Float converts exactly.
+    let whole = match prim {
+        Prim::FloatFloor => x.floor(),
+        Prim::FloatCeiling => x.ceil(),
+        Prim::FloatRound => x.round_ties_even(),
+        _ => x,
+    };
+    numeric::truncate(whole)
+}
 fn bool_value(b: bool) -> Value {
     Value::Ctor(
         if b {
@@ -243,7 +260,9 @@ pub(crate) fn execute(
             }))
         }
         Prim::FloatShow => Value::Lit(Literal::String(numeric::show(float(&values[0])?))),
-        Prim::FloatTruncate => Value::Lit(Literal::Integer(numeric::truncate(float(&values[0])?)?)),
+        Prim::FloatTruncate | Prim::FloatFloor | Prim::FloatCeiling | Prim::FloatRound => {
+            Value::Lit(Literal::Integer(round(prim, float(&values[0])?)?))
+        }
         Prim::FloatIsNaN => bool_value(float(&values[0])?.is_nan()),
         Prim::FloatIsInfinite => bool_value(float(&values[0])?.is_infinite()),
         Prim::FloatCompare => {
@@ -506,6 +525,9 @@ mod tests {
             "primFloatToRational",
             "primRationalToFloat",
             "primFloatTruncate",
+            "primFloatFloor",
+            "primFloatCeiling",
+            "primFloatRound",
             "primIntegerToFloat",
             "primFloatIsNaN",
             "primFloatIsInfinite",

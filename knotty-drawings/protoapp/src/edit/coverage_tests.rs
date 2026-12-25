@@ -300,6 +300,7 @@ fn combined_geometry_previews_are_atomic_cancelable_and_one_undo_step() {
             &mut f.drawing,
             PreviewRequest::Update {
                 live_whip_anchors: false,
+                fast_evaluator: false,
                 session: "drag".into(),
                 snapshot,
                 value,
@@ -314,6 +315,7 @@ fn combined_geometry_previews_are_atomic_cancelable_and_one_undo_step() {
         &mut f.drawing,
         PreviewRequest::Update {
             live_whip_anchors: false,
+            fast_evaluator: false,
             session: "drag".into(),
             snapshot,
             value: json!({"x":99,"y":30,"width":-1,"height":50}),
@@ -356,6 +358,7 @@ fn combined_geometry_previews_are_atomic_cancelable_and_one_undo_step() {
             &mut f.drawing,
             PreviewRequest::Update {
                 live_whip_anchors: false,
+                fast_evaluator: false,
                 session: "drag2".into(),
                 snapshot,
                 value: json!({"x":40,"y":50,"width":30,"height":40})
@@ -987,7 +990,7 @@ program = svg 200 200 dots
     };
     let update = |f: &mut Fixture, value: Value| {
         let snapshot = f.snapshot();
-        f.editor.preview(&mut f.drawing, PreviewRequest::Update { live_whip_anchors: false, session: "whip".into(), snapshot, value })
+        f.editor.preview(&mut f.drawing, PreviewRequest::Update { live_whip_anchors: false, fast_evaluator: false, session: "whip".into(), snapshot, value })
     };
     // An anchored control still needs its object; an unanchored one needs none.
     assert_eq!(begin(&mut f, 0, None)["ok"], false);
@@ -1163,6 +1166,7 @@ fn unravel_stories_behave_as_their_headers_say() {
                     if result["ok"] == true {
                         let update = PreviewRequest::Update {
                             live_whip_anchors: false,
+                            fast_evaluator: false,
                             session: "story".into(),
                             snapshot: f.snapshot(),
                             value: serde_json::from_str(value).unwrap(),

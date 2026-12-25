@@ -130,11 +130,25 @@ pub struct KeptTimings {
     pub collect_ms: f64,
     /// Milliseconds from the start of the evaluation to the decoded scene.
     pub evaluate_ms: f64,
+    /// The evaluator of this render: `"fast"` for `twine::fast`, `"twine"`
+    /// for Twine's own. A render whose `mode` is `"off"` or `"fallback"`
+    /// used Twine's own.
+    pub evaluator: &'static str,
+    /// Milliseconds of `evaluate_ms` that the fast evaluator spent compiling
+    /// the bodies it had not compiled yet.
+    pub compile_ms: f64,
+    /// The renders of this kept session so far that the fast evaluator
+    /// handed to Twine's own: after an error, or for a program it cannot
+    /// run.
+    pub evaluator_fallbacks: u64,
+    /// The times the fast evaluator replaced its session to bound its memory.
+    pub evaluator_restarts: u64,
 }
 /// The session that evaluates the scene of every revision of one drawing. It
-/// evaluates again only what a revision can affect (`twine::Rerun`).
+/// evaluates again only what a revision can affect (`twine::Rerun`, or
+/// `twine::fast::Rerun` when the drawing uses the fast evaluator).
 struct KeptScene {
-    rerun: twine::Rerun,
+    rerun: crate::scene_rerun::SceneRerun,
     fresh_steps: u64,
     fallbacks: u64,
 }
@@ -245,6 +259,9 @@ pub struct Drawing {
     /// `None` when every render evaluates the scene in a session of its own
     /// (`Drawing::set_kept_scene`).
     kept: Option<std::cell::RefCell<KeptScene>>,
+    /// True if the kept session uses the fast evaluator when no request
+    /// asks for it: `KNOTTY_FAST_EVALUATOR=1`.
+    fast_evaluator: bool,
 }
 
 impl Drawing {
@@ -260,13 +277,20 @@ impl Drawing {
         svg_renderer: SvgRenderer,
     ) -> Result<Self, String> {
         let kept = std::env::var("KNOTTY_KEPT_SCENE").as_deref() != Ok("0");
-        Self::open(path, library, cache, svg_renderer, kept)
+        let fast = std::env::var("KNOTTY_FAST_EVALUATOR").as_deref() == Ok("1");
+        Self::open(path, library, cache, svg_renderer, kept, fast)
     }
     /// Open the drawing with a session of its own for every render, as
     /// `KNOTTY_KEPT_SCENE=0` does.
     #[cfg(test)]
     pub fn without_kept_scene(path: PathBuf, library: &Path) -> Result<Self, String> {
-        Self::open(path, library, None, SvgRenderer::default(), false)
+        Self::open(path, library, None, SvgRenderer::default(), false, false)
+    }
+    /// Open the drawing with a kept session that uses the fast evaluator,
+    /// as `KNOTTY_FAST_EVALUATOR=1` does.
+    #[cfg(test)]
+    pub fn with_fast_evaluator(path: PathBuf, library: &Path) -> Result<Self, String> {
+        Self::open(path, library, None, SvgRenderer::default(), true, true)
     }
     fn open(
         path: PathBuf,
@@ -274,6 +298,7 @@ impl Drawing {
         cache: Option<&Path>,
         svg_renderer: SvgRenderer,
         kept: bool,
+        fast_evaluator: bool,
     ) -> Result<Self, String> {
         let path = knot_workbench::modules::module_path(&path)
             .map_err(|e| format!("{}: {e}", path.display()))?;
@@ -296,6 +321,7 @@ impl Drawing {
             preview_base: None,
             error: None,
             kept: None,
+            fast_evaluator,
         };
         drawing.set_kept_scene(kept);
         drawing.refresh();
@@ -322,11 +348,26 @@ impl Drawing {
             && self.svg_renderer == SvgRenderer::Direct;
         self.kept = keeps.then(|| {
             std::cell::RefCell::new(KeptScene {
-                rerun: twine::Rerun::new(render_limits()),
+                rerun: crate::scene_rerun::SceneRerun::new(self.fast_evaluator, render_limits()),
                 fresh_steps: 0,
                 fallbacks: 0,
             })
         });
+    }
+    /// Choose the evaluator of the kept session for the renders that follow:
+    /// `twine::fast` if `requested` is true or `KNOTTY_FAST_EVALUATOR=1`,
+    /// otherwise Twine's own. A change of evaluator starts a new kept
+    /// session, so the next render evaluates the whole scene. A drawing
+    /// without a kept session always uses Twine's own evaluator.
+    pub fn set_fast_evaluator(&mut self, requested: bool) {
+        let fast = requested || self.fast_evaluator;
+        if let Some(kept) = &mut self.kept {
+            let kept = kept.get_mut();
+            if kept.rerun.is_fast() != fast {
+                kept.rerun = crate::scene_rerun::SceneRerun::new(fast, render_limits());
+                kept.fresh_steps = 0;
+            }
+        }
     }
 
     /// Follow staged previews as well as disk edits, including invalid source.
@@ -721,6 +762,7 @@ impl Drawing {
         };
         let mut kept_timings = KeptTimings {
             mode: "off",
+            evaluator: "twine",
             ..Default::default()
         };
         // A render profile measures the session of the render it profiles.
@@ -789,6 +831,7 @@ impl Drawing {
                     kept.fallbacks += 1;
                     kept_timings = KeptTimings {
                         mode: "fallback",
+                        evaluator: "twine",
                         reason: Some(reason),
                         fallbacks: kept.fallbacks,
                         fresh_steps: kept.fresh_steps,
@@ -1244,7 +1287,9 @@ impl KeptScene {
             .evaluate(program, &name)
             .map_err(|e| format!("evaluate: {}", outcome_kind(&e)))?;
         let report = self.rerun.report();
-        fn reader(rerun: &mut twine::Rerun) -> Result<twine::ValueReader<'_>, String> {
+        fn reader(
+            rerun: &mut crate::scene_rerun::SceneRerun,
+        ) -> Result<twine::ValueReader<'_>, String> {
             rerun
                 .read_values()
                 .ok_or_else(|| "the run abandoned its session".into())
@@ -1254,6 +1299,7 @@ impl KeptScene {
         let scene = crate::drawing_value::decode(reader(&mut self.rerun)?, root, None)?;
         let reader = reader(&mut self.rerun)?;
         let (stats, heap_entries) = (reader.stats(), reader.heap_entries());
+        let fast = self.rerun.fast_stats();
         if !report.kept_values {
             self.fresh_steps = stats.steps;
         }
@@ -1275,6 +1321,10 @@ impl KeptScene {
                     bookkeeping_ms: report.bookkeeping_ms,
                     collect_ms: report.collect_ms,
                     evaluate_ms: started.elapsed().as_secs_f64() * 1000.0,
+                    evaluator: if fast.is_some() { "fast" } else { "twine" },
+                    compile_ms: fast.map_or(0.0, |stats| stats.compile_ms),
+                    evaluator_fallbacks: fast.map_or(0, |stats| stats.fallbacks + stats.unsupported),
+                    evaluator_restarts: fast.map_or(0, |stats| stats.restarts),
                 },
                 thunks: stats.thunk_evaluations,
                 globals: report.globals,

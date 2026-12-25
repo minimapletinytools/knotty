@@ -397,7 +397,7 @@ fn dependencies(
 }
 
 /// Call `visit` with every expression that `kind` holds directly.
-fn children(kind: &Kind, visit: &mut impl FnMut(ExprId)) {
+pub fn children(kind: &Kind, visit: &mut impl FnMut(ExprId)) {
     match kind {
         Kind::Lam(_, body) | Kind::Select(body, _) => visit(*body),
         Kind::App(function, arguments) => {

@@ -22,8 +22,8 @@ for (const file of ["app.js", "paint.js", "geometry.js", "reconcile.js", "source
 await cp("pages/transport.js", path.join(assets, "transport.js"));
 await build({ entryPoints: ["pages/runtime.worker.js"], bundle: true, format: "esm", minify: true,
   outfile: path.join(assets, "runtime.worker.js") });
-execFileSync("cargo", ["build", "--locked", "--release", "--lib", "--target", "wasm32-wasip1"], { stdio: "inherit" });
-await cp("target/wasm32-wasip1/release/knottydrawings.wasm", path.join(assets, "drawing.wasm"));
+execFileSync("cargo", ["build", "--locked", "--profile", "dist", "--lib", "--target", "wasm32-wasip1"], { stdio: "inherit" });
+await cp("target/wasm32-wasip1/dist/knottydrawings.wasm", path.join(assets, "drawing.wasm"));
 const names = ["KnottyDrawings", "DrawingUnravel", "Constrictions", "Scene", "Types"];
 const libs = await Promise.all(names.map(async name => [name + ".knot", await text("../" + name + ".knot")]));
 await writeFile(path.join(assets, "libraries.json"), JSON.stringify(Object.fromEntries(libs)));
@@ -44,7 +44,7 @@ async function drawingPage(slug, title, source, back) {
 }
 for (const [slug, title, source] of demos) {
   const dir = await drawingPage(slug, title, source, '<a href="../" class="back-link">← Back to demos</a>');
-  const svg = execFileSync("cargo", ["run", "--locked", "--quiet", "--release", "--bin", "knottydrawings",
+  const svg = execFileSync("cargo", ["run", "--locked", "--quiet", "--profile", "dist", "--bin", "knottydrawings",
     "--", "--export-svg", "../" + source], { maxBuffer: 16 * 1024 * 1024 });
   await writeFile(path.join(dir, "preview.svg"), svg);
 }
@@ -74,7 +74,7 @@ await mkdir(path.join(out, "unravel"), { recursive: true });
 await writeFile(path.join(out, "unravel", "index.html"), (await text("pages/unravel.html"))
   .replace("STORIES_JSON", JSON.stringify(unravelStories).replaceAll("<", "\\u003c"))
   .replace("REPOSITORY_SOURCE", repositorySource));
-const stories = execFileSync("cargo", ["run", "--locked", "--quiet", "--release", "--bin", "knottydrawings", "--", "--export-stories"],
+const stories = execFileSync("cargo", ["run", "--locked", "--quiet", "--profile", "dist", "--bin", "knottydrawings", "--", "--export-stories"],
   { maxBuffer: 32 * 1024 * 1024 });
 const dir = path.join(out, "tangle");
 await mkdir(dir, { recursive: true });

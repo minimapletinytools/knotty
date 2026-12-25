@@ -34,6 +34,11 @@ pub enum PreviewRequest {
         /// showed, and the end of the preview finds the nodes.
         #[serde(default)]
         live_whip_anchors: bool,
+        /// True to evaluate the scene with `twine::fast` from this update
+        /// on, until an update asks for Twine's own evaluator again
+        /// (`Drawing::set_fast_evaluator`).
+        #[serde(default)]
+        fast_evaluator: bool,
     },
     Accept {
         session: String,
@@ -125,7 +130,9 @@ impl Editor {
                 snapshot,
                 value,
                 live_whip_anchors,
+                fast_evaluator,
             } => {
+                drawing.set_fast_evaluator(fast_evaluator);
                 let anchors = if live_whip_anchors || self.live_whip_anchors {
                     crate::drawing::WhipAnchors::Resolve
                 } else {
@@ -537,6 +544,7 @@ mod tests {
                 &mut self.drawing,
                 PreviewRequest::Update {
                     live_whip_anchors: false,
+                    fast_evaluator: false,
                     session: "picker".into(),
                     snapshot,
                     value,
@@ -700,6 +708,7 @@ mod tests {
             &mut t.drawing,
             PreviewRequest::Update {
                 live_whip_anchors: false,
+                fast_evaluator: false,
                 session: "picker".into(),
                 snapshot: stale,
                 value: json!([1, 2, 3]),

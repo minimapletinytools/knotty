@@ -54,14 +54,15 @@ impl DataObservation {
 
 impl ValueReader<'_> {
     pub fn data_observation_key(&self, value: ValueHandle) -> Result<DataObservationKey, Outcome> {
-        if self.session.abandoned {
+        let session = self.machine_ref()?;
+        if session.abandoned {
             return Err(Outcome::Abandoned);
         }
-        if value.session != self.session.id {
+        if value.session != session.id {
             return Err(Outcome::ForeignValue);
         }
         Ok(DataObservationKey(
-            self.session.values.weak(value.value).expect("valid value"),
+            session.values.weak(value.value).expect("valid value"),
         ))
     }
 
@@ -169,7 +170,7 @@ impl ValueReader<'_> {
         budget: &mut ObservationBudget,
         operation: impl FnOnce(&mut Session, &Limits, usize) -> Result<Option<T>, Outcome>,
     ) -> Result<Option<T>, Outcome> {
-        let result = self.session.cache_work(|session| {
+        let result = self.machine()?.cache_work(|session| {
             let before = session.stats.steps;
             let mut limits = session.limits.clone();
             limits.steps = limits.steps.min(before.saturating_add(budget.steps));

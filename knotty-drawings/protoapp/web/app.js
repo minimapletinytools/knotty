@@ -1141,8 +1141,10 @@ function openPropertyEditor(key, field) {
 async function paintRequest(body) {
   const headers = {"Content-Type":"application/json"};
   if (body.action === "update" && body.snapshot === state.snapshot) headers["X-Knot-Scene-Patch"] = "subtrees-v1";
-  // The Options tab chooses whether each update finds the objects of the whips again.
+  // The Options tab chooses whether each update finds the objects of the whips again,
+  // and which evaluator the server uses for the scene.
   if (body.action === "update" && $("live-whip-anchors").checked) body = { ...body, live_whip_anchors: true };
+  if (body.action === "update" && $("fast-evaluator").checked) body = { ...body, fast_evaluator: true };
   const response = await drawingRequest("/api/paint", { method: "POST", headers, body: JSON.stringify(body) });
   return response.json();
 }
@@ -1345,8 +1347,12 @@ function renderStats() {
   // `kept` says how the server evaluated the scene: in its kept session ("kept"), in a new kept
   // session ("new"), or in a session of that render alone after the kept one failed ("fallback").
   const kept = last.save?.render?.kept;
+  // `kept.evaluator` is "fast" when the "Fast evaluator" option chose the scene's evaluator.
+  // That evaluator hands a scene it cannot run to the usual one (`evaluator_fallbacks`).
+  const evaluator = kept?.evaluator === "fast"
+    ? `, fast evaluator (compile ${kept.compile_ms.toFixed(2)} ms, ${kept.evaluator_fallbacks} handed back)` : "";
   const scene = kept && kept.mode !== "off" && kept.steps
-    ? ` · scene ${kept.mode}: ${kept.steps.toLocaleString()} of ${kept.fresh_steps.toLocaleString()} steps, ${kept.fallbacks} fallbacks`
+    ? ` · scene ${kept.mode}: ${kept.steps.toLocaleString()} of ${kept.fresh_steps.toLocaleString()} steps, ${kept.fallbacks} fallbacks${evaluator}`
     : kept?.mode === "fallback" ? ` · scene fallback (${kept.fallbacks})` : "";
   $("stats-count").textContent = samples.length + " updates" + (last.steps ? " · last update " + last.steps.toLocaleString() + " steps" : "") + scene;
 }
@@ -1429,6 +1435,9 @@ function setupControls() {
   const liveWhipAnchors = $("live-whip-anchors");
   liveWhipAnchors.checked = storage.get("liveWhipAnchors", false);
   liveWhipAnchors.onchange = () => storage.set("liveWhipAnchors", liveWhipAnchors.checked);
+  const fastEvaluator = $("fast-evaluator");
+  fastEvaluator.checked = storage.get("fastEvaluator", false);
+  fastEvaluator.onchange = () => storage.set("fastEvaluator", fastEvaluator.checked);
   const palette = $("shape-tools");
   for (const type of ["pointerdown", "pointermove", "pointerup", "click", "dblclick", "wheel"]) {
     palette.addEventListener(type, event => event.stopPropagation());
