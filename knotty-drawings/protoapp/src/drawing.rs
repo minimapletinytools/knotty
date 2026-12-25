@@ -141,8 +141,16 @@ pub struct KeptTimings {
     /// handed to Twine's own: after an error, or for a program it cannot
     /// run.
     pub evaluator_fallbacks: u64,
-    /// The times the fast evaluator replaced its session to bound its memory.
+    /// The times the fast evaluator replaced its session because the
+    /// session still held too much after a collection.
     pub evaluator_restarts: u64,
+    /// The times the fast evaluator collected its session so far, the
+    /// milliseconds those collections took together and the heap entries
+    /// they freed together. `collect_ms` and `freed_entries` give the
+    /// collection of this render alone.
+    pub evaluator_collections: u64,
+    pub evaluator_collect_ms: f64,
+    pub evaluator_freed_entries: u64,
 }
 /// The session that evaluates the scene of every revision of one drawing. It
 /// evaluates again only what a revision can affect (`twine::Rerun`, or
@@ -1325,6 +1333,9 @@ impl KeptScene {
                     compile_ms: fast.map_or(0.0, |stats| stats.compile_ms),
                     evaluator_fallbacks: fast.map_or(0, |stats| stats.fallbacks + stats.unsupported),
                     evaluator_restarts: fast.map_or(0, |stats| stats.restarts),
+                    evaluator_collections: fast.map_or(0, |stats| stats.collections),
+                    evaluator_collect_ms: fast.map_or(0.0, |stats| stats.collect_ms),
+                    evaluator_freed_entries: fast.map_or(0, |stats| stats.freed_entries),
                 },
                 thunks: stats.thunk_evaluations,
                 globals: report.globals,

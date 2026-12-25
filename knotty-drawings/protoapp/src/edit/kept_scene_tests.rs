@@ -222,19 +222,12 @@ impl Pair {
     }
     /// Assert that the kept session evaluated every render since the first
     /// with kept values, and that the fast evaluator handed no render to
-    /// Twine's own. The fast evaluator may start a new session to bound its
-    /// memory (`twine::fast::Rerun`): those renders have mode `"new"`.
-    fn kept_every_render(&self, scenes: Scenes) {
+    /// Twine's own and started no new session.
+    fn kept_every_render(&self) {
         let kept = self.modes.iter().filter(|mode| *mode == "kept").count();
         let timings = &self.kept.render().timings.kept;
-        if scenes == Scenes::Fast {
-            let new = self.modes.iter().filter(|mode| *mode == "new").count();
-            assert_eq!(kept + new, self.modes.len(), "{:?}", self.modes);
-            assert!(kept > new, "{:?}", self.modes);
-            assert_eq!(timings.evaluator_fallbacks, 0);
-        } else {
-            assert_eq!(kept, self.modes.len(), "{:?}", self.modes);
-        }
+        assert_eq!(kept, self.modes.len(), "{:?}", self.modes);
+        assert_eq!((timings.evaluator_fallbacks, timings.evaluator_restarts), (0, 0));
     }
     fn ok(&mut self, what: &str, action: impl Fn(&mut Side) -> Value) -> Value {
         let response = self.step(what, action);
@@ -338,7 +331,7 @@ fn a_bezier_drag(scenes: Scenes) {
     pair.update(pair.moved_handle(key, -4.0, 1.0));
     pair.finish(false);
     assert_eq!(pair.kept.shown(&json!({}))["file"], BEZIER);
-    pair.kept_every_render(scenes);
+    pair.kept_every_render();
 }
 
 #[test]
@@ -383,7 +376,7 @@ fn drags_on_the_example_drawing(scenes: Scenes) {
     pair.finish(false);
     pair.undo();
     assert_eq!(pair.kept.shown(&json!({}))["file"], EXAMPLE);
-    pair.kept_every_render(scenes);
+    pair.kept_every_render();
     assert_eq!(pair.kept.render().timings.kept.fallbacks, 0);
 }
 
@@ -448,21 +441,85 @@ fn a_long_drag(scenes: Scenes) {
         let response = side.update(json!({ "commands": commands }));
         assert_eq!(response["ok"], true, "{response}");
         let timings = &side.render().timings.kept;
-        // The fast evaluator bounds its memory with a new session.
-        let restarted = scenes == Scenes::Fast && timings.reason.as_deref() == Some("Heap");
-        assert!(timings.mode == "kept" || restarted, "update {step}: {timings:?}");
+        assert_eq!(timings.mode, "kept", "update {step}: {timings:?}");
         largest = largest.max(timings.heap_entries);
     }
     if scenes == Scenes::Fast {
-        // A run of `twine::fast::Rerun` begins with at most four times the
-        // bytes of one evaluation, or 1 MiB if that is more, and reports 64
-        // bytes as one entry.
+        // A run of `twine::fast::Rerun` begins with at most twice the bytes
+        // its last collection kept, or 1 MiB if that is more, and reports
+        // 64 bytes as one entry.
         let timings = &side.render().timings.kept;
-        assert!(largest <= (5 * first).max((1 << 20) / 64 + first), "{largest} entries after {first}");
-        assert!(timings.evaluator_restarts < 100, "{timings:?}");
-        assert_eq!(timings.evaluator_fallbacks, 0);
+        assert!(largest <= (3 * first).max((1 << 20) / 64 + first), "{largest} entries after {first}");
+        assert_eq!((timings.evaluator_restarts, timings.evaluator_fallbacks), (0, 0));
     } else {
         assert!(largest <= 3 * first, "{largest} entries after {first}");
+    }
+}
+
+/// The two drags of `kept_scene_benchmark` that change the scene, 1,000
+/// updates each, in one kept session of the fast evaluator. A drawing
+/// without a kept session follows at every hundredth update and must show
+/// the same scene.
+#[test]
+#[cfg_attr(debug_assertions, ignore = "takes minutes without optimisation")]
+fn a_thousand_updates_of_a_drag_stay_in_one_fast_session_with_a_bounded_heap() {
+    type Begin = fn(&mut Pair) -> String;
+    type Next = fn(&Pair, &str, usize) -> Value;
+    let drags: [(&str, Begin, Next); 2] = [
+        (
+            "Bézier handle",
+            |pair| {
+                let key = pair.key("snake-curve");
+                pair.begin_geometry(&key);
+                key
+            },
+            |pair, key, step| pair.moved_handle(key, if step % 2 == 0 { 0.5 } else { 0.25 }, 0.25),
+        ),
+        (
+            "stroke.width",
+            |pair| {
+                let key = pair.key("snake-ribbon");
+                pair.begin_property(&key, "stroke.width");
+                key
+            },
+            |_, _, step| json!(9.0 + step as f64 * 0.05),
+        ),
+    ];
+    for (name, begin, next) in drags {
+        let mut pair = Pair::new(EXAMPLE, Scenes::Fast);
+        let key = begin(&mut pair);
+        let (mut largest, mut after_first) = (0, 0);
+        for step in 1..=1000 {
+            let value = next(&pair, &key, step);
+            let response = pair.kept.update(value.clone());
+            assert_eq!(response["ok"], true, "{name}: {response}");
+            let kept = &pair.kept.render().timings.kept;
+            assert_eq!(kept.mode, "kept", "{name}: update {step}: {kept:?}");
+            largest = largest.max(kept.heap_entries);
+            if step == 1 {
+                after_first = kept.heap_entries;
+            }
+            if step % 100 == 0 {
+                let response = pair.fresh.update(value);
+                assert_eq!(response["ok"], true, "{name}: {response}");
+                assert!(
+                    pair.kept.render().scene == pair.fresh.render().scene,
+                    "{name}: update {step}"
+                );
+                assert_eq!(pair.kept.render().svg, pair.fresh.render().svg, "{name}: update {step}");
+            }
+        }
+        let kept = &pair.kept.render().timings.kept;
+        println!("{name}: largest heap {largest} entries, {after_first} after the first update, {kept:?}");
+        assert_eq!(
+            (kept.evaluator_restarts, kept.evaluator_fallbacks, kept.fallbacks),
+            (0, 0, 0),
+            "{name}: {kept:?}"
+        );
+        assert!(kept.evaluator_collections > 0, "{name}: {kept:?}");
+        // A run begins with at most twice what the last collection kept and
+        // adds at most the cells of one evaluation of the scene.
+        assert!(largest <= 3 * after_first, "{name}: {largest} entries, {after_first} after the first update");
     }
 }
 
@@ -688,7 +745,7 @@ fn kept_scene_benchmark() {
         pair.fresh.live_whip_anchors = live;
         let key = begin(&mut pair);
         let mut samples: Vec<[Vec<f64>; 2]> = fields.iter().map(|_| [vec![], vec![]]).collect();
-        let (mut modes, mut heaps) = (std::collections::BTreeMap::new(), vec![]);
+        let (mut modes, mut heaps, mut largest) = (std::collections::BTreeMap::new(), vec![], 0);
         for step in 1..=updates {
             let value = next(&pair, &key, step);
             let responses = [pair.kept.update(value.clone()), pair.fresh.update(value)];
@@ -712,6 +769,7 @@ fn kept_scene_benchmark() {
             }
             let kept = &pair.kept.render().timings.kept;
             *modes.entry(kept.mode).or_insert(0) += 1;
+            largest = largest.max(kept.heap_entries);
             if step == 1 || step % 50 == 0 || step == updates {
                 heaps.push((step, kept.heap_entries));
             }
@@ -726,9 +784,11 @@ fn kept_scene_benchmark() {
             );
         }
         println!(
-            "modes {modes:?}; fallbacks {}; steps of a new kept session {}; affected globals {}/{}; row hits {}; evaluator {}, {} fallbacks, {} restarts",
+            "modes {modes:?}; fallbacks {}; steps of a new kept session {}; affected globals {}/{}; row hits {}; evaluator {}, {} fallbacks, {} restarts, {} collections in {:.2} ms that freed {} entries; largest heap {} entries",
             kept.fallbacks, kept.fresh_steps, kept.affected_globals, kept.globals, kept.row_hits,
-            kept.evaluator, kept.evaluator_fallbacks, kept.evaluator_restarts
+            kept.evaluator, kept.evaluator_fallbacks, kept.evaluator_restarts,
+            kept.evaluator_collections, kept.evaluator_collect_ms, kept.evaluator_freed_entries,
+            largest
         );
         println!("heap entries of the kept session at update: {heaps:?}");
     }

@@ -32,6 +32,8 @@ pub(super) enum Node {
     PrimN { prim: Prim, args: u32, len: u32 },
     /// A primitive that takes no argument.
     Prim0(Prim),
+    /// A call of a host function of `Code::hosts` that takes no argument.
+    Host0(u32),
     /// A constructor of `Code::ctors` with all its fields.
     Construct { ctor: u32, args: u32, len: u32 },
     Tuple { args: u32, len: u32 },
@@ -132,6 +134,8 @@ pub(super) struct Code {
     pub ctors: Vec<Arc<GlobalName>>,
     pub fields: Vec<Field>,
     pub fails: Vec<RuntimeErrorKind>,
+    /// Each host function the code calls, with the number of its parameters.
+    pub hosts: Vec<(GlobalName, u32)>,
     pub rows: Vec<Row>,
     /// The constructors that primitives build.
     pub prelude: Prelude,

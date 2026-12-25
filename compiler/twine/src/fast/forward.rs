@@ -2,6 +2,7 @@
 //! `Provenance::ResultOnly` `crate::Session`.
 use super::{Session, Stats, Unsupported};
 use crate::machine::{self, Limits, Outcome, ValueHandle, ValueReader};
+use crate::{HostLinkError, HostRegistry, NativeValue};
 use knot_core::{GlobalName, Program};
 use std::sync::Arc;
 
@@ -19,6 +20,8 @@ use std::sync::Arc;
 pub struct Forward {
     program: Arc<Program>,
     limits: Limits,
+    /// The registry given to `with_hosts`.
+    hosts: Option<Arc<HostRegistry>>,
     fast: Option<Session>,
     /// The session that produced the latest result, when the fast session
     /// did not.
@@ -35,10 +38,53 @@ impl Forward {
         Self {
             program,
             limits,
+            hosts: None,
             fast,
             machine: None,
             unsupported,
             fallbacks: 0,
+        }
+    }
+    /// Create an evaluator that calls the functions of `hosts` and returns
+    /// what `crate::Session::forward_with_hosts` returns. Return an error
+    /// if the program calls a function that `hosts` lacks or has with
+    /// another signature.
+    pub fn with_hosts(
+        program: Arc<Program>,
+        limits: Limits,
+        hosts: Arc<HostRegistry>,
+    ) -> Result<Self, HostLinkError> {
+        let fast = Session::with_hosts(program.clone(), limits.clone(), hosts.clone())?;
+        Ok(Self {
+            program,
+            limits,
+            hosts: Some(hosts),
+            fast: Some(fast),
+            machine: None,
+            unsupported: None,
+            fallbacks: 0,
+        })
+    }
+    /// A `crate::Session::forward` session with the registry of this
+    /// evaluator.
+    fn session(&self) -> machine::Session {
+        match &self.hosts {
+            Some(hosts) => machine::Session::forward_with_hosts(
+                self.program.clone(),
+                self.limits.clone(),
+                hosts.clone(),
+            )
+            .expect("`with_hosts` linked the program"),
+            None => machine::Session::forward(self.program.clone(), self.limits.clone()),
+        }
+    }
+    /// The value of a host type that `handle` names, or `None` for a value
+    /// of another kind.
+    pub fn native_value(&self, handle: ValueHandle) -> Result<Option<&NativeValue>, Outcome> {
+        match (&self.machine, &self.fast) {
+            (Some(machine), _) => machine.native_value(handle),
+            (None, Some(fast)) => fast.native_value(handle),
+            (None, None) => Err(Outcome::ForeignValue),
         }
     }
     /// The reason the fast evaluator cannot run the program, if any.
@@ -65,10 +111,7 @@ impl Forward {
                 }
             }
             self.fast = None;
-            self.machine = Some(machine::Session::forward(
-                self.program.clone(),
-                self.limits.clone(),
-            ));
+            self.machine = Some(self.session());
         }
         self.fallbacks += 1;
         self.machine
@@ -79,10 +122,7 @@ impl Forward {
     /// A reader of the session that answered the latest `evaluate`.
     pub fn read_values(&mut self) -> ValueReader<'_> {
         if self.machine.is_none() && self.fast.is_none() {
-            self.machine = Some(machine::Session::forward(
-                self.program.clone(),
-                self.limits.clone(),
-            ));
+            self.machine = Some(self.session());
         }
         match &mut self.machine {
             Some(machine) => machine.read_values(),

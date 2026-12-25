@@ -10,11 +10,15 @@
 //!   remembers the index it found for the layout it last saw.
 //! - `Float` and `Int` values are unboxed in `heap::V`, which is `Copy`.
 //! - A cell, a frame and a block of fields are indexes into the vectors of
-//!   `heap::Heap`. Dropping the heap frees every cell, cycles included.
+//!   `heap::Heap`. Dropping the heap frees every cell, cycles included, and
+//!   `Session::collect` frees the cells that no root reaches.
 //! - An argument that is a literal, a local, a global or a lambda gets no
 //!   suspended cell.
-//! - A closed expression has one cell for the session, as in a
-//!   `Provenance::ResultOnly` session.
+//! - A closed expression of at most 64 nodes in a position that a
+//!   `Provenance::ResultOnly` session delays has one cell for the session,
+//!   as it has there. A cell that demands itself while the machine
+//!   evaluates it therefore raises `RuntimeErrorKind::Loop` in the programs
+//!   and at the origins where such a session raises it.
 //! - A method selected from an instance dictionary that is a strict primitive
 //!   becomes a direct primitive call on evaluated arguments.
 //!
@@ -29,30 +33,93 @@
 //!
 //! What differs from a `Provenance::ResultOnly` session:
 //!
-//! - The evaluator has no host functions. `Session::new` refuses a program
-//!   that holds a `Kind::Host` expression.
-//! - It has no call memo and it counts steps differently, so it reaches
-//!   `Limits::steps` and `Limits::heap_entries` at another point of a
-//!   program. It polls `Limits::cancellation` every `eval::QUANTUM` steps.
-//! - A runtime error has the kind and the origin that a result-only session
-//!   reports for most programs and an empty trace. `Forward` and `Rerun`
-//!   return the error of a `crate::Session` instead.
+//! - `Session::new` refuses a program that holds a `Kind::Host` expression,
+//!   and so do `Forward::new` and `Rerun`, which then evaluate in a
+//!   `crate::Session`. `Session::with_hosts` and `Forward::with_hosts` take
+//!   the `HostRegistry` to call: "Host functions" below.
+//! - It has no call memo and it counts steps and heap entries differently,
+//!   so it reaches `Limits::steps` and `Limits::heap_entries` at another
+//!   point of a program. "The budget" below gives the two counts. It polls
+//!   `Limits::cancellation` every `eval::QUANTUM` steps.
+//! - A runtime error has an empty trace, and the kind and the origin that a
+//!   result-only session reports, with one known exception. The call memo
+//!   of a `crate::Session` answers a second call of one function with one
+//!   argument cell with the value of the first. Where that call is part of
+//!   a loop, a cell inside the memoised value is the one that demands
+//!   itself, and `RuntimeErrorKind::Loop` has its origin. The evaluator
+//!   here reports the origin that a session with
+//!   `Limits::application_cache_entries` 0 reports. `Forward` and `Rerun`
+//!   return the error of a `crate::Session` in every case.
+//!
+//! # The budget
+//!
+//! Both evaluators stop a program that does not end: each charges at least
+//! one step for every expression it evaluates and checks `Limits::steps`,
+//! `Limits::heap_entries` and `Limits::primitive_bytes`. They do not stop at
+//! the same point, and the evaluator here does not try to:
+//!
+//! | | `crate::Session` | `fast::Session` |
+//! | --- | --- | --- |
+//! | One step | Each transition of its machine: an expression, a force, a returned frame. | Each node it evaluates and each frame it returns to. A saturated call, a field selection or an arithmetic chain on evaluated cells is one node. |
+//! | Bytes of a string or `Integer` | Charged as steps every time a literal is evaluated and every time a primitive reads or writes one. | Charged as steps when a primitive reads or writes one. A literal is a constant of the compiled code and costs one step. |
+//! | A heap entry | One thunk, value or environment. | 64 bytes of `heap::Heap`. |
+//!
+//! A program can therefore finish here that a `crate::Session` with the same
+//! `Limits` stops with `Outcome::BudgetExhausted`, such as a fold over a list
+//! of 100,000 elements with the default limits. The reverse can happen where
+//! a `crate::Session` answers a repeated call from its call memo. In both
+//! cases the two evaluators give the same value under larger limits, and the
+//! differential tests (`tests/fast.rs`, `tests/fast_fuzz.rs`) accept a binding that only
+//! one evaluator finishes when they have checked exactly that.
+//!
+//! # Host functions
+//!
+//! A host function takes and returns scalars and values of host types
+//! (`knot_core::HostType`). No host type is an `IO` action, so a host
+//! function never runs as part of `Session::run`: the session calls it when
+//! a cell demands the call, as it calls a primitive, and the cell keeps the
+//! result. `host.rs` converts the arguments, charges the call and reports a
+//! failure or a panic of the callback as `Session::host` in `machine.rs`
+//! does.
+//!
+//! A `crate::Session` does not share a closed expression that names a global
+//! that can call a host function, nor an argument of such a global
+//! (`knot_core::host_reach::HostReach`). The compiler here leaves the same
+//! expressions unshared. The two evaluators still do not call a host
+//! function the same number of times in every program: the call memo of a
+//! `crate::Session` can answer a call of a global without calling the host
+//! again. The registry requires a callback to return equal results for
+//! equal arguments, so the value of a program does not depend on the count.
+//!
+//! `Rerun` keeps no session for a program with a host call. `crate::Rerun`
+//! has no registry and runs such a program in a new session every time, and
+//! `Rerun` passes the program to it.
+//!
+//! `Forward` and `Rerun` evaluate again in a `crate::Session` after the
+//! evaluator here exhausts its budget, so their callers see
+//! `Outcome::BudgetExhausted` only when a `crate::Session` reports it too.
+//! They do not evaluate again a program that finished here, so a caller can
+//! receive a value where a `crate::Session` alone would have stopped.
 mod code;
+mod collect;
 mod compile;
 mod eval;
 mod forward;
 mod heap;
+mod host;
 mod prim;
 mod read;
 mod rerun;
 
+pub use collect::Collected;
 pub use forward::Forward;
 pub use rerun::{Rerun, RerunStats};
 
 use crate::machine::{Limits, Outcome, RuntimeError, RuntimeErrorKind, ValueHandle};
-use crate::IoHandler;
+use crate::{HostLinkError, HostRegistry, IoHandler};
 use code::Code;
 use heap::{Cell, CellId, Heap, V};
+use knot_core::host_reach::HostReach;
 use knot_core::{ExprId, Global, GlobalName, Kind, Program};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -60,7 +127,8 @@ use std::sync::Arc;
 /// The reason `Session::new` refused a program.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Unsupported {
-    /// The program holds a call of this host function.
+    /// The program holds a call of this host function, and the session was
+    /// given no `HostRegistry`.
     Host(GlobalName),
 }
 
@@ -82,6 +150,10 @@ pub struct Stats {
     pub compiled_globals: u64,
     pub compiled_nodes: u64,
     pub compile_nanos: u64,
+    /// The calls of host functions, and the bytes of native storage the
+    /// callbacks reserved, which `Limits::host_bytes` bounds.
+    pub host_calls: u64,
+    pub host_bytes: usize,
 }
 
 /// An evaluator of one program. It has the values, the laziness and the
@@ -94,6 +166,7 @@ pub struct Stats {
 pub struct Session {
     program: Arc<Program>,
     limits: Limits,
+    hosts: Arc<HostRegistry>,
     id: u64,
     code: Code,
     heap: Heap,
@@ -110,8 +183,34 @@ impl Session {
     /// cannot run it. The check reads every expression once.
     pub fn new(program: Arc<Program>, limits: Limits) -> Result<Self, Unsupported> {
         Self::supported(&program, 0)?;
+        Ok(Self::create(program, limits, Arc::new(HostRegistry::default())))
+    }
+    /// Create a session for `program` that calls the functions of `hosts`.
+    /// Return an error if the program calls a function that `hosts` lacks
+    /// or has with another signature, as `crate::Session::with_hosts` does.
+    pub fn with_hosts(
+        program: Arc<Program>,
+        limits: Limits,
+        hosts: Arc<HostRegistry>,
+    ) -> Result<Self, HostLinkError> {
+        for expression in program.expressions.iter() {
+            if let Kind::Host(name, signature) = &expression.kind {
+                let function = hosts
+                    .function(name)
+                    .ok_or_else(|| HostLinkError::MissingFunction(name.clone()))?;
+                if &function.signature != signature {
+                    return Err(HostLinkError::SignatureMismatch(name.clone()));
+                }
+            }
+        }
+        let mut session = Self::create(program, limits, hosts);
+        session.compiler.host_reach = HostReach::of(&session.program);
+        Ok(session)
+    }
+    fn create(program: Arc<Program>, limits: Limits, hosts: Arc<HostRegistry>) -> Self {
         let mut session = Self {
             limits,
+            hosts,
             id: crate::machine::fresh_session_id(),
             code: Code::default(),
             heap: Heap::new(),
@@ -124,7 +223,7 @@ impl Session {
         };
         session.intern_prelude();
         session.bind_globals();
-        Ok(session)
+        session
     }
     /// Return the reason the evaluator cannot run `program`, reading only
     /// the expressions from `start` on.

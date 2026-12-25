@@ -1,6 +1,7 @@
 //! The values and cells of a `fast::Session`, held in vectors and named by
 //! index.
 use crate::machine::RuntimeError;
+use crate::NativeValue;
 use knot_core::DecimalLiteral;
 use num_bigint::BigInt;
 use std::sync::Arc;
@@ -9,7 +10,9 @@ use std::sync::Arc;
 /// slot that holds 0 is unbound.
 pub(super) type CellId = u32;
 /// The index in `Heap::words` of a frame: the parent frame, then one cell per
-/// slot. Frame 0 is the frame of code that binds no local.
+/// slot. The word before the frame holds the number of slots, which
+/// `Session::collect` reads to copy the frame. Frame 0 is the frame of code
+/// that binds no local: it has no slot and no word before it.
 pub(super) type Env = u32;
 /// The index in `Heap::words` of a block: a length, then that many cells.
 /// Block 0 is the empty block.
@@ -47,6 +50,10 @@ pub(super) enum V {
     CtorFn(u32, u32),
     /// An index into `Heap::ios`.
     Io(u32),
+    /// A host function of `Code::hosts`, which takes at least one argument.
+    Host(u32),
+    /// A value of a host type: an index into `Heap::natives`.
+    Native(u32),
 }
 
 /// A lazy cell.
@@ -71,7 +78,7 @@ pub(super) enum Cell {
 /// A function with some of its arguments.
 #[derive(Clone, Copy)]
 pub(super) struct Partial {
-    /// A `V::Closure`, `V::Prim` or `V::CtorFn`.
+    /// A `V::Closure`, `V::Prim`, `V::CtorFn` or `V::Host`.
     pub function: V,
     pub arguments: Block,
 }
@@ -111,6 +118,7 @@ pub(super) struct Heap {
     /// Each action with the node that built it.
     pub ios: Vec<(Io, u32)>,
     pub errors: Vec<RuntimeError>,
+    pub natives: Vec<NativeValue>,
     /// The bytes of the strings and integers in `strs` and `ints`.
     payload: usize,
 }
@@ -127,6 +135,7 @@ impl Heap {
             texts: vec![],
             ios: vec![],
             errors: vec![],
+            natives: vec![],
             payload: 0,
         }
     }
@@ -137,6 +146,7 @@ impl Heap {
             + self.partials.len() * std::mem::size_of::<Partial>()
             + (self.strs.len() + self.ints.len()) * 16
             + self.texts.len() * std::mem::size_of::<Text>()
+            + self.natives.len() * std::mem::size_of::<NativeValue>()
             + self.payload
     }
     #[inline(always)]
@@ -158,8 +168,9 @@ impl Heap {
     /// Allocate a frame with `slots` unbound slots.
     #[inline(always)]
     pub fn frame(&mut self, parent: Env, slots: u32) -> Env {
-        let env = self.words.len();
+        let env = self.words.len() + 1;
         self.words.resize(env + 1 + slots as usize, 0);
+        self.words[env - 1] = slots;
         self.words[env] = parent;
         env as Env
     }
@@ -178,6 +189,13 @@ impl Heap {
         let block = self.block(cells.len() as u32);
         self.words[block as usize + 1..][..cells.len()].copy_from_slice(cells);
         block
+    }
+    /// The number of slots of frame `env`.
+    pub fn slots(&self, env: Env) -> u32 {
+        match env {
+            0 => 0,
+            env => self.words[env as usize - 1],
+        }
     }
     #[inline(always)]
     pub fn len(&self, block: Block) -> u32 {

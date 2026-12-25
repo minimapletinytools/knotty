@@ -109,7 +109,7 @@ impl Session {
         true
     }
     /// The bytes of the heap and of the compiled code.
-    fn memory(&self) -> usize {
+    pub(super) fn memory(&self) -> usize {
         self.heap.bytes() + self.code.nodes.len() * 20 + self.code.lists.len() * 4
     }
 }
@@ -124,9 +124,15 @@ pub struct RerunStats {
     /// The runs that a `crate::Rerun` answered because the fast evaluator
     /// cannot run the program.
     pub unsupported: u64,
-    /// The runs that replaced the kept session because its heap had grown
-    /// past `GROWTH` times what the first run of the session allocated.
+    /// The runs that replaced the kept session because it still held too
+    /// much after `Session::collect` to leave room for a whole evaluation
+    /// under `Limits::heap_entries`.
     pub restarts: u64,
+    /// The times `Rerun` called `Session::collect`, the milliseconds those
+    /// calls took together and the heap entries they freed together.
+    pub collections: u64,
+    pub collect_ms: f64,
+    pub freed_entries: u64,
     /// The globals the latest run compiled and the milliseconds that took.
     pub compiled_globals: u64,
     pub compile_ms: f64,
@@ -134,20 +140,26 @@ pub struct RerunStats {
     pub memory: usize,
 }
 
-/// `Rerun` replaces its session when the session holds more than this many
-/// times the bytes it held when its second run began. By then the reader has
-/// forced what the embedder reads of the first run.
-const GROWTH: usize = 4;
-/// The least bound of a kept session, in bytes. A small program would
-/// otherwise start a new session every few runs.
-const LEAST_BOUND: usize = 1 << 20;
+/// `Rerun` collects its session when the session holds more than this many
+/// times the bytes it held after the last collection, or when its second run
+/// began if it has not collected yet. By the second run the reader has
+/// forced what the embedder reads of the first.
+const GROWTH: usize = 2;
+/// The least number of bytes at which `Rerun` collects. A small program
+/// would otherwise collect every few runs.
+const LEAST_COLLECT: usize = 1 << 20;
 
 struct Kept {
     baseline: Baseline,
     session: Session,
-    /// `Rerun` replaces the session when it holds more bytes than this.
+    /// `Rerun` collects the session when it holds more bytes than this.
     /// It is 0 until the second run of the session begins.
-    bound: usize,
+    collect_at: usize,
+    /// `Rerun` replaces the session when it holds more heap entries than
+    /// this after a collection. The bound leaves room under
+    /// `Limits::heap_entries` for a run that evaluates every global again.
+    /// It is 0 until the second run of the session begins.
+    heap_bound: usize,
 }
 
 /// A runner for the successive revisions of one program, with the interface
@@ -162,11 +174,16 @@ struct Kept {
 ///   outcome, as `crate::Rerun` does after an error of its kept session.
 /// - The fast evaluator cannot run the program. A `crate::Rerun` that this
 ///   `Rerun` holds runs every revision until one is supported again.
-/// - The kept session has grown past its bound. The fast evaluator frees no
-///   cell while a session lives, so `Rerun` drops the session and evaluates
-///   the revision in a new one. That bounds the memory of a sequence of
-///   revisions of any length: a run begins with at most `GROWTH` times the
-///   bytes of one evaluation, or `LEAST_BOUND` bytes if that is more.
+/// - The kept session still holds too much after a collection to leave
+///   room for a whole evaluation under `Limits::heap_entries`. `Rerun` drops
+///   the session and evaluates the revision in a new one.
+///
+/// Every affected global leaves its previous value in the heap, and its
+/// previous code if its body changed. `Rerun` calls `Session::collect`
+/// before a run when the session holds more than `GROWTH` times the bytes
+/// the last collection kept, or more than `LEAST_COLLECT` bytes if that is
+/// more. A run therefore begins with at most that many bytes, whatever the
+/// number of revisions before it.
 ///
 /// An error that `read_values` returns while it forces a field comes from
 /// the fast session: it has the kind of the error a default session reports
@@ -183,6 +200,8 @@ pub struct Rerun {
     exact: Option<machine::Session>,
     report: RerunReport,
     stats: RerunStats,
+    /// True if `Rerun` collects before every run: see `collect_always`.
+    collect_always: bool,
 }
 impl Rerun {
     pub fn new(limits: Limits) -> Self {
@@ -193,7 +212,14 @@ impl Rerun {
             exact: None,
             report: RerunReport::default(),
             stats: RerunStats::default(),
+            collect_always: false,
         }
+    }
+    /// Make every run that keeps the session call `Session::collect` first,
+    /// whatever the session holds. The results are the same; a test uses
+    /// this to move every kept cell between every two runs.
+    pub fn collect_always(&mut self, always: bool) {
+        self.collect_always = always;
     }
     /// The report of the latest `evaluate`. Its steps, rows and heap entries
     /// include what readers have forced since.
@@ -242,7 +268,8 @@ impl Rerun {
                         self.kept = Some(Kept {
                             baseline: Baseline::new(program.clone()),
                             session,
-                            bound: 0,
+                            collect_at: 0,
+                            heap_bound: 0,
                         });
                     }
                     Err(_) => {
@@ -303,19 +330,48 @@ impl Rerun {
     /// a new session.
     fn keep(&mut self, program: &Arc<Program>) -> Result<(), NewSession> {
         let state = self.kept.as_mut().ok_or(NewSession::NoSession)?;
-        if state.bound == 0 {
-            state.bound = state.session.memory().saturating_mul(GROWTH).max(LEAST_BOUND);
-        }
-        if state.session.memory() > state.bound {
-            self.stats.restarts += 1;
-            return Err(NewSession::Heap);
+        if state.collect_at == 0 {
+            let entries = state.session.heap_entries();
+            state.heap_bound = self.limits.heap_entries.saturating_sub(entries).max(1);
+            state.collect_at = state
+                .session
+                .memory()
+                .saturating_mul(GROWTH)
+                .max(LEAST_COLLECT);
         }
         let step = state.baseline.advance(program).ok_or(NewSession::NoStep)?;
         if !state.session.advance(&step) {
             return Err(NewSession::Refused);
         }
+        // Collect after `advance`: the old values of the affected globals
+        // are unreachable from then on.
+        let (mut freed, mut collect_ms) = (0, 0.0);
+        if self.collect_always
+            || state.session.memory() > state.collect_at
+            || state.session.heap_entries() > state.heap_bound
+        {
+            let collecting = Instant::now();
+            if let Some(collected) = state.session.collect() {
+                freed = collected.freed;
+                collect_ms = collecting.elapsed().as_secs_f64() * 1000.0;
+                self.stats.collections += 1;
+                self.stats.collect_ms += collect_ms;
+                self.stats.freed_entries += freed as u64;
+                state.collect_at = state
+                    .session
+                    .memory()
+                    .saturating_mul(GROWTH)
+                    .max(LEAST_COLLECT);
+            }
+        }
+        if state.session.heap_entries() > state.heap_bound {
+            self.stats.restarts += 1;
+            return Err(NewSession::Heap);
+        }
         self.report = RerunReport {
             kept_values: true,
+            freed,
+            collect_ms,
             globals: step.globals,
             compared: step.compared,
             changed: step.changed,

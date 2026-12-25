@@ -177,6 +177,46 @@ Use `--no-cache`, `--cache-dir DIR`, or `KNOT_CACHE_DIR`. The default directory 
 `$XDG_CACHE_HOME/knot`, falling back to `$HOME/.cache/knot`. Old compiler-version
 artifacts can be deleted freely; automatic disk-cache eviction is not implemented.
 
+## `twine::fast`: a second evaluator and its budget
+
+`twine::fast` holds a second evaluator for the same Core, with the entry points
+`fast::Session`, `fast::Forward` and `fast::Rerun`. Its module documentation
+describes it. It takes the same `Limits`, and it stops a program that does not
+end, but it does not stop at the step where a `Session` stops:
+
+- A step is one node of its compiled code or one frame it returns to. A
+  saturated call, a field selection or an arithmetic chain on evaluated values
+  is one node, where a `Session` takes several machine transitions.
+- It charges the bytes of a string or an `Integer` when a primitive reads or
+  writes one. A `Session` also charges them each time it evaluates a literal.
+- A heap entry is 64 bytes of its heap.
+
+A program can therefore finish in `fast::Session` that a `Session` with the
+same `Limits` stops with `BudgetExhausted`, and the reverse can happen where
+the call memo of a `Session` answers a repeated call. Under larger limits both
+give the same value. The differential tests (`tests/fast.rs`,
+`tests/fast_fuzz.rs`) accept a result that only one evaluator reached after
+they have run the other again under larger limits and compared the two.
+
+`fast::Forward` and `fast::Rerun` evaluate again in a `Session` when the fast
+evaluator exhausts its budget or reports an error, so they return
+`BudgetExhausted` only when a `Session` returns it. They can return a value
+where a `Session` alone would have stopped.
+
+`fast::Session::with_hosts` and `fast::Forward::with_hosts` call the functions
+of a `HostRegistry` as `Session::with_hosts` does: the same conversions, the
+same errors for a callback that fails or panics, and the same accounting
+against `Limits::host_bytes`. `fast::Session::new`, `fast::Forward::new` and
+`fast::Rerun` take no registry. They pass a program that holds a host call to
+a `Session`.
+
+`fast::Rerun` keeps one session across revisions. After a run it collects the
+session once the heap has doubled since the last collection (and is over
+1 MiB), or once the heap is over `Limits::heap_entries` less the size of the
+first run. It starts a new session only if a collection leaves the heap over
+that bound. `RerunStats` counts the collections, their time, the entries they
+freed and the restarts.
+
 ## `Rerun`: run successive revisions of a program
 
 `Rerun::new(Limits)` runs the revisions of one program one after another, the

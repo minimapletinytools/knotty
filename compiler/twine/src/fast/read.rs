@@ -5,6 +5,7 @@ use super::Session;
 use crate::machine::{
     Child, Inspection, Outcome, ThunkHandle, ValueHandle, ValueReader, ValueView,
 };
+use crate::NativeValue;
 use knot_core::{Field, Literal};
 
 /// A value that a `ValueHandle` names.
@@ -72,8 +73,19 @@ impl Session {
                     ValueView::Record(layout.names.iter().map(String::as_str).collect())
                 }
             }
-            V::Closure(..) | V::Partial(_) | V::Prim(_) | V::CtorFn(..) => ValueView::Function,
+            V::Closure(..) | V::Partial(_) | V::Prim(_) | V::CtorFn(..) | V::Host(_) => {
+                ValueView::Function
+            }
+            V::Native(native) => ValueView::Native(self.heap.natives[native as usize].type_name()),
             V::Io(_) => ValueView::Io,
+        })
+    }
+    /// The value of a host type that `handle` names, or `None` for a value
+    /// of another kind. A clone of the `NativeValue` outlives the session.
+    pub fn native_value(&self, handle: ValueHandle) -> Result<Option<&NativeValue>, Outcome> {
+        Ok(match self.exported(handle)?.value {
+            V::Native(native) => Some(&self.heap.natives[native as usize]),
+            _ => None,
         })
     }
     /// Force the cell of `handle` to weak head normal form.

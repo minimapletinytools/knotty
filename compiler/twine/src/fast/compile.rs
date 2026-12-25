@@ -4,6 +4,7 @@ use super::heap::{Cell, CellId, Decimal, V};
 use super::{Session, Shared};
 use crate::machine::RuntimeErrorKind;
 use crate::primitive::Prim;
+use knot_core::host_reach::HostReach;
 use knot_core::{ExprId, Field, Global, GlobalName, Kind, Literal, LocalId, Pattern};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -16,6 +17,11 @@ const MAX_DEPTH: u32 = 1500;
 /// expressions a row site holds. `machine/rows.rs` uses the same bounds.
 const ROW_FREE: usize = 4;
 const ROW_NODES: usize = 64;
+/// The largest number of expressions a closed expression holds for the
+/// session to share its cell. `machine/closed.rs` uses the same bound, so
+/// that both evaluators share the same expressions and report
+/// `RuntimeErrorKind::Loop` for the same programs.
+const CLOSED_NODES: u32 = 64;
 
 const OPEN: u8 = 1;
 const CLOSED: u8 = 2;
@@ -56,6 +62,11 @@ pub(super) struct State {
     pub shared: Shared,
     /// True if the session shares rows: see `Session::share_rows`.
     pub rows: bool,
+    /// The globals that can call a host function and the arguments the
+    /// program passes to them. Neither set holds anything for a program
+    /// without host calls.
+    pub host_reach: HostReach,
+    host_index: HashMap<GlobalName, u32>,
     depth: u32,
 }
 
@@ -179,11 +190,13 @@ impl Session {
     }
 
     /// Record for `e` and every expression inside it whether it is closed:
-    /// whether every local it reads is bound inside it. `level` is the number
-    /// of binding expressions around `e` that this walk has entered. Returns
-    /// the lowest level of a local that `e` reads, where a local bound
-    /// outside the walk has level 0.
-    fn analyse(&mut self, e: ExprId, level: u32, depth: u32) -> u32 {
+    /// whether every local it reads is bound inside it, and it holds at most
+    /// `CLOSED_NODES` expressions, none of them a `Kind::Unsupported`.
+    /// `level` is the number of binding expressions around `e` that this
+    /// walk has entered. Returns the lowest level of a local that `e` reads,
+    /// where a local bound outside the walk has level 0, and the number of
+    /// expressions `e` holds.
+    fn analyse(&mut self, e: ExprId, level: u32, depth: u32) -> (u32, u32) {
         const NONE: u32 = u32::MAX;
         if self.compiler.closed.len() <= e.0 {
             let len = self.program.expressions.len();
@@ -191,14 +204,26 @@ impl Session {
         }
         if depth > MAX_DEPTH * 2 {
             self.compiler.closed[e.0] = OPEN;
-            return 0;
+            return (0, u32::MAX);
         }
         let program = self.program.clone();
         let mut lowest = NONE;
+        let mut size = 1u32;
+        let mut inside = |session: &mut Self, child: ExprId, level: u32, lowest: &mut u32| {
+            let (low, nodes) = session.analyse(child, level, depth + 1);
+            *lowest = (*lowest).min(low);
+            size = size.saturating_add(nodes);
+        };
         match &program.expressions[e.0].kind {
             Kind::Local(local) => {
                 lowest = self.compiler.levels.get(local).copied().unwrap_or(0);
             }
+            // An unsupported expression only raises its error, and a host
+            // function can answer differently on each call.
+            Kind::Unsupported(_) | Kind::Host(..) => lowest = 0,
+            // A `crate::Session` does not share an expression that names a
+            // global that can call a host function.
+            Kind::Global(global) if self.compiler.host_reach.globals.contains(global) => lowest = 0,
             Kind::Lam(parameter, body) => {
                 let word = parameter.0 / 64;
                 if self.compiler.parameters.len() <= word {
@@ -207,7 +232,7 @@ impl Session {
                 self.compiler.parameters[word] |= 1 << (parameter.0 % 64);
                 let mark = self.compiler.outer_levels.len();
                 self.bind_level(*parameter, level + 1);
-                lowest = self.analyse(*body, level + 1, depth + 1);
+                inside(self, *body, level + 1, &mut lowest);
                 self.leave_levels(mark);
             }
             Kind::Let(bindings, body) => {
@@ -216,26 +241,27 @@ impl Session {
                     self.bind_level(*local, level + 1);
                 }
                 for (_, binding) in bindings {
-                    lowest = lowest.min(self.analyse(*binding, level + 1, depth + 1));
+                    inside(self, *binding, level + 1, &mut lowest);
                 }
-                lowest = lowest.min(self.analyse(*body, level + 1, depth + 1));
+                inside(self, *body, level + 1, &mut lowest);
                 self.leave_levels(mark);
             }
             Kind::Case(scrutinee, arms) => {
-                lowest = self.analyse(*scrutinee, level, depth + 1);
+                inside(self, *scrutinee, level, &mut lowest);
                 for (pattern, body) in arms {
                     let mark = self.compiler.outer_levels.len();
                     self.bind_levels(pattern, level + 1);
-                    lowest = lowest.min(self.analyse(*body, level + 1, depth + 1));
+                    inside(self, *body, level + 1, &mut lowest);
                     self.leave_levels(mark);
                 }
             }
             kind => knot_core::affected::children(kind, &mut |child| {
-                lowest = lowest.min(self.analyse(child, level, depth + 1));
+                inside(self, child, level, &mut lowest);
             }),
         }
-        self.compiler.closed[e.0] = if lowest > level { CLOSED } else { OPEN };
-        lowest
+        let closed = lowest > level && size <= CLOSED_NODES;
+        self.compiler.closed[e.0] = if closed { CLOSED } else { OPEN };
+        (lowest, size)
     }
     fn bind_level(&mut self, local: LocalId, level: u32) {
         let outer = self.compiler.levels.insert(local, level);
@@ -323,7 +349,8 @@ impl Session {
     }
 
     /// Compile `e` for a position where the machine delays the node: an
-    /// argument, a field or a lazily matched scrutinee.
+    /// argument, a field or a lazily matched scrutinee. The binding of a
+    /// `let` is not such a position: `compile` compiles it as it is.
     ///
     /// A closed expression gets one cell for the session. An expression
     /// that calls a lambda parameter becomes a row site if the session
@@ -332,7 +359,54 @@ impl Session {
         if matches!(self.kind(e), Kind::Local(_) | Kind::Global(_)) {
             return self.compile(e);
         }
-        if self.compiler.closed.get(e.0) == Some(&CLOSED) {
+        if let Some(node) = self.shared_node(e) {
+            return node;
+        }
+        if self.compiler.host_reach.arguments.contains(&e) {
+            return self.compile(e);
+        }
+        if self.compiler.rows {
+            if let Some(free) = self.row_site(e) {
+                let node = self.compile(e);
+                let mut row = Row {
+                    node,
+                    free: [(0, 0); ROW_FREE],
+                    len: free.len() as u8,
+                };
+                row.free[..free.len()].copy_from_slice(&free);
+                self.code.rows.push(row);
+                return self.push(Node::Row(self.code.rows.len() as u32 - 1), e);
+            }
+        }
+        self.compile(e)
+    }
+    /// Compile `e` for a position where the machine evaluates the node at
+    /// once: an argument of a strict primitive or a scrutinee whose first
+    /// pattern needs its value.
+    ///
+    /// A closed expression gets the cell that `compile_delayed` gives it. A
+    /// `crate::Session` delays these positions too, so a closed expression
+    /// here that demands itself raises `RuntimeErrorKind::Loop` in both.
+    fn compile_strict(&mut self, e: ExprId) -> NodeId {
+        if matches!(
+            self.kind(e),
+            Kind::Local(_) | Kind::Global(_) | Kind::Lit(_) | Kind::Rational(_)
+        ) {
+            return self.compile(e);
+        }
+        match self.shared_node(e) {
+            Some(node) => node,
+            None => self.compile(e),
+        }
+    }
+    /// Return a node for the cell that every use of `e` shares, or `None`
+    /// if `e` is not closed or is an argument of a global that can call a
+    /// host function, which has a cell of its own in every activation in a
+    /// `crate::Session` too.
+    fn shared_node(&mut self, e: ExprId) -> Option<NodeId> {
+        if self.compiler.closed.get(e.0) == Some(&CLOSED)
+            && !self.compiler.host_reach.arguments.contains(&e)
+        {
             let cell = match self.compiler.shared.get(&e) {
                 Some(cell) => *cell,
                 None => {
@@ -353,22 +427,9 @@ impl Session {
                     cell
                 }
             };
-            return self.push(Node::Cell(cell), e);
+            return Some(self.push(Node::Cell(cell), e));
         }
-        if self.compiler.rows {
-            if let Some(free) = self.row_site(e) {
-                let node = self.compile(e);
-                let mut row = Row {
-                    node,
-                    free: [(0, 0); ROW_FREE],
-                    len: free.len() as u8,
-                };
-                row.free[..free.len()].copy_from_slice(&free);
-                self.code.rows.push(row);
-                return self.push(Node::Row(self.code.rows.len() as u32 - 1), e);
-            }
-        }
-        self.compile(e)
+        None
     }
     /// Return the depth and slot of each local that `e` reads if `e` is a
     /// row site: a call of a lambda parameter that reads at most `ROW_FREE`
@@ -515,7 +576,7 @@ impl Session {
     /// Compile a strict primitive applied to all its arguments. `e` is the
     /// application that supplies the last argument.
     fn prim_call(&mut self, prim: Prim, args: &[ExprId], e: ExprId) -> NodeId {
-        let args: Vec<NodeId> = args.iter().map(|a| self.compile(*a)).collect();
+        let args: Vec<NodeId> = args.iter().map(|a| self.compile_strict(*a)).collect();
         if let [a] = args[..] {
             if let Node::Const(constant) = self.code.nodes[a as usize] {
                 // A numeric literal reaches its type through one of these
@@ -601,11 +662,32 @@ impl Session {
                 Some(prim) => self.push(Node::Prim0(prim), e),
                 None => self.fail_node(RuntimeErrorKind::Unsupported(format!("primitive {name}")), e),
             },
-            // `Session::new` refuses a program with a host call.
-            Kind::Host(name, _) => self.fail_node(
-                RuntimeErrorKind::Host(format!("missing host function {name:?}")),
-                e,
-            ),
+            Kind::Host(name, signature) => match self.hosts.function(name) {
+                None => self.fail_node(
+                    RuntimeErrorKind::Host(format!("missing host function {name:?}")),
+                    e,
+                ),
+                Some(function) if &function.signature != signature => self.fail_node(
+                    RuntimeErrorKind::InvalidCore("host signature mismatch".into()),
+                    e,
+                ),
+                Some(_) => {
+                    let arity = signature.parameters.len() as u32;
+                    let host = match self.compiler.host_index.get(name) {
+                        Some(host) => *host,
+                        None => {
+                            self.code.hosts.push((name.clone(), arity));
+                            let host = self.code.hosts.len() as u32 - 1;
+                            self.compiler.host_index.insert(name.clone(), host);
+                            host
+                        }
+                    };
+                    match arity {
+                        0 => self.push(Node::Host0(host), e),
+                        _ => self.constant(V::Host(host), e),
+                    }
+                }
+            },
             Kind::Unsupported(reason) => {
                 self.fail_node(RuntimeErrorKind::Unsupported(reason.clone()), e)
             }
@@ -712,7 +794,9 @@ impl Session {
                 let compiled: Vec<(u32, NodeId)> = slots
                     .into_iter()
                     .zip(bindings)
-                    .map(|(slot, (_, binding))| (slot, self.compile_delayed(*binding)))
+                    // A `crate::Session` gives a binding a cell of its own
+                    // in every activation, closed or not.
+                    .map(|(slot, (_, binding))| (slot, self.compile(*binding)))
                     .collect();
                 let body = self.compile(*body);
                 self.leave(mark);
@@ -743,7 +827,7 @@ impl Session {
                     .first()
                     .is_some_and(|(pattern, _)| self.forces(*pattern));
                 let scrutinee = if strict {
-                    self.compile(*scrutinee)
+                    self.compile_strict(*scrutinee)
                 } else {
                     self.compile_delayed(*scrutinee)
                 };

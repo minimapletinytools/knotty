@@ -50,6 +50,9 @@ pub(super) enum Frame {
     /// The value is argument `at` of `prim`, which takes the cells of
     /// `block`. The arguments before it are on `State::vals`.
     PrimCells { prim: Prim, at: u8, block: Block, node: NodeId },
+    /// The value is argument `at` of host function `host`, which takes the
+    /// cells of `block`. The arguments before it are on `State::vals`.
+    HostCells { host: u32, at: u32, block: Block, node: NodeId },
     /// The value is the scrutinee of a `Case` node.
     Case { node: NodeId, env: Env },
     /// The value belongs to a cell that arm `arm` of a `Case` node needed.
@@ -79,7 +82,7 @@ pub(super) struct RowKey {
 
 #[derive(Default)]
 pub(super) struct State {
-    stack: Vec<Frame>,
+    pub(super) stack: Vec<Frame>,
     pub(super) vals: Vec<V>,
     pub(super) buffers: Vec<String>,
     /// The steps left of the current grant, and the size of the grant.
@@ -91,7 +94,7 @@ pub(super) struct State {
     pub(super) caches: Vec<CellId>,
     /// For each `Node::Select`, the layout it last saw plus one and the
     /// index of the field in that layout.
-    sites: Vec<(u32, u32)>,
+    pub(super) sites: Vec<(u32, u32)>,
     pub(super) rows: HashMap<RowKey, CellId, std::hash::BuildHasherDefault<super::IdHasher>>,
 }
 impl State {
@@ -105,6 +108,13 @@ impl State {
     pub(super) fn new_site(&mut self) -> u32 {
         self.sites.push((0, 0));
         self.sites.len() as u32 - 1
+    }
+    /// Panic if the machine is in the middle of an evaluation.
+    pub(super) fn assert_idle(&self) {
+        assert!(
+            self.stack.is_empty() && self.vals.is_empty() && self.buffers.is_empty(),
+            "the machine is evaluating"
+        );
     }
     /// Count the steps of the next run from zero.
     pub(super) fn restart_steps(&mut self) {
@@ -237,7 +247,7 @@ impl Session {
 
     /// Start to evaluate `cell`, or return its value.
     #[inline(always)]
-    fn enter(&mut self, cell: CellId) -> Step {
+    pub(super) fn enter(&mut self, cell: CellId) -> Step {
         match self.heap.cells[cell as usize] {
             Cell::Done(value) => Ok(Ctl::Ret(value)),
             Cell::Delayed(node, env) => {
@@ -537,6 +547,7 @@ impl Session {
                 Ok(Ctl::Eval(self.code.lists[args as usize], env))
             }
             Node::Prim0(prim) => self.prim_cells(prim, 0, 0, node),
+            Node::Host0(host) => self.host_call(host, &[], node),
             Node::Construct { ctor, args, len } => {
                 let block = self.delay_block(args, len, env);
                 Ok(Ctl::Ret(V::Ctor(ctor, block)))
@@ -675,6 +686,15 @@ impl Session {
                 self.machine.vals.push(value);
                 self.prim_cells(prim, block, u32::from(at) + 1, node)
             }
+            Frame::HostCells {
+                host,
+                at,
+                block,
+                node,
+            } => {
+                self.machine.vals.push(value);
+                self.host_cells(host, block, at + 1, node)
+            }
             Frame::Case { node, env } => self.matching(node, env, 0, Some(value), 0),
             Frame::Match {
                 node,
@@ -727,6 +747,7 @@ impl Session {
             V::Closure(lam, _) => self.code.lams[lam as usize].arity,
             V::Prim(prim) => prim.arity() as u32,
             V::CtorFn(_, arity) => arity,
+            V::Host(host) => self.code.hosts[host as usize].1,
             V::Partial(partial) => {
                 // Apply the function of the partial application to its
                 // arguments followed by these.
@@ -780,6 +801,10 @@ impl Session {
             V::Prim(prim) => {
                 let arguments = self.tail_block(block, from, arity);
                 self.prim_cells(prim, arguments, 0, node)
+            }
+            V::Host(host) => {
+                let arguments = self.tail_block(block, from, arity);
+                self.host_cells(host, arguments, 0, node)
             }
             _ => unreachable!("`arity` returned for the other values"),
         }
