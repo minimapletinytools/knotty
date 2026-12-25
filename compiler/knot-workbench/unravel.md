@@ -1,3 +1,4 @@
+<!-- 🤖🤖🤖🤖🤖🤖 -->
 # Document transactions through the shared source editor
 
 `SourceEditor::prepare_document` runs the same routing, policies, budgets and

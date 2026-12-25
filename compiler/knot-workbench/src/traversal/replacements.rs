@@ -51,9 +51,49 @@ pub(super) fn checked(
     Ok(result)
 }
 
+/// The largest number of literals that `bind_literal_replacements` evaluates
+/// in one query.
+const LITERALS_PER_QUERY: usize = 32;
+
+/// A literal of `Walker::replacements`: the key it has there, its span in the
+/// candidate, its text in a query and the type the candidate's checker gave
+/// it.
+type TypedLiteral = ((u32, u32), knot_syntax::Span, String, Ty);
+
 impl Walker<'_> {
+    /// Evaluate the literals of `chunk` in one query, a tuple with one
+    /// component for each, and return the value of each literal.
+    ///
+    /// Returns `None` when `chunk` has one literal, and when the query does
+    /// not check or is larger than a query may be: the caller then evaluates
+    /// each literal in a query of its own.
+    fn literal_values(
+        &mut self,
+        chunk: &[TypedLiteral],
+    ) -> Result<Option<Vec<Option<TypedValue>>>, EditError> {
+        if chunk.len() < 2 {
+            return Ok(None);
+        }
+        let texts = chunk.iter().map(|(_, _, text, _)| text.as_str());
+        let tuple = format!("({})", texts.collect::<Vec<_>>().join(", "));
+        let ty = Ty::Tuple(chunk.iter().map(|(_, _, _, ty)| ty.clone()).collect());
+        let product = match self.probes.evaluate_lazy(&tuple, Some(&ty)) {
+            Ok((product, _)) => product,
+            Err(EditError::Check(_) | EditError::Parse(_) | EditError::SourceTooLarge) => {
+                return Ok(None)
+            }
+            Err(error) => return Err(error),
+        };
+        (0..chunk.len())
+            .map(|field| self.probes.project_live(&product, Field::Index(field)).map(Some))
+            .collect::<Result<Vec<_>, _>>()
+            .map(Some)
+    }
+
     /// Evaluate each literal in `self.replacements` once and put a reference
-    /// to its value in its place.
+    /// to its value in its place. One query evaluates up to
+    /// `LITERALS_PER_QUERY` literals, so a candidate that writes many
+    /// literals checks and links one query for them and not one for each.
     ///
     /// A query that renders the candidate's source then names the value
     /// where it used to write the literal, so two candidates that differ
@@ -74,11 +114,18 @@ impl Walker<'_> {
             .replacements
             .iter()
             .filter_map(|(key, expression)| {
+                let number = |node: &CExpr| match node {
+                    CExpr::IntLit(n) => Some(n.to_string()),
+                    CExpr::FloatLit(n) => Some(format!("{}e{}", n.significand(), n.exponent())),
+                    _ => None,
+                };
                 let text = match &expression.node {
-                    CExpr::IntLit(n) => format!("({n})"),
-                    CExpr::FloatLit(n) => format!("({}e{})", n.significand(), n.exponent()),
                     CExpr::StringLit(text) => quoted(text),
-                    _ => return None,
+                    // A negative number: the query negates the literal at
+                    // the type of the whole expression, as the candidate
+                    // does.
+                    CExpr::Negate(inner) => format!("(-{})", number(&inner.node)?),
+                    node => format!("({})", number(node)?),
                 };
                 Some((*key, expression.span, text))
             })
@@ -89,6 +136,7 @@ impl Walker<'_> {
         let program = &candidate.graph.entry().program;
         let mut substitution = program.substitution.clone();
         let declarations = std::mem::take(&mut self.probes.declarations);
+        let mut typed = Vec::new();
         for (key, span, text) in literals {
             let mut nodes = program
                 .nodes
@@ -100,14 +148,31 @@ impl Walker<'_> {
             let Some(Ok(ty)) = node.ty.map(|ty| Ty::read(&mut substitution, ty)) else {
                 continue;
             };
-            let value = match self.probes.evaluate_lazy(&text, Some(&ty)) {
-                Ok((value, _)) => value,
-                Err(EditError::Check(_) | EditError::Parse(_)) => continue,
-                Err(error) => return Err(error),
+            typed.push((key, span, text, ty));
+        }
+        for chunk in typed.chunks(LITERALS_PER_QUERY) {
+            let values = match self.literal_values(chunk)? {
+                Some(values) => values,
+                None => {
+                    let mut values = Vec::new();
+                    for (_, _, text, ty) in chunk {
+                        values.push(match self.probes.evaluate_lazy(text, Some(ty)) {
+                            Ok((value, _)) => Some(value),
+                            Err(EditError::Check(_) | EditError::Parse(_)) => None,
+                            Err(error) => return Err(error),
+                        });
+                    }
+                    values
+                }
             };
-            let name = self.probes.reference(&value)?;
-            self.replacements
-                .insert(key, Spanned::new(span, CExpr::Var(Ref::Unresolved(name))));
+            for ((key, span, _, _), value) in chunk.iter().zip(values) {
+                let Some(value) = value else {
+                    continue;
+                };
+                let name = self.probes.reference(&value)?;
+                self.replacements
+                    .insert(*key, Spanned::new(*span, CExpr::Var(Ref::Unresolved(name))));
+            }
         }
         self.probes.declarations = declarations;
         Ok(())

@@ -259,6 +259,10 @@ pub(super) struct Probes {
     pub(super) limits: EditLimits,
     pub count: usize,
     pub cache_hits: usize,
+    /// The number of queries this request type checked.
+    pub checks: usize,
+    /// The number of queries this request linked into its session.
+    pub links: usize,
     materialized_values: usize,
     pub check_ms: f64,
     pub link_ms: f64,
@@ -500,6 +504,8 @@ impl Probes {
             limits,
             count: 0,
             cache_hits: 0,
+            checks: 0,
+            links: 0,
             materialized_values: 0,
             check_ms: 0.0,
             link_ms: 0.0,
@@ -514,9 +520,31 @@ impl Probes {
     ) -> Result<Arc<knot_checker::program::TypedProgram>, EditError> {
         self.checked(body).map(|(p, _)| p.program.clone())
     }
+    /// Check `self.declarations` and `body` and return the checked program
+    /// of this very text, for a caller that reads the values of its
+    /// literals.
+    ///
+    /// `check` returns the program of any query that differs from this one
+    /// only in the values of its literals, whose types are the same.
+    pub fn check_literals(
+        &mut self,
+        body: &str,
+    ) -> Result<Arc<knot_checker::program::TypedProgram>, EditError> {
+        self.checked_as(body, true).map(|(p, _)| p.program.clone())
+    }
     fn checked(
         &mut self,
         body: &str,
+    ) -> Result<(Arc<CheckedProbe>, super::template::Template), EditError> {
+        self.checked_as(body, false)
+    }
+    /// Check `self.declarations` and `body`. With `same_literals`, return
+    /// only a program checked from this text. Without, also return one whose
+    /// text has other values in its literals.
+    fn checked_as(
+        &mut self,
+        body: &str,
+        same_literals: bool,
     ) -> Result<(Arc<CheckedProbe>, super::template::Template), EditError> {
         let started = Instant::now();
         if self
@@ -587,7 +615,12 @@ impl Probes {
         };
         {
             let mut cache = self.context.checked.lock().unwrap();
-            if let Some(index) = cache.iter().position(|(key, _)| key == &template.source) {
+            let found = cache.iter().position(|(key, _)| key == &template.source);
+            if let Some(index) = found.filter(|_| same_literals) {
+                // Drop the program of the other literals: the one checked
+                // below takes its key.
+                cache.remove(index);
+            } else if let Some(index) = found {
                 let entry = cache.remove(index).unwrap();
                 let checked = entry.1.clone();
                 self.cache_hits += 1;
@@ -605,6 +638,7 @@ impl Probes {
             )
             .map_err(|e| EditError::Check(format!("{e:?}\n{source}")))?
         };
+        self.checks += 1;
         let checked = self
             .context
             .imports

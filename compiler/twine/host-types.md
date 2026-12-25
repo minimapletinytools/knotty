@@ -1,3 +1,4 @@
+<!-- 🤖🤖🤖🤖🤖🤖 -->
 # Embedding Rust types in Knot
 
 An application can register a Rust-owned type such as `Geometry.Mesh`, then

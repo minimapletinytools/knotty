@@ -369,6 +369,7 @@ impl Probes {
             self.cache_hits += 1;
             checked.clone()
         } else {
+            self.checks += 1;
             let checked = Arc::new(
                 self.context
                     .imports
@@ -398,6 +399,7 @@ impl Probes {
         self.check_ms += started.elapsed().as_secs_f64() * 1000.;
         let started = Instant::now();
         let run_before_link = self.run_ms;
+        self.links += 1;
         if let Some(live) = &self.live {
             let next = live
                 .prepared

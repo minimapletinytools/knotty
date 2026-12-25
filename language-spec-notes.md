@@ -1,3 +1,4 @@
+<!-- 🤖🤖🤖🤖🤖🤖 -->
 # Knot Language Spec — v0.1
 
 Knot is a lazy, pure functional language for Tangle's editable node graphs.

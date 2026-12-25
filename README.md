@@ -1,3 +1,4 @@
+<!-- 🤖🤖🤖🤖🤖🤖 -->
 Knot Tangle and Twine are works in progress. The spec and reference implementations are still being built out. This repo serves docs and demo of the development. Stay tuned.
 
 # Knot

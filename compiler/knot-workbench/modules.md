@@ -1,3 +1,4 @@
+<!-- 🤖🤖🤖🤖🤖🤖 -->
 # Local Knot modules
 
 The CLI and `knot-workbench::modules::ModuleGraph` load and check a local import

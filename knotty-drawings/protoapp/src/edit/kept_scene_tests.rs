@@ -941,3 +941,48 @@ fn kept_scene_benchmark() {
         println!("heap entries of the kept session at update: {heaps:?}");
     }
 }
+
+/// Print the medians of the `timings.unravel` of two drags of `snake-curve`
+/// in the example drawing: a move of the whole curve and a drag of one
+/// Bézier handle. Run with
+/// `UPDATES=200 cargo test --release unravel_benchmark -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn unravel_benchmark() {
+    let updates: usize = std::env::var("UPDATES")
+        .ok()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(60);
+    let fields = [
+        "total_ms", "setup_ms", "route_ms", "candidate_check_ms", "validation_ms", "teardown_ms",
+        "query_check_ms", "query_link_ms", "query_run_ms", "sites", "queries", "query_cache_hits",
+        "query_checks", "query_links", "linked_route_hits",
+    ];
+    type Next = fn(&Side, &str, usize) -> Value;
+    let drags: [(&str, Next); 2] = [
+        ("move of snake-curve", |side, key, _| side.transformed(key, 1.0, 0.3, 0.2)),
+        ("Bézier handle of snake-curve", |side, key, step| {
+            side.moved_handle(key, if step % 2 == 0 { 0.5 } else { 0.25 }, 0.25)
+        }),
+    ];
+    for (name, next) in drags {
+        let mut side = Side::new(EXAMPLE, Scenes::Fast);
+        let key = side.key("snake-curve");
+        side.begin_geometry(&key);
+        let mut samples = vec![vec![]; fields.len()];
+        for step in 1..=updates {
+            let response = side.update(next(&side, &key, step));
+            assert_eq!(response["ok"], true, "{name}: {response}");
+            // The first update fills the caches that the others read.
+            if step > 1 {
+                for (field, samples) in fields.iter().zip(&mut samples) {
+                    samples.push(response["timings"]["unravel"][*field].as_f64().unwrap());
+                }
+            }
+        }
+        println!("\n## {name}, {updates} updates (median of timings.unravel)");
+        for (field, samples) in fields.iter().zip(samples) {
+            println!("{field:20} {:>10.3}", median(samples));
+        }
+    }
+}

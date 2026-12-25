@@ -1,3 +1,4 @@
+<!-- 🤖🤖🤖🤖🤖🤖 -->
 # Knot naming and style
 
 How Knot library code is named. The rule of thumb: write it the way Haskell

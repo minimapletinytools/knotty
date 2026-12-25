@@ -1,3 +1,4 @@
+<!-- 🤖🤖🤖🤖🤖🤖 -->
 # Knot v0: scope and implementation status
 
 Knot is the language, Tangle is its visual editor, and Twine is its evaluator.

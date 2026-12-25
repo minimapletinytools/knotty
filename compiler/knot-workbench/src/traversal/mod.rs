@@ -677,6 +677,8 @@ impl SourceEditor {
                 runtime_fork_work: w.probes.runtime_fork_work,
                 queries: w.probes.count,
                 query_cache_hits: w.probes.cache_hits,
+                query_checks: w.probes.checks,
+                query_links: w.probes.links,
                 linked_route_hits: w.probes.route_hits,
                 result_cache_hits: 0,
                 unravel_cache_hits: w.unravel_cache.hits,
@@ -748,6 +750,12 @@ pub struct SourceTimings {
     pub runtime_fork_work: u64,
     pub queries: usize,
     pub query_cache_hits: usize,
+    /// The number of queries the request type checked. Every other query
+    /// found its checked program in the cache.
+    pub query_checks: usize,
+    /// The number of queries the request linked into its session. Every
+    /// other query called an operation that the session already held.
+    pub query_links: usize,
     pub linked_route_hits: usize,
     /// Compatibility counter: decoded-result replay is retired; always zero.
     pub result_cache_hits: usize,
@@ -1047,7 +1055,9 @@ impl Walker<'_> {
         if !request_range::may_exceed_int(expression) {
             return Ok(());
         }
-        let checked = self.probes.check("")?;
+        // `Probes::check` returns the program of an earlier request that
+        // differs from this one only in its numbers.
+        let checked = self.probes.check_literals("")?;
         request_range::check_int_literals(&checked)
     }
     pub(super) fn output_site(&mut self, output: &str) -> Result<Site, EditError> {
