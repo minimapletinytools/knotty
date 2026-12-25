@@ -3,7 +3,7 @@
 use knot_canonical::ast::{CDecl, CExpr, Ref};
 use knot_checker::program::TypedProgram;
 use knot_workbench::operation::ValueType;
-use std::sync::Arc;
+use std::{collections::HashSet, sync::Arc};
 use twine::{Session, ValueView};
 
 #[derive(Clone, serde::Serialize)]
@@ -243,8 +243,15 @@ pub fn read_values(
 }
 
 /// Copy the keys of `previous` to `whips` and return true, when both declare
-/// the same whips in the same order. Otherwise change nothing and return false.
-pub fn copy_anchors(whips: &mut [Slider], previous: &[Slider]) -> bool {
+/// the same whips in the same order and `anchors_fit` says the keys of
+/// `previous`, which belong to the scene `displayed`, also fit `scene`.
+/// Otherwise change nothing and return false.
+pub fn copy_anchors(
+    whips: &mut [Slider],
+    previous: &[Slider],
+    displayed: &serde_json::Value,
+    scene: &serde_json::Value,
+) -> bool {
     let same = whips.len() == previous.len()
         && whips.iter().zip(previous).all(|(whip, old)| {
             whip.kind == old.kind
@@ -252,12 +259,18 @@ pub fn copy_anchors(whips: &mut [Slider], previous: &[Slider]) -> bool {
                 && whip.anchor == old.anchor
                 && whip.anchor_list == old.anchor_list
         });
-    if same {
-        for (whip, old) in whips.iter_mut().zip(previous) {
-            whip.keys.clone_from(&old.keys);
-        }
+    let anchored: HashSet<&str> = previous
+        .iter()
+        .filter(|whip| whip.anchor.is_some())
+        .flat_map(|whip| whip.keys.iter().flatten().map(String::as_str))
+        .collect();
+    if !same || !anchors_fit(displayed, scene, &anchored) {
+        return false;
     }
-    same
+    for (whip, old) in whips.iter_mut().zip(previous) {
+        whip.keys.clone_from(&old.keys);
+    }
+    true
 }
 
 /// True if any whip of `whips` belongs to nodes of the drawing.
@@ -265,16 +278,31 @@ pub fn anchored(whips: &[Slider]) -> bool {
     whips.iter().any(|whip| whip.anchor.is_some())
 }
 
-/// True if the scenes `a` and `b` have the same nodes: every key of one is a
-/// key of the other, at a node of the same kind and id.
-pub fn same_nodes(a: &serde_json::Value, b: &serde_json::Value) -> bool {
+/// True if the keys `anchored`, which name nodes of the scene `a`, name the
+/// same nodes in the scene `b`. A key is a position, so this holds when the
+/// two scenes differ only inside nodes that hold no key of `anchored`: `b`
+/// may add, remove, reorder or replace children of such a node. Two nodes are
+/// the same when their key, kind and id are equal.
+///
+/// A node of `b` that a whip would anchor to is missed when it appears
+/// inside a node of `a` that held no anchored key.
+pub fn anchors_fit(
+    a: &serde_json::Value,
+    b: &serde_json::Value,
+    anchored: &HashSet<&str>,
+) -> bool {
     fn children(node: &serde_json::Value) -> &[serde_json::Value] {
         node["children"].as_array().map_or(&[], Vec::as_slice)
     }
+    fn holds_anchor(node: &serde_json::Value, anchored: &HashSet<&str>) -> bool {
+        node["key"].as_str().is_some_and(|key| anchored.contains(key))
+            || children(node).iter().any(|child| holds_anchor(child, anchored))
+    }
     let (left, right) = (children(a), children(b));
-    a["key"] == b["key"]
+    let same = a["key"] == b["key"]
         && a["kind"] == b["kind"]
         && a["id"] == b["id"]
         && left.len() == right.len()
-        && left.iter().zip(right).all(|(a, b)| same_nodes(a, b))
+        && left.iter().zip(right).all(|(a, b)| anchors_fit(a, b, anchored));
+    same || !holds_anchor(a, anchored)
 }

@@ -151,6 +151,43 @@ impl Side {
         }
         json!({ "commands": commands })
     }
+    /// The value the app sends when a drag scales the shape at `key` by
+    /// `scale` about the origin and then moves it by `(dx, dy)`: the
+    /// geometry fields of the node, as `affine` of `web/geometry.js` gives
+    /// them. A `scale` of 1 is a move of the whole shape.
+    fn transformed(&self, key: &str, scale: f64, dx: f64, dy: f64) -> Value {
+        let node = crate::find_node(&self.render().scene, key).unwrap();
+        let props = &node["props"];
+        let (x, y) = (|n: &Value| json!(scale * n.as_f64().unwrap() + dx), |n: &Value| {
+            json!(scale * n.as_f64().unwrap() + dy)
+        });
+        let size = |n: &Value| json!(scale * n.as_f64().unwrap());
+        let pairs = |list: &Value, skip: usize| -> Vec<Value> {
+            let list = list.as_array().unwrap().iter().enumerate();
+            list.map(|(index, n)| match index.checked_sub(skip) {
+                None => n.clone(),
+                Some(place) if place % 2 == 0 => x(n),
+                Some(_) => y(n),
+            })
+            .collect()
+        };
+        let each = |list: &Value, skip: usize| -> Value {
+            list.as_array().unwrap().iter().map(|item| json!(pairs(item, skip))).collect()
+        };
+        match node["kind"].as_str().unwrap() {
+            "rect" => json!({
+                "x": x(&props["x"]), "y": y(&props["y"]),
+                "width": size(&props["width"]), "height": size(&props["height"]),
+            }),
+            "circle" => json!({ "cx": x(&props["cx"]), "cy": y(&props["cy"]), "r": size(&props["r"]) }),
+            "text" => json!({
+                "x": x(&props["x"]), "y": y(&props["y"]), "font.size": size(&props["font.size"]),
+            }),
+            "polygon" => json!({ "points": each(&props["points"], 0) }),
+            "path" => json!({ "commands": each(&props["commands"], 1) }),
+            kind => panic!("no geometry for {kind}"),
+        }
+    }
     /// Everything the app shows of the drawing: the parts of the response
     /// payload that do not name the file or the snapshot.
     fn shown(&self, response: &Value) -> Value {
@@ -347,6 +384,14 @@ fn drags_on_the_example_drawing(scenes: Scenes) {
         pair.update(pair.moved_handle(&curve, 2.0 * f64::from(step), 1.0));
     }
     pair.finish(false);
+    // The whole curve, which changes the number of sparkles, kept and undone.
+    pair.begin_geometry(&curve);
+    for _ in 1..=5 {
+        let moved = pair.kept.transformed(&curve, 1.0, 1.5, 0.75);
+        pair.update(moved);
+    }
+    pair.finish(true);
+    pair.undo();
     // A property, with a refused value on the way, kept and undone.
     let ribbon = pair.key("snake-ribbon");
     pair.begin_property(&ribbon, "stroke.width");
@@ -653,6 +698,109 @@ fn an_update_that_changes_the_nodes(scenes: Scenes) {
     }
 }
 
+/// The number of nodes in the group of sparkles of the example drawing. The
+/// drawing leaves out every sparkle that falls outside the page, and no whip
+/// anchors on a sparkle.
+fn sparkles(side: &Side) -> usize {
+    side.render().scene["children"][3]["children"].as_array().unwrap().len()
+}
+
+#[test]
+fn a_drag_of_the_whole_curve_reuses_the_whip_anchors_while_the_sparkles_change() {
+    KEPT.map(a_drag_of_the_whole_curve);
+}
+fn a_drag_of_the_whole_curve(scenes: Scenes) {
+    for (scale, dx, dy) in [(1.0, 1.5, 0.75), (1.02, 0.0, 0.0)] {
+        let mut side = Side::new(EXAMPLE, scenes);
+        let (at_start, curve) = (side.whips(), side.key("snake-curve"));
+        let mut counts = vec![sparkles(&side)];
+        side.begin_geometry(&curve);
+        for step in 1..=6 {
+            let moved = side.transformed(&curve, scale, dx, dy);
+            let (anchors, steps) = side.drag(moved);
+            assert_eq!(anchors, "reused", "scale {scale}, update {step}");
+            assert!(steps < VALUES_ONLY, "scale {scale}, update {step}: {steps} steps");
+            assert_eq!(side.whips(), at_start, "scale {scale}, update {step}");
+            // What a search in this update finds: the keys still fit.
+            assert_eq!(side.whips(), side.whips_of_the_file(), "scale {scale}, update {step}");
+            counts.push(sparkles(&side));
+        }
+        counts.dedup();
+        assert!(counts.len() > 2, "the drag must add or remove sparkles: {counts:?}");
+        let finished = side.finish(true);
+        assert!(finished["whip_anchors_ms"].is_number(), "{finished}");
+        assert_eq!(side.whips(), side.whips_of_the_file());
+    }
+}
+
+#[test]
+fn drags_that_keep_the_nodes_of_the_anchors_reuse_the_whip_anchors() {
+    let example = Side::new(EXAMPLE, Scenes::Fast);
+    let children = example.render().scene["children"].as_array().unwrap().clone();
+    let key = |index: usize| children[index]["key"].as_str().unwrap().to_owned();
+    let last = children.len() - 1;
+    // The border and a caption moved and resized, the page moved, and the
+    // ribbon moved and resized.
+    let drags = [
+        (key(2), 1.0), (key(2), 1.02), (key(last), 1.0), (key(last), 1.02),
+        (key(0), 1.0), (example.key("snake-ribbon"), 1.0), (example.key("snake-ribbon"), 1.02),
+    ];
+    for (key, scale) in drags {
+        let mut side = Side::new(EXAMPLE, Scenes::Fast);
+        side.fast_evaluator = true;
+        let at_start = side.whips();
+        side.begin_geometry(&key);
+        for step in 1..=3 {
+            let moved = if scale == 1.0 {
+                side.transformed(&key, 1.0, 1.5, 0.75)
+            } else {
+                side.transformed(&key, scale, 0.0, 0.0)
+            };
+            let (anchors, _) = side.drag(moved);
+            assert_eq!(anchors, "reused", "{key} scaled by {scale}, update {step}");
+            assert_eq!(side.whips(), at_start, "{key} scaled by {scale}, update {step}");
+        }
+        side.finish(true);
+        assert_eq!(side.whips(), side.whips_of_the_file(), "{key} scaled by {scale}");
+    }
+}
+
+#[test]
+fn anchors_fit_scenes_that_differ_only_where_no_anchor_is() {
+    use crate::whips::anchors_fit;
+    let node = |key: &str, id: Value, children: Vec<Value>| {
+        json!({ "key": key, "kind": if children.is_empty() { "circle" } else { "group" }, "id": id, "children": children })
+    };
+    let leaf = |key: &str| node(key, Value::Null, vec![]);
+    let scene = |sparkles: Vec<Value>, shapes: Vec<Value>| {
+        node("", Value::Null, vec![node("0", Value::Null, sparkles), node("1", Value::Null, shapes), leaf("2")])
+    };
+    let a = scene(vec![leaf("0/0"), leaf("0/1")], vec![leaf("1/0"), leaf("1/1")]);
+    let anchored = ["1/0", "2"].into_iter().collect();
+    let fits = |b: &Value| anchors_fit(&a, b, &anchored);
+    assert!(fits(&a));
+    // Children added to, removed from and replaced in the group without an anchor.
+    assert!(fits(&scene(vec![leaf("0/0"), leaf("0/1"), leaf("0/2")], vec![leaf("1/0"), leaf("1/1")])));
+    assert!(fits(&scene(vec![], vec![leaf("1/0"), leaf("1/1")])));
+    assert!(fits(&scene(
+        vec![leaf("0/0"), node("0/1", json!("named"), vec![])],
+        vec![leaf("1/0"), leaf("1/1")]
+    )));
+    // Children added to, removed from and replaced in the group with an anchor.
+    assert!(!fits(&scene(vec![leaf("0/0"), leaf("0/1")], vec![leaf("1/0"), leaf("1/1"), leaf("1/2")])));
+    assert!(!fits(&scene(vec![leaf("0/0"), leaf("0/1")], vec![leaf("1/0")])));
+    assert!(!fits(&scene(
+        vec![leaf("0/0"), leaf("0/1")],
+        vec![node("1/0", json!("named"), vec![]), leaf("1/1")]
+    )));
+    // A sibling of an anchored node removed, which moves the anchored node.
+    let mut shorter = scene(vec![leaf("0/0"), leaf("0/1")], vec![leaf("1/0"), leaf("1/1")]);
+    shorter["children"].as_array_mut().unwrap().remove(0);
+    assert!(!fits(&shorter));
+    // Without anchored keys every scene fits.
+    assert!(anchors_fit(&a, &shorter, &Default::default()));
+}
+
 /// The median of `values`.
 fn median(mut values: Vec<f64>) -> f64 {
     values.sort_by(f64::total_cmp);
@@ -787,7 +935,7 @@ fn kept_scene_benchmark() {
             "modes {modes:?}; fallbacks {}; steps of a new kept session {}; affected globals {}/{}; row hits {}; evaluator {}, {} fallbacks, {} restarts, {} collections in {:.2} ms that freed {} entries; largest heap {} entries",
             kept.fallbacks, kept.fresh_steps, kept.affected_globals, kept.globals, kept.row_hits,
             kept.evaluator, kept.evaluator_fallbacks, kept.evaluator_restarts,
-            kept.evaluator_collections, kept.evaluator_collect_ms, kept.evaluator_freed_entries,
+            kept.evaluator_collections, kept.evaluator_collect_ms_total, kept.evaluator_freed_entries,
             largest
         );
         println!("heap entries of the kept session at update: {heaps:?}");

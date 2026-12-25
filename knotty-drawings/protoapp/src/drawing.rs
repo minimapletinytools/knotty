@@ -42,8 +42,9 @@ pub struct Render {
 pub enum WhipAnchors {
     /// Find the nodes of every anchor in this render.
     Resolve,
-    /// Copy the keys of the displayed render when it has the same nodes and
-    /// the same whips, and find the nodes otherwise. The caller resolves the
+    /// Copy the keys of the displayed render when it has the same whips and
+    /// its keys name the same nodes in this render (`whips::copy_anchors`),
+    /// and find the nodes otherwise. The caller resolves the
     /// copied keys with `Drawing::resolve_whip_anchors` when its preview ends.
     Reuse,
 }
@@ -144,12 +145,14 @@ pub struct KeptTimings {
     /// The times the fast evaluator replaced its session because the
     /// session still held too much after a collection.
     pub evaluator_restarts: u64,
-    /// The times the fast evaluator collected its session so far, the
-    /// milliseconds those collections took together and the heap entries
-    /// they freed together. `collect_ms` and `freed_entries` give the
-    /// collection of this render alone.
+    /// The times the fast evaluator collected its session since the session
+    /// began, the milliseconds those collections took together and the heap
+    /// entries they freed together. `collect_ms` and `freed_entries` give
+    /// the collection of this render alone. The name of the milliseconds
+    /// does not end in `_ms`, so the Stats tab of the app, which shows the
+    /// median of every `_ms` field, leaves this running total out.
     pub evaluator_collections: u64,
-    pub evaluator_collect_ms: f64,
+    pub evaluator_collect_ms_total: f64,
     pub evaluator_freed_entries: u64,
 }
 /// The session that evaluates the scene of every revision of one drawing. It
@@ -704,14 +707,11 @@ impl Drawing {
         anchors: WhipAnchors,
     ) -> (f64, u64, Option<Arc<knot_core::Program>>) {
         let started = Instant::now();
-        // Keys are positions in the scene, so the keys of the displayed
-        // render fit this one only when both have the same nodes.
         let reused = anchors == WhipAnchors::Reuse
             && crate::whips::anchored(whips)
             && self.last_good.as_ref().is_some_and(|displayed| {
                 displayed.source_root_key == source_root_key
-                    && crate::whips::same_nodes(&displayed.scene, scene)
-                    && crate::whips::copy_anchors(whips, &displayed.whips)
+                    && crate::whips::copy_anchors(whips, &displayed.whips, &displayed.scene, scene)
             });
         let steps =
             crate::whips::read_values(whips, core, module, scene, source_root_key, !reused);
@@ -1334,7 +1334,7 @@ impl KeptScene {
                     evaluator_fallbacks: fast.map_or(0, |stats| stats.fallbacks + stats.unsupported),
                     evaluator_restarts: fast.map_or(0, |stats| stats.restarts),
                     evaluator_collections: fast.map_or(0, |stats| stats.collections),
-                    evaluator_collect_ms: fast.map_or(0.0, |stats| stats.collect_ms),
+                    evaluator_collect_ms_total: fast.map_or(0.0, |stats| stats.collect_ms),
                     evaluator_freed_entries: fast.map_or(0, |stats| stats.freed_entries),
                 },
                 thunks: stats.thunk_evaluations,

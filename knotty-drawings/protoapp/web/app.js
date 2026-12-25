@@ -1353,7 +1353,7 @@ function renderStats() {
   // after a collection (`evaluator_restarts`). The three count from the start of the session.
   const evaluator = kept?.evaluator === "fast"
     ? `, fast evaluator (compile ${kept.compile_ms.toFixed(2)} ms, ${kept.evaluator_fallbacks} handed back, `
-      + `${kept.evaluator_collections} collections in ${kept.evaluator_collect_ms.toFixed(1)} ms, ${kept.evaluator_restarts} restarts)` : "";
+      + `${kept.evaluator_collections} collections in ${kept.evaluator_collect_ms_total.toFixed(1)} ms, ${kept.evaluator_restarts} restarts)` : "";
   const scene = kept && kept.mode !== "off" && kept.steps
     ? ` · scene ${kept.mode}: ${kept.steps.toLocaleString()} of ${kept.fresh_steps.toLocaleString()} steps, ${kept.fallbacks} fallbacks${evaluator}`
     : kept?.mode === "fallback" ? ` · scene fallback (${kept.fallbacks})` : "";
