@@ -420,7 +420,14 @@ impl Probes {
             let inherited = None;
             let session = match inherited {
                 Some(session) => session,
-                None => prepared.start(limits).map_err(operation_error)?,
+                None => {
+                    let base = &self.context.base;
+                    let start = self
+                        .context
+                        .start
+                        .get_or_init(|| twine::Start::new(base.shared_program()));
+                    prepared.start_from(start, limits).map_err(operation_error)?
+                }
             };
             self.live = Some(Live::new(prepared, session, 1, source.len()));
         }

@@ -174,27 +174,36 @@ impl Lower<'_> {
             text
         }
     }
-    /// `\request -> case request of <from inputs> -> ..`, materializing
-    /// `sources` one after another with `dicts` into a `to`, or `Nothing`
-    /// at the first one that has no value.
-    fn materialize_fields(
+    /// The value `Just (to ..)` whose fields are `materialize` of each of
+    /// `sources` with the dictionary of `dicts` at the same place, or
+    /// `Nothing` at the first field for which `materialize` returns
+    /// `Nothing`. `materialize` takes `Just` of the local of `currents` at
+    /// the same place, or `Nothing` where `currents` is `None`.
+    fn materialize_chain(
         &mut self,
-        from: &Product,
-        inputs: &[LocalId],
         sources: &[LocalId],
+        currents: Option<&[LocalId]>,
         to: &Product,
         dicts: &[ExprId],
         o: Origin,
     ) -> ExprId {
-        let request = self.fresh();
         let outputs = self.fresh_fields(to);
         let fields = outputs.iter().map(|id| self.local_expr(*id, o)).collect();
         let value = self.product_value(to, fields, o);
         let just = self.add(o, Kind::Ctor(prelude("Just"), 1));
         let mut body = self.app(o, just, vec![value]);
-        for ((dict, input), output) in dicts.iter().zip(sources).zip(&outputs).rev() {
+        for (i, ((dict, input), output)) in dicts.iter().zip(sources).zip(&outputs).enumerate().rev() {
             let input = self.local_expr(*input, o);
-            let candidate = self.method(*dict, "Constriction", "materialize", vec![input], o);
+            let current = match currents {
+                Some(currents) => {
+                    let just = self.add(o, Kind::Ctor(prelude("Just"), 1));
+                    let current = self.local_expr(currents[i], o);
+                    self.app(o, just, vec![current])
+                }
+                None => self.tag("Nothing", o),
+            };
+            let candidate =
+                self.method(*dict, "Constriction", "materialize", vec![input, current], o);
             let nothing = self.tag("Nothing", o);
             body = self.add(
                 o,
@@ -210,9 +219,51 @@ impl Lower<'_> {
                 ),
             );
         }
+        body
+    }
+    /// `\request current -> case request of <from inputs> -> case current of
+    /// Just <to fields> -> ..; Nothing -> ..`: the `materialize` that builds
+    /// a `to` from `materialize` of each of `sources` with `dicts`. It passes
+    /// each field of the current value where there is a current value. Where
+    /// there is none, it passes each field of `default` with the `Default`
+    /// dictionary `default`, or `Nothing` for every field where `default` is
+    /// `None`.
+    fn materialize_fields(
+        &mut self,
+        from: &Product,
+        inputs: &[LocalId],
+        sources: &[LocalId],
+        to: &Product,
+        dicts: &[ExprId],
+        default: Option<ExprId>,
+        o: Origin,
+    ) -> ExprId {
+        let (request, current) = (self.fresh(), self.fresh());
+        let fields = self.fresh_fields(to);
+        let kept = self.materialize_chain(sources, Some(&fields), to, dicts, o);
+        let built = match default {
+            Some(dict) => {
+                let fields = self.fresh_fields(to);
+                let body = self.materialize_chain(sources, Some(&fields), to, dicts, o);
+                let value = self.method(dict, "Default", "default", vec![], o);
+                self.add(o, Kind::Case(value, vec![(to.pattern(&fields), body)]))
+            }
+            None => self.materialize_chain(sources, None, to, dicts, o),
+        };
+        let value = self.local_expr(current, o);
+        let body = self.add(
+            o,
+            Kind::Case(
+                value,
+                vec![
+                    (Pattern::Ctor(prelude("Just"), vec![to.pattern(&fields)]), kept),
+                    (Pattern::Ctor(prelude("Nothing"), vec![]), built),
+                ],
+            ),
+        );
         let value = self.local_expr(request, o);
         let body = self.add(o, Kind::Case(value, vec![(from.pattern(inputs), body)]));
-        self.lambdas(o, vec![request], body)
+        self.lambdas(o, vec![request, current], body)
     }
     /// `fits` or `materialize` between two records, field by field in the
     /// value record's declaration order.
@@ -227,7 +278,8 @@ impl Lower<'_> {
             .map(|(_, d)| self.dictionary(d, o))
             .collect();
         if name == "materialize" {
-            return self.materialize_fields(&request, &inputs, &sources, &value, &dicts, o);
+            let default = fieldwise.default.as_ref().map(|d| self.dictionary(d, o));
+            return self.materialize_fields(&request, &inputs, &sources, &value, &dicts, default, o);
         }
         let (x, y) = (self.fresh(), self.fresh());
         let actual = self.fresh_fields(&value);
@@ -250,7 +302,10 @@ impl Lower<'_> {
         if name == "materialize" {
             let product = &products[0];
             let inputs = self.fresh_fields(product);
-            return self.materialize_fields(product, &inputs, &inputs, product, &dictionaries[0], o);
+            // The instance of a tuple has no `Default` dictionary, and needs
+            // none: `default` of a tuple is the tuple of the `default` of
+            // each element.
+            return self.materialize_fields(product, &inputs, &inputs, product, &dictionaries[0], None, o);
         }
         if name == "default" {
             let fields = dictionaries[0]

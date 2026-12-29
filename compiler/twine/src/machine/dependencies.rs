@@ -289,7 +289,10 @@ impl Tracking {
     }
     pub fn complete(&mut self, thunk: ThunkId) {
         let id = self.ids[thunk.0];
-        debug_assert_eq!(self.active.pop(), Some(id));
+        // The pop stays outside the assertion: a release build compiles the
+        // arguments of `debug_assert_eq!` away.
+        let finished = self.active.pop();
+        debug_assert_eq!(finished, Some(id));
         if let Some(r) = self.graph.records.get_mut(&id) {
             r.status = DemandStatus::Completed;
         }

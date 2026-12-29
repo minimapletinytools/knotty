@@ -173,7 +173,7 @@ impl Session {
             entry.parent = entry.parent.map(env);
             entry.bindings.for_each_mut(|t| *t = thunk(*t));
         }
-        self.globals.values_mut().for_each(|t| *t = thunk(*t));
+        self.globals.remap(thunk);
         self.global_refs
             .iter_mut()
             .for_each(|t| *t = t.map(thunk));

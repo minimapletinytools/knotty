@@ -37,13 +37,8 @@ impl LinkedProgram {
         compatible(original, candidate)?;
         let prefix = self.program.expressions.len();
         let mut program = self.program.as_ref().clone();
-        lower::lower_into(&mut program, std::slice::from_ref(candidate));
-        let changed = program
-            .globals
-            .iter()
-            .filter(|(name, id)| self.program.globals.get(name) != Some(*id))
-            .map(|(name, id)| (name.clone(), *id))
-            .collect::<Vec<_>>();
+        lower::lower_linked(&mut program, std::slice::from_ref(candidate), &self.units);
+        let changed = program.globals.changes_since(&self.program.globals);
         let mut globals = BTreeMap::new();
         let mut modules = self.modules.clone();
         modules.insert(namespace.clone());
@@ -84,7 +79,7 @@ impl LinkedProgram {
             }
         }
         rewrite(&mut program, prefix, &globals);
-        let program = append(program, &[], &self.hosts, prefix)?;
+        let program = append(program, &[], &self.hosts, prefix, &self.units)?;
         let token = Arc::new(());
         let mut overlays = self.overlays.clone();
         overlays.push(token.clone());
@@ -93,6 +88,7 @@ impl LinkedProgram {
             hosts: self.hosts.clone(),
             modules,
             revisions: self.revisions.clone(),
+            units: self.units.clone(),
             overlays,
         };
         let (next, extension) = self.extension_to(next)?;
@@ -155,7 +151,10 @@ fn compatible(original: &TypedProgram, candidate: &TypedProgram) -> Result<(), S
             .iter()
             .filter_map(|d| match &d.node {
                 CDecl::Fn(_) => None,
-                CDecl::TypeAlias(..) | CDecl::TypeDecl(..) => Some(Ok(d.node.clone())),
+                CDecl::TypeAlias(..)
+                | CDecl::TypeDecl(..)
+                | CDecl::DataFamily(..)
+                | CDecl::DataInstance(..) => Some(Ok(d.node.clone())),
                 CDecl::Instance(instance) => {
                     let mut instance = instance.clone();
                     instance.methods.clear();

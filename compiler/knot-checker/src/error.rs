@@ -51,10 +51,16 @@ pub enum TypeErrorKind {
     /// determines and that defaulting doesn't apply to (`show empty`).
     AmbiguousConstraint { interface: String, ty: String },
     /// A rigid (signature-bound) type variable was asked to satisfy an
-    /// interface its signature never granted.
-    NoInstanceForRigid { interface: String },
+    /// interface its signature never granted. `ty` is the variable, as the
+    /// signature or the instance head names it.
+    NoInstanceForRigid { interface: String, ty: String },
     /// No instance provides `interface` for this type.
     NoInstance { interface: String, ty: String },
+    /// A data type that has no instance of the derived data family
+    /// (`knot_canonical::derived`) was asked for an interface that the
+    /// compiler declares for each such instance. `reason` says why the type
+    /// has none.
+    NoDerivedInstance { interface: String, ty: String, reason: String },
     /// Two instances for the same `(interface, type)` pair.
     DuplicateInstance { interface: String },
     /// A superclass dictionary cannot be constructed from the instance context.
@@ -115,6 +121,29 @@ pub enum TypeErrorKind {
     /// A typed hole (`_` in expression position) — always an error, reported
     /// with the type the surrounding code expects there.
     Hole { expected: String },
+    /// A `data instance` whose head names a type that is not a data family.
+    NotADataFamily { name: String },
+    /// A `data instance` with the wrong number of arguments for its family.
+    DataInstanceArity {
+        family: String,
+        expected: usize,
+        actual: usize,
+    },
+    /// A `data instance` head outside the supported form: each argument is a
+    /// type variable or one type constructor applied to distinct variables.
+    UnsupportedDataInstanceHead { family: String, reason: String },
+    /// Two data instances of one family that some type matches both of.
+    /// `first` and `second` are the two instances as source text, each with
+    /// its module if another module declares it. The error is at `second` if
+    /// the module declares it, and at `import` otherwise.
+    OverlappingDataInstances {
+        family: String,
+        first: String,
+        second: String,
+        /// The import that brings `second` into the module, if the module
+        /// declares neither instance: `import Shapes`.
+        import: Option<String>,
+    },
     /// A type used at the wrong kind (`Maybe -> Int`, `Int Int`,
     /// `instance Functor Int`).
     KindMismatch {

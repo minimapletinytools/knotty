@@ -13,6 +13,15 @@ pub struct ValidationError {
 }
 
 pub fn validate_module(module: &Module) -> Vec<ValidationError> {
+    let mut errors = validate_generated_module(module);
+    check_reserved_decls(module, &mut errors);
+    errors
+}
+
+/// A function that checks a module the compiler generates. Such a module may
+/// declare a data family and a data instance (spec §5.8), and is a user module
+/// in every other way.
+pub fn validate_generated_module(module: &Module) -> Vec<ValidationError> {
     let mut errors = validate_library_module(module);
     check_library_only_decls(module, &mut errors);
     errors
@@ -63,6 +72,30 @@ fn check_library_only_decls(module: &Module, errors: &mut Vec<ValidationError>) 
             Decl::TypeDecl(name, _, variants, _, _) if variants.is_empty() => {
                 format!("`data {name}` needs at least one constructor")
             }
+            _ => continue,
+        };
+        errors.push(ValidationError {
+            message,
+            span: decl.span,
+        });
+    }
+}
+
+/// Data families are reserved for the standard library and for modules the
+/// compiler generates (spec §5.8): a user module can use a family's type and
+/// an instance's constructors, and can declare neither.
+fn check_reserved_decls(module: &Module, errors: &mut Vec<ValidationError>) {
+    for decl in &module.decls {
+        let message = match &decl.node {
+            Decl::DataFamily(name, _) => format!(
+                "`data family {name}`: data families are reserved for the standard library; \
+                 a user module can't declare one"
+            ),
+            Decl::DataInstance(instance) => format!(
+                "`data instance {}`: data families are reserved for the standard library; \
+                 a user module can't declare a data instance",
+                instance.family
+            ),
             _ => continue,
         };
         errors.push(ValidationError {

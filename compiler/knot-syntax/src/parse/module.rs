@@ -64,6 +64,7 @@ impl<'a> ParseState<'a> {
     /// `import [qualified] M [as X] [(names) | hiding (names)]`. The import ends
     /// at the first token that is not indented past the `import` keyword.
     fn import_decl(&mut self) -> Result<Import, ParseError> {
+        let start = self.pos.offset;
         self.with_indent(|state| {
             state.expect_keyword("import")?;
             let qualified = state.import_word("qualified")?;
@@ -97,6 +98,7 @@ impl<'a> ParseState<'a> {
                 alias,
                 names,
                 generated: false,
+                span: Span::new(start, state.pos.offset),
             })
         })
     }

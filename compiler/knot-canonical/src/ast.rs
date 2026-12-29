@@ -142,10 +142,60 @@ pub enum CType {
 /// qualified or imported (the closed built-in set is always in scope by name),
 /// so the only thing to check is membership in that set, done once during
 /// resolution rather than carried around as a resolved reference afterward.
+///
+/// `args` holds one type per parameter of the interface. A signature's context
+/// takes type variables only; an instance context also takes a type
+/// constructor applied to types (spec §10.7).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CConstraint {
     pub interface: String,
-    pub type_vars: Vec<String>,
+    pub args: Vec<CType>,
+}
+
+impl CConstraint {
+    /// The constraint `interface v1 v2 ...` on the type variables `vars`.
+    pub fn on_vars(interface: &str, vars: &[String]) -> Self {
+        CConstraint {
+            interface: interface.to_string(),
+            args: vars.iter().cloned().map(CType::Var).collect(),
+        }
+    }
+
+    /// The name of the type variable at each argument, or `None` for an
+    /// argument that is not a bare type variable.
+    pub fn var_names(&self) -> Vec<Option<&str>> {
+        self.args
+            .iter()
+            .map(|a| match a {
+                CType::Var(v) => Some(v.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Every type variable the arguments mention, with repetitions.
+    pub fn mentioned_vars(&self) -> Vec<&str> {
+        fn collect<'a>(ty: &'a CType, out: &mut Vec<&'a str>) {
+            match ty {
+                CType::Var(v) => out.push(v),
+                CType::VarApp(v, args) => {
+                    out.push(v);
+                    args.iter().for_each(|a| collect(a, out));
+                }
+                CType::Named(_, args) | CType::Tuple(args) => {
+                    args.iter().for_each(|a| collect(a, out))
+                }
+                CType::Fn(a, b) => {
+                    collect(a, out);
+                    collect(b, out);
+                }
+                CType::Unit => {}
+            }
+        }
+        let mut out = Vec::new();
+        self.args.iter().for_each(|a| collect(a, &mut out));
+        out
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -182,6 +232,68 @@ pub struct CInterfaceDecl {
     pub defaults: Vec<CFnDef>,
 }
 
+/// A data instance (`data instance F (T a) = Con a`): the constructors of a
+/// data family at one head. See `knot_syntax::ast::decl::DataInstanceDecl`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CDataInstance {
+    /// The data family. Name resolution does not check that the type is one;
+    /// `knot-checker` does.
+    pub family: Ref,
+    /// The head: one type per parameter of the family.
+    pub args: Vec<CType>,
+    pub variants: Vec<(String, Vec<CType>)>,
+    /// The field names of a record instance's first constructor. An instance
+    /// that the compiler generates for a record has a second constructor,
+    /// which has no fields.
+    pub fields: Option<Vec<String>>,
+}
+
+impl CDataInstance {
+    /// The type variables of the head, in order of first appearance.
+    pub fn params(&self) -> Vec<String> {
+        fn collect(ty: &CType, out: &mut Vec<String>) {
+            match ty {
+                CType::Var(v) => {
+                    if !out.contains(v) {
+                        out.push(v.clone());
+                    }
+                }
+                CType::VarApp(v, args) => {
+                    if !out.contains(v) {
+                        out.push(v.clone());
+                    }
+                    args.iter().for_each(|a| collect(a, out));
+                }
+                CType::Named(_, args) | CType::Tuple(args) => {
+                    args.iter().for_each(|a| collect(a, out))
+                }
+                CType::Fn(a, b) => {
+                    collect(a, out);
+                    collect(b, out);
+                }
+                CType::Unit => {}
+            }
+        }
+        let mut params = Vec::new();
+        self.args.iter().for_each(|a| collect(a, &mut params));
+        params
+    }
+
+    /// The type every constructor of the instance builds: the family applied
+    /// to the head.
+    pub fn result(&self) -> CType {
+        CType::Named(self.family.clone(), self.args.clone())
+    }
+}
+
+/// The constructors one declaration makes.
+pub struct Constructors<'a> {
+    /// Each constructor's name and argument types.
+    pub variants: &'a [(String, Vec<CType>)],
+    /// The field names of a record's single constructor.
+    pub fields: Option<&'a [String]>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum CDecl {
     Fn(CFnDef),
@@ -200,10 +312,32 @@ pub enum CDecl {
         Vec<String>,
         Option<Vec<String>>,
     ),
+    /// `data family F a b`: the family's name and type parameters.
+    DataFamily(String, Vec<String>),
+    DataInstance(CDataInstance),
     Instance(CInstanceDecl),
     Interface(CInterfaceDecl),
     /// A value the runtime provides: a signature with no definition.
     Primitive(String, Spanned<CTypeSignature>),
+}
+
+impl CDecl {
+    /// The constructors of a `data` declaration or a data instance; `None` for
+    /// every other declaration. A consumer that only needs constructor names,
+    /// arities and field names reads both kinds through this function.
+    pub fn constructors(&self) -> Option<Constructors<'_>> {
+        match self {
+            CDecl::TypeDecl(_, _, variants, _, fields) => Some(Constructors {
+                variants,
+                fields: fields.as_deref(),
+            }),
+            CDecl::DataInstance(instance) => Some(Constructors {
+                variants: &instance.variants,
+                fields: instance.fields.as_deref(),
+            }),
+            _ => None,
+        }
+    }
 }
 
 /// `imports`/`exports` are carried over verbatim from the source module —
@@ -214,5 +348,11 @@ pub struct CModule {
     pub name: Vec<String>,
     pub exports: Exports,
     pub imports: Vec<Import>,
+    /// The declarations of the source, in source order. The module of one
+    /// unit of the derived data family (`crate::derived`) holds the two
+    /// declarations that the compiler generated instead.
     pub decls: Vec<Spanned<CDecl>>,
+    /// The data types of the module that have an instance of the derived
+    /// data family, and the reason for each one that has none.
+    pub requests: std::sync::Arc<crate::derived::Requests>,
 }

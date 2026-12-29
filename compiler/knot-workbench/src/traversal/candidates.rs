@@ -20,9 +20,6 @@ impl Walker<'_> {
         }
         Ok(())
     }
-    pub(super) fn candidate_policy(&self, value: &Ty, request: &Ty) -> String {
-        value_policy(value, request)
-    }
     pub(super) fn choose_candidate(
         &mut self,
         site: &Site,
@@ -45,11 +42,10 @@ impl Walker<'_> {
             Ty::read(&mut checked.substitution.clone(), ty)?
         };
         let output = Ty::Named("Maybe".into(), vec![value_type.clone()]);
-        // The standard policy is an ordinary generic Knot function. Its checked
-        // specialization determines applicability; Rust does not recognize the
-        // incoming constraint's type or constructors. No conversion is tried.
-        let selector = self.candidate_policy(&value_type, request_type);
-        // Called only at writable, unpinned sites. Captures/locks are rejected
+        // The policy is ordinary Knot code. Its checked specialization
+        // determines applicability. No conversion is tried.
+        let selector = self.candidate_policy(&value_type, request_type)?;
+        // Called only at writable, unpinned sites. Captures are rejected
         // before policy execution; final obligations independently retain pins.
         self.probes.declarations = format!(
             "{helpers}current :: {}\ncurrent =\n{}state :: {}\nstate = {}\nrequest :: {}\nrequest = {}\n",
@@ -69,6 +65,42 @@ impl Walker<'_> {
             .ok_or(EditError::RuleFailed)?;
         self.probes
             .materialize_live(&candidate, &self.snapshot.graph.entry().program.canonical)
+    }
+}
+
+impl Walker<'_> {
+    /// The source of the policy that chooses the value of the type `value`
+    /// to write for a request of the type `request` over the current value,
+    /// which the first argument of the policy feeds.
+    ///
+    /// The policy is `CANDIDATE_POLICY`, or the function that
+    /// `growth_policy` returns where it returns one: the value has a list
+    /// that can grow by the `default` of its element type.
+    pub(super) fn candidate_policy(
+        &mut self,
+        value: &Ty,
+        request: &Ty,
+    ) -> Result<String, EditError> {
+        Ok(match self.growth_policy(value, request)? {
+            Some(list) => format!("(\\input request -> {list} request (case input of\n  Prelude.Feed current _ -> current))"),
+            None => CANDIDATE_POLICY.into(),
+        })
+    }
+    /// The expression of the type `Maybe value` for the value that the policy
+    /// of `candidate_policy` chooses. `wanted` is the expression for the
+    /// request, of the type `request`, and `current` the one for the current
+    /// value. Each is a name or stands in parentheses.
+    pub(super) fn materialize_over(
+        &mut self,
+        value: &Ty,
+        request: &Ty,
+        wanted: &str,
+        current: &str,
+    ) -> Result<String, EditError> {
+        Ok(match self.growth_policy(value, request)? {
+            Some(list) => format!("{list} {wanted} {current}"),
+            None => format!("Prelude.materialize {wanted} (Just {current})"),
+        })
     }
 }
 
@@ -127,15 +159,11 @@ pub(super) fn rule_type(values: impl IntoIterator<Item = Ty>, request: &Ty, outp
     )
 }
 
-// Updating an existing list preserves unconstrained slots; materializing a new
-// suffix has no original slots to retain. Generated callbacks need this same
-// distinction when converting their input request into an exact candidate.
-fn value_policy(value: &Ty, request: &Ty) -> String {
-    if let (Ty::Named(v, elements), Ty::Named(r, requests)) = (value, request) {
-        if v == "List" && r == "ListConstriction" && elements.len() == 1 && requests.len() == 1 {
-            let child = value_policy(&elements[0], &requests[0]);
-            return format!("(\\input request -> Prelude.applyListRequest (\\value constraint -> if fits constraint value then Just value else ({child}) {} constraint) (case input of\n  Prelude.Feed current _ -> current) request)", records::feed("value", "Nothing"));
-        }
-    }
-    "(\\_ request -> Prelude.materialize request)".into()
-}
+/// The source of the policy that chooses the value to write over the current
+/// one, which its first argument feeds: `materialize` of the request's
+/// `Constriction` instance with `Just` of the current value. Every caller
+/// writes over an expression of the program, so every caller has a current
+/// value to pass. `Walker::candidate_policy` returns another policy for a
+/// list that can grow by the `default` of its element type.
+const CANDIDATE_POLICY: &str =
+    "(\\input request -> Prelude.materialize request (Prelude.Just (case input of\n  Prelude.Feed current _ -> current)))";

@@ -1,12 +1,15 @@
 //! Typed source-to-companion bridge. Library policy executes as ordinary
 //! Knot; only value arguments participate in source routing and materialization.
 use super::*;
-use knot_checker::annotation::unravel::{register_and_select_with_companions, UnravelArgument};
+use knot_checker::annotation::unravel::{
+    register_and_select_with_companions, select_converted_with_companions, SelectedRule,
+    UnravelArgument,
+};
 use std::collections::BTreeSet;
 
 /// Register a fixed callback position on an ordinary named forward function.
 /// `expression` accepts the callback, grouped per-argument feeds, then its
-/// output request, returning `Maybe` grouped per-argument requests.
+/// output request, returning grouped per-argument requests.
 /// The factory receives the actual callback closure; the engine builds the
 /// companion record, such as `Unraveller`. Contracts must specialize concretely at use.
 #[derive(Clone, Debug)]
@@ -42,6 +45,28 @@ pub(super) struct SourceCall {
     pub rules: usize,
     pub bodies: Vec<CallbackBody>,
 }
+/// What `Walker::prepare_companions` returns.
+pub(super) enum Prepared {
+    /// The unravel that takes the request of the call, with its companions.
+    Call(PreparedCall),
+    /// No unravel takes the request, and one takes it after this conversion.
+    Converted(conversions::ConvertedCall),
+    /// No unravel takes the request, which is a plain value, and an unravel
+    /// can take `Maybe` of it (`Walker::names_plain_value`).
+    Optional,
+}
+/// What `Walker::infer_companions` finds for a call whose companions the
+/// engine infers from the types of its unravels.
+enum Inferred {
+    /// The index of the unravel that takes the request, and the type of the
+    /// companion of each callback argument.
+    Selected(usize, Vec<(usize, Ty)>),
+    /// The conversion of the request after which an unravel takes it.
+    Converted(conversions::ConvertedCall),
+    /// No unravel takes the request, converted or not. Holds the error of
+    /// the edit (`Walker::no_higher_order_unravel`).
+    Unselected(EditError),
+}
 pub(super) struct PreparedCall {
     /// The selected rule takes its value inputs plain, not as feeds.
     pub plain: bool,
@@ -59,11 +84,18 @@ pub(super) struct PreparedCall {
 impl Walker<'_> {
     /// Check contracts and select the same rule for source execution and generated bodies.
     /// Ambient declarations are type witnesses only; callers bind their actual captures.
+    ///
+    /// A call whose companions are all inferred and whose unravels do not take
+    /// the type of the request returns the conversion of the request that
+    /// leads to one of them (`Prepared::Converted`). The caller converts the
+    /// request and prepares the call again. An unravel of the call takes the
+    /// converted request, so a call makes one conversion and never a chain of
+    /// them.
     pub(super) fn prepare_companions(
         &mut self,
         mut call: SourceCall,
         ambient: &str,
-    ) -> Result<PreparedCall, EditError> {
+    ) -> Result<Prepared, EditError> {
         let mut policies: BTreeMap<_, _> = self
             .callback_factories
             .iter()
@@ -87,7 +119,18 @@ impl Walker<'_> {
         let mut contracts = Vec::new();
         let mut forward_only = BTreeSet::new();
         let inferred_selection = if policies.is_empty() && call.bodies.is_empty() {
-            let (selected, inferred) = self.infer_companions(&call)?;
+            let (selected, inferred) = match self.infer_companions(&call)? {
+                Inferred::Selected(selected, inferred) => (selected, inferred),
+                Inferred::Converted(conversion) => {
+                    return Ok(Prepared::Converted(conversion));
+                }
+                Inferred::Unselected(_)
+                    if self.names_plain_value(&call.request_type, &call.output) =>
+                {
+                    return Ok(Prepared::Optional);
+                }
+                Inferred::Unselected(error) => return Err(error),
+            };
             forward_only = call
                 .args
                 .iter()
@@ -150,33 +193,41 @@ impl Walker<'_> {
                 return unsupported("body unravel contract needs an output request");
             };
             // One argument: its plain value. Several: plain values, or feeds.
-            let (plain_state, feed_state, expected_request) = if inputs.len() == 1 {
-                (
-                    inputs[0].clone(),
-                    None,
-                    Ty::Named("Maybe".into(), vec![inputs[0].clone()]),
-                )
+            let (plain_state, feed_state) = if inputs.len() == 1 {
+                (inputs[0].clone(), None)
             } else {
                 (
                     Ty::Tuple(inputs.clone()),
                     Some(Ty::Tuple(inputs.iter().map(Ty::feed).collect())),
-                    Ty::Tuple(
-                        inputs
-                            .iter()
-                            .map(|input| Ty::Named("Maybe".into(), vec![input.clone()]))
-                            .collect(),
-                    ),
                 )
             };
             let takes_feeds = Some(&**state) == feed_state.as_ref();
-            if !(takes_feeds || **state == plain_state)
-                || **result != Ty::Named("Unravelled".into(), vec![expected_request])
-            {
+            // The request that the companion returns for each argument
+            // decides what the generated body builds (`body::Answer`).
+            let answer = match &**result {
+                Ty::Named(name, answered) if name == "Unravelled" && answered.len() == 1 => {
+                    match (&answered[0], inputs.as_slice()) {
+                        (request, [input]) => body::Answer::of_contract(input, request),
+                        // Every argument has the same answer.
+                        (Ty::Tuple(requests), inputs) if requests.len() == inputs.len() => {
+                            let mut answers = inputs
+                                .iter()
+                                .zip(requests)
+                                .map(|(input, request)| body::Answer::of_contract(input, request));
+                            let first = answers.next().flatten();
+                            first.filter(|first| answers.all(|answer| answer == Some(*first)))
+                        }
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            let Some(answer) = answer.filter(|_| takes_feeds || **state == plain_state) else {
                 return unsupported(
-                    "generated companions require one Maybe request per callback argument",
+                    "generated companions require a Sensitivity request for each argument of the callback, or a Maybe request for each",
                 );
-            }
-            let body = self.generate_body_in(arg, output_request, ambient)?;
+            };
+            let body = self.generate_body_in(arg, output_request, ambient, answer)?;
             generated_declarations.push_str(&body.declarations);
             call.declarations.push_str(&body.declarations);
             // Generated code works on feeds throughout. For a companion that
@@ -278,7 +329,7 @@ impl Walker<'_> {
             .iter()
             .map(|i| scheme(&format!("rule{i}")))
             .collect::<Vec<_>>();
-        let selected = register_and_select_with_companions(
+        let selection = register_and_select_with_companions(
             &checked.substitution,
             &checked.instances_table,
             &checked.records,
@@ -287,11 +338,15 @@ impl Walker<'_> {
             frame[0],
             scheme("request").ty,
         )
-        .map_err(|e| EditError::Check(format!("{e:?}")))?
-        .selected
-        .ok_or_else(|| {
-            EditError::Unsupported("no compatible higher-order unravel annotation".into())
-        })?;
+        .map_err(|e| EditError::Check(format!("{e:?}")))?;
+        let Some(selected) = selection.selected else {
+            return Err(self.no_higher_order_unravel(
+                &call,
+                &checked.substitution,
+                &rules,
+                &selection.inapplicable,
+            ));
+        };
         let plain = selected.plain;
         let mut sub = selected.substitution;
         let input = Ty::read(&mut sub, selected.input_constraint)?;
@@ -355,6 +410,7 @@ impl Walker<'_> {
                 projections: vec![],
                 locked: true,
                 fixed: true,
+                whole: Whole::No,
                 ty: Some(Ty::Function(
                     Box::new(call.args[*i].ty.clone().unwrap()),
                     Box::new(
@@ -368,7 +424,7 @@ impl Walker<'_> {
                 )),
             })?;
         }
-        Ok(PreparedCall {
+        Ok(Prepared::Call(PreparedCall {
             plain,
             call,
             forward_only,
@@ -381,7 +437,7 @@ impl Walker<'_> {
             selected: rule_indices[selected.index],
             rule_type,
             input,
-        })
+        }))
     }
     /// The constructors of the companion records that the call's first rule
     /// takes as its leading parameters.
@@ -407,12 +463,60 @@ impl Walker<'_> {
         }
         Ok(found)
     }
+    /// The error of a call with a callback none of whose unravels takes the
+    /// request, as it is or after one declared conversion. `rules` are the
+    /// unravels of the call in `types`, and `inapplicable` the unravels that
+    /// do not apply to the call whatever the request, with the reason of
+    /// each (`RuleSelection::inapplicable`).
+    ///
+    /// | Unravels of the call | The message gives |
+    /// | --- | --- |
+    /// | one does not apply because the type of an argument of a callback has no `Sensitivity` instance | the type and the reason that it has no instance (`sensitivity_problem`) |
+    /// | any other | the type of the request that each unravel takes |
+    fn no_higher_order_unravel(
+        &self,
+        call: &SourceCall,
+        types: &knot_checker::var::Substitution,
+        rules: &[knot_checker::ty::Scheme],
+        inapplicable: &[(usize, String)],
+    ) -> EditError {
+        let asked = call.request_type.display();
+        if let Some((_, reason)) = inapplicable.first() {
+            let because = call
+                .args
+                .iter()
+                .filter_map(|arg| match &arg.ty {
+                    Some(ty @ Ty::Function(..)) => body::callback_shape(ty).ok(),
+                    _ => None,
+                })
+                .flat_map(|(inputs, _)| inputs)
+                .find_map(|input| {
+                    // `reason` names the type of the argument already.
+                    let named = format!(
+                        "`{}` has no {} instance: ",
+                        input.display(),
+                        knot_canonical::derived::FAMILY
+                    );
+                    let problem = self.sensitivity_problem(&input)?;
+                    Some(format!(": {}", problem.strip_prefix(&named).unwrap_or(&problem)))
+                })
+                .unwrap_or_default();
+            return EditError::Unsupported(format!(
+                "no unravel of this call takes a request of the type {asked}: {reason}{because}"
+            ));
+        }
+        let taken = knot_checker::annotation::unravel::taken_requests(types, rules);
+        EditError::Unsupported(format!(
+            "no unravel of this call takes a request of the type {asked}, as it is or after one declared conversion: the unravels of the call take a request of the type {}",
+            taken.join(" or ")
+        ))
+    }
     /// Select on types before generating any callback body. Each function
     /// argument receives the corresponding companion in forward argument order.
-    fn infer_companions(
-        &mut self,
-        call: &SourceCall,
-    ) -> Result<(usize, Vec<(usize, Ty)>), EditError> {
+    /// Where no unravel takes the request of the call, the answer is the
+    /// conversion of the request that leads to one
+    /// (`select_converted_with_companions`), if the program declares one.
+    fn infer_companions(&mut self, call: &SourceCall) -> Result<Inferred, EditError> {
         self.probes.declarations.clear();
         let checked = self.probes.check(&call.declarations)?;
         let scheme = |name: &str| {
@@ -443,7 +547,7 @@ impl Walker<'_> {
         let rules = (0..call.rules)
             .map(|i| scheme(&format!("rule{i}")))
             .collect::<Vec<_>>();
-        let selected = register_and_select_with_companions(
+        let selection = register_and_select_with_companions(
             &sub,
             &checked.instances_table,
             &checked.records,
@@ -452,20 +556,57 @@ impl Walker<'_> {
             frame[0],
             scheme("request").ty,
         )
-        .map_err(|e| EditError::Check(format!("{e:?}")))?
-        .selected
-        .ok_or_else(|| {
-            EditError::Unsupported("no compatible higher-order unravel annotation".into())
-        })?;
+        .map_err(|e| EditError::Check(format!("{e:?}")))?;
+        let Some(selected) = selection.selected else {
+            let converted = select_converted_with_companions(
+                &sub,
+                &checked.instances_table,
+                &checked.records,
+                &rules,
+                &arguments,
+                frame[0],
+                scheme("request").ty,
+            )
+            .map_err(|e| EditError::Check(format!("{e:?}")))?;
+            return Ok(match converted {
+                Some(found) => {
+                    let SelectedRule {
+                        mut substitution,
+                        index,
+                        input_constraint,
+                        ..
+                    } = found.selected;
+                    Inferred::Converted(conversions::ConvertedCall {
+                        conversion: found.conversion,
+                        request: Ty::read(&mut substitution, found.request)?,
+                        rule: index,
+                        input: Ty::read(&mut substitution, input_constraint)?,
+                    })
+                }
+                None => Inferred::Unselected(self.no_higher_order_unravel(
+                    call,
+                    &sub,
+                    &rules,
+                    &selection.inapplicable,
+                )),
+            });
+        };
         let mut sub = selected.substitution;
         let contracts = selected
             .callbacks
             .iter()
             .map(|callback| Ok((callback.argument, Ty::read(&mut sub, callback.companion)?)))
             .collect::<Result<Vec<_>, EditError>>()?;
-        Ok((selected.index, contracts))
+        Ok(Inferred::Selected(selected.index, contracts))
     }
     /// `site` is the higher-order call itself: a `Splice` replaces all of it.
+    ///
+    /// A call whose unravels do not take the type of `incoming` converts the
+    /// request once through a declared conversion, as a call with no callback
+    /// does (`conversions.rs`): `map f xs` with a `Sensitivity (List a)`
+    /// request converts it to a `ListConstriction (Sensitivity a)`, which
+    /// `🧶mapList` takes. `convert` is false for the call that this function
+    /// makes with the converted request.
     pub(super) fn higher_order_call(
         &mut self,
         call: SourceCall,
@@ -473,6 +614,38 @@ impl Walker<'_> {
         incoming: &TypedValue,
     ) -> Result<(), EditError> {
         let request_type = call.request_type.clone();
+        let prepared = match self.prepare_companions(call, "")? {
+            Prepared::Call(prepared) => prepared,
+            Prepared::Optional => {
+                let (request, ty) = self.optional_request(incoming.clone(), request_type)?;
+                return self.call(site.clone(), request, ty);
+            }
+            Prepared::Converted(conversion) => {
+                let Some(converted) = self.convert_request(site, incoming, &conversion)? else {
+                    return conversions::UNANSWERED.refuse(self, site);
+                };
+                // The declarations of a call hold its request, so the call
+                // is checked again with the converted one.
+                let (fun, args) = self.application_parts(site, "")?;
+                let name = self.probes.reference(&converted)?;
+                let call =
+                    self.checked_call(site, fun, args, &conversion.request, &name, "")?;
+                return self.higher_order_call(
+                    SourceCall {
+                        name: call.name,
+                        args: call.args,
+                        actuals: call.actuals,
+                        declarations: call.declarations,
+                        output: call.output,
+                        request_type: conversion.request,
+                        rules: call.rules.len(),
+                        bodies: call.bodies,
+                    },
+                    site,
+                    &converted,
+                );
+            }
+        };
         let PreparedCall {
             mut call,
             policies,
@@ -481,7 +654,7 @@ impl Walker<'_> {
             input,
             plain,
             ..
-        } = self.prepare_companions(call, "")?;
+        } = prepared;
         let leading = (0..call.args.len())
             .filter_map(|i| {
                 if policies.contains_key(&i) {
@@ -550,10 +723,12 @@ impl Walker<'_> {
             RuleAnswer::Splice => return self.materialize(site, incoming, &request_type),
             RuleAnswer::Snag => return self.snag(site),
         };
+        self.retain_callback_branches(site, &call.output)?;
         // A snag below an argument pins that argument for the next attempt,
         // as in `apply_field_rule`.
         let mut values = values;
         for (_, arg) in &mut values {
+            arg.whole = Whole::No;
             if !self.snag_pinned(arg) {
                 arg.input = Some(Arc::new((input_key(arg), arg.depth())));
             }

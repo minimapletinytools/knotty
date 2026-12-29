@@ -5,6 +5,7 @@
 //! line. Nothing is restated here by hand.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use knot_canonical::prelude::{builtin_type_ref, prelude};
 use knot_syntax::ast::ty::{Constraint, Type, TypeSignature};
@@ -15,17 +16,46 @@ use crate::solve::{SchemeEnv, SchemeKey};
 use crate::ty::Scheme;
 use crate::var::{Substitution, TypeVarId};
 
-/// Start a check with independent mutable state. The bundled prelude is fixed
-/// for this binary, so construct its initial arena/schemes/instances once and
-/// copy the schemes and arena together: scheme IDs refer to slots in that arena.
-/// Hosts, imported modules and user declarations are added only to the clone.
-pub(crate) fn initial_state() -> &'static (Substitution, SchemeEnv, InstanceTable) {
-    static INITIAL: std::sync::OnceLock<(Substitution, SchemeEnv, InstanceTable)> =
+/// The state that every check starts from: the Prelude's arena, schemes and
+/// instances. The bundled prelude is fixed for this binary, so construct them
+/// once. A check clones the arena and extends the schemes
+/// (`SchemeEnv::over`) and the instances (`InstanceTable::over`): scheme IDs
+/// refer to slots in that arena. Hosts, imported modules and user
+/// declarations are added only to the clone and the extensions.
+pub(crate) fn initial_state() -> &'static (Substitution, SchemeEnv, Arc<InstanceTable>) {
+    static INITIAL: std::sync::OnceLock<(Substitution, SchemeEnv, Arc<InstanceTable>)> =
         std::sync::OnceLock::new();
     INITIAL.get_or_init(|| {
         let mut sub = Substitution::new();
         let (env, table) = seed(&mut sub);
-        (sub, env, table)
+        (sub, env, Arc::new(table))
+    })
+}
+
+/// The units of the derived data family for the data types of the Prelude
+/// (`crate::request::Units`), for a module that demands one: every module
+/// imports the Prelude, and none has its checked program.
+pub(crate) fn units() -> &'static std::sync::Arc<crate::request::Units> {
+    static UNITS: std::sync::OnceLock<std::sync::Arc<crate::request::Units>> =
+        std::sync::OnceLock::new();
+    UNITS.get_or_init(|| {
+        let hosts = crate::host::HostDeclarations::default();
+        let kinds = crate::kind::check_kinds_with_imports(&[], &hosts, &Default::default()).1;
+        std::sync::Arc::new(crate::request::Units::new(
+            &["Prelude".to_string()],
+            // Lowering gives a unit the revision that the Prelude has in the
+            // program it lowers into.
+            crate::program::ModuleRevisionId::fresh(),
+            // No check of the Prelude's own program is at hand to say where
+            // its nodes end. `every_instance_of_the_prelude_checks` in
+            // `knot-core/tests/lowering.rs` holds these units to nodes that
+            // the Prelude's program does not have.
+            0,
+            true,
+            knot_canonical::prelude::prelude().requests.clone(),
+            Arc::new(kinds),
+            initial_state().2.clone(),
+        ))
     })
 }
 
@@ -39,10 +69,7 @@ pub fn seed(sub: &mut Substitution) -> (SchemeEnv, InstanceTable) {
         env.insert(SchemeKey::Builtin(ctor.name.clone()), scheme);
     }
     for iface in &p.interfaces {
-        let class_constraint = Constraint {
-            interface: iface.name.clone(),
-            type_vars: iface.vars.clone(),
-        };
+        let class_constraint = Constraint::on_vars(&iface.name, &iface.vars);
         for (method, sig) in &iface.methods {
             let scheme = scheme_from(sub, sig, std::slice::from_ref(&class_constraint));
             env.insert(SchemeKey::Builtin(method.clone()), scheme);
@@ -57,6 +84,9 @@ pub fn seed(sub: &mut Substitution) -> (SchemeEnv, InstanceTable) {
         };
         env.insert(key, scheme);
     }
+    for family in crate::family::FamilyScope::builtin().families.into_keys() {
+        table.declare_family(family);
+    }
     for inst in &p.instances {
         let targets = inst.targets.iter().map(canonical_type).collect::<Vec<_>>();
         let context = inst
@@ -64,12 +94,19 @@ pub fn seed(sub: &mut Substitution) -> (SchemeEnv, InstanceTable) {
             .iter()
             .map(|c| knot_canonical::ast::CConstraint {
                 interface: c.interface.clone(),
-                type_vars: c.type_vars.clone(),
+                args: c.args.iter().map(canonical_type).collect(),
             })
             .collect::<Vec<_>>();
-        if targets.len() == 1 && context.iter().all(|c| c.type_vars.len() == 1) {
+        let on_family = matches!(
+            targets.as_slice(),
+            [knot_canonical::ast::CType::Named(head, _)] if table.is_family(head)
+        );
+        // An instance on a tuple or on `()` is a pattern, as a binary
+        // instance is.
+        let nominal = matches!(targets.as_slice(), [knot_canonical::ast::CType::Named(..)]);
+        if nominal && !on_family && context.iter().all(|c| c.args.len() == 1) {
             let knot_canonical::ast::CType::Named(head, _) = &targets[0] else {
-                panic!("unary prelude instance must be nominal");
+                unreachable!("a nominal target");
             };
             table.insert_builtin(
                 &inst.interface,
@@ -109,7 +146,7 @@ fn scheme_from(sub: &mut Substitution, sig: &TypeSignature, extra: &[Constraint]
         .iter()
         .chain(extra)
         .filter_map(|c| {
-            crate::sig::constraint_args(sub, &vars, &c.type_vars).map(|v| (v, c.interface.clone()))
+            crate::sig::constraint_args(sub, &vars, &c.args).map(|v| (v, c.interface.clone()))
         })
         .collect();
     Scheme {
@@ -120,7 +157,7 @@ fn scheme_from(sub: &mut Substitution, sig: &TypeSignature, extra: &[Constraint]
 }
 
 /// Prelude patterns only use variables and nominal applications.
-fn canonical_type(ty: &Type) -> knot_canonical::ast::CType {
+pub(crate) fn canonical_type(ty: &Type) -> knot_canonical::ast::CType {
     use knot_canonical::ast::CType;
     match ty {
         Type::Var(v) => CType::Var(v.clone()),
@@ -128,6 +165,8 @@ fn canonical_type(ty: &Type) -> knot_canonical::ast::CType {
             builtin_type_ref(n),
             args.iter().map(canonical_type).collect(),
         ),
+        Type::Tuple(args) => CType::Tuple(args.iter().map(canonical_type).collect()),
+        Type::Unit => CType::Unit,
         _ => panic!("unsupported prelude instance pattern"),
     }
 }
@@ -168,7 +207,10 @@ mod tests {
         use crate::ty::Structure;
         use knot_canonical::ast::Ref;
 
-        let (mut first, mut env, mut table) = initial_state().clone();
+        let (prelude_sub, prelude_env, prelude_table) = initial_state();
+        let mut first = prelude_sub.clone();
+        let mut env = SchemeEnv::over(prelude_env);
+        let mut table = InstanceTable::new().over(prelude_table.clone());
         let just = SchemeKey::Builtin("Just".into());
         let original = env.get(&just).unwrap().clone();
         first.bind(
@@ -182,7 +224,9 @@ mod tests {
         let local = Ref::TopLevel("LocalOnly".into());
         table.insert_builtin("Eq", local.clone(), vec![]);
 
-        let (mut second, env, table) = initial_state().clone();
+        let mut second = prelude_sub.clone();
+        let env = SchemeEnv::over(prelude_env);
+        let table = InstanceTable::new().over(prelude_table.clone());
         assert_eq!(second.level(), 0);
         assert_eq!(second.fresh_node(), first_node);
         assert_eq!(env.get(&just), Some(&original));
@@ -264,5 +308,32 @@ mod tests {
             ),
             "Either String Int"
         );
+    }
+
+    /// The scheme of a library value keeps a constraint whose argument is a
+    /// type application: a call from another module passes its dictionary.
+    #[test]
+    fn a_library_signature_keeps_a_context_on_an_applied_type() {
+        let library = knot_syntax::parse_library(
+            "module Prelude where\n\
+             accepts :: Constriction (Sensitivity a) a => Sensitivity a -> a -> Bool\n\
+             accepts = fits\n",
+        )
+        .unwrap();
+        let signature = library
+            .decls
+            .iter()
+            .find_map(|d| match &d.node {
+                knot_syntax::ast::decl::Decl::Fn(f) => f.signature.as_ref(),
+                _ => None,
+            })
+            .unwrap();
+        let mut sub = crate::var::Substitution::new();
+        let scheme = super::scheme_from(&mut sub, &signature.node, &[]);
+        let [(arguments, interface)] = scheme.constraints.as_slice() else {
+            panic!("{:?}", scheme.constraints);
+        };
+        assert_eq!(interface, "Constriction");
+        assert_eq!(crate::print::print_type(&mut sub, *arguments), "(Sensitivity a) a");
     }
 }

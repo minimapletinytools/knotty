@@ -10,6 +10,7 @@ pub(super) struct Key {
     value_type: String,
     request_type: String,
     locked: bool,
+    whole: Whole,
     request: twine::ObservedDataKey,
 }
 #[derive(Default)]
@@ -65,6 +66,7 @@ impl Walker<'_> {
             value_type: value_type.source(),
             request_type: ty.source(),
             locked: site.locked,
+            whole: site.whole,
             request,
         };
         if let Some(id) = self.unravel_cache.keys.get(&key) {

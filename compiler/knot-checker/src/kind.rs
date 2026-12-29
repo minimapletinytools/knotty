@@ -32,14 +32,48 @@ fn arrows(n: usize) -> Kind {
     })
 }
 
-#[derive(Default)]
-struct Kinds {
+struct Kinds<'a> {
     slots: Vec<Option<Kind>>,
+    /// The kinds of the host types and of the types that the module declares.
     env: HashMap<Ref, Kind>,
+    /// The kinds of the types of the imported modules.
+    imported: &'a HashMap<Ref, Kind>,
     errors: Vec<TypeError>,
 }
 
-impl Kinds {
+/// Returns the kind of each type of the bundled library. Every check reads
+/// this one map.
+fn builtin_kinds() -> &'static HashMap<Ref, Kind> {
+    static KINDS: std::sync::OnceLock<HashMap<Ref, Kind>> = std::sync::OnceLock::new();
+    KINDS.get_or_init(|| {
+        let types = prelude().types.iter();
+        let kinds = types.map(|t| {
+            let r = if t.module.is_empty() {
+                Ref::Builtin(t.name.clone())
+            } else {
+                Ref::Imported {
+                    module: t.module.clone(),
+                    name: t.name.clone(),
+                }
+            };
+            (r, arrows(t.params.len()))
+        });
+        kinds.collect()
+    })
+}
+
+impl Kinds<'_> {
+    /// Returns the kind of the type `r`. Looks in the bundled library first,
+    /// then at the host types and the module's own types, then at the
+    /// imported modules: a library type replaces a host type of the same
+    /// name, and a host type an imported one.
+    fn kind_of(&self, r: &Ref) -> Option<&Kind> {
+        builtin_kinds()
+            .get(r)
+            .or_else(|| self.env.get(r))
+            .or_else(|| self.imported.get(r))
+    }
+
     fn fresh(&mut self) -> Kind {
         self.slots.push(None);
         Kind::Var(self.slots.len() - 1)
@@ -123,7 +157,7 @@ impl Kinds {
     ) -> Kind {
         match ty {
             CType::Named(r, args) => {
-                let head = match self.env.get(r) {
+                let head = match self.kind_of(r) {
                     Some(k) => k.clone(),
                     // Unknown (unresolved or imported): already reported
                     // elsewhere, or not checkable here — accept any kind.
@@ -235,9 +269,9 @@ impl Kinds {
         context: &str,
     ) {
         for c in constraints {
-            self.check_interface_arity(span, &c.interface, c.type_vars.len());
-            for (position, var) in c.type_vars.iter().enumerate() {
-                let k = self.var(var, vars);
+            self.check_interface_arity(span, &c.interface, c.args.len());
+            for (position, arg) in c.args.iter().enumerate() {
+                let k = self.infer(span, arg, vars, context);
                 self.expect(
                     span,
                     &k,
@@ -267,13 +301,13 @@ fn check_constrained_vars_used(
         }
     }
     for c in constraints {
-        for var in &c.type_vars {
+        for var in c.mentioned_vars() {
             if !mentions(ty, var) {
                 errors.push(TypeError {
                     span,
                     kind: TypeErrorKind::AmbiguousConstraint {
                         interface: c.interface.clone(),
-                        ty: var.clone(),
+                        ty: var.to_string(),
                     },
                 });
             }
@@ -297,8 +331,10 @@ pub(crate) fn check_kinds_with_imports(
     imported: &HashMap<Ref, Kind>,
 ) -> (Vec<TypeError>, HashMap<Ref, Kind>) {
     let mut kinds = Kinds {
-        env: imported.clone(),
-        ..Kinds::default()
+        slots: Vec::new(),
+        env: HashMap::new(),
+        imported,
+        errors: Vec::new(),
     };
     for n in &hosts.types {
         kinds.env.insert(
@@ -308,17 +344,6 @@ pub(crate) fn check_kinds_with_imports(
             },
             Kind::Type,
         );
-    }
-    for t in &prelude().types {
-        let r = if t.module.is_empty() {
-            Ref::Builtin(t.name.clone())
-        } else {
-            Ref::Imported {
-                module: t.module.clone(),
-                name: t.name.clone(),
-            }
-        };
-        kinds.env.insert(r, arrows(t.params.len()));
     }
 
     // User type declarations: infer parameter kinds together.
@@ -332,6 +357,12 @@ pub(crate) fn check_kinds_with_imports(
             });
             kinds.env.insert(Ref::TopLevel(name.clone()), kind);
             params_of.push((i, vars));
+        }
+        // A data family has no kind signature: every parameter has kind `Type`.
+        if let CDecl::DataFamily(name, params) = &d.node {
+            kinds
+                .env
+                .insert(Ref::TopLevel(name.clone()), arrows(params.len()));
         }
     }
     for (i, mut vars) in params_of {
@@ -363,10 +394,7 @@ pub(crate) fn check_kinds_with_imports(
                 // The interface's own variable has the kind its arity says
                 // (`f` in `Functor f` is `Type -> Type`) in every method.
                 let context = format!("interface {}", iface.name);
-                let class = CConstraint {
-                    interface: iface.name.clone(),
-                    type_vars: iface.vars.clone(),
-                };
+                let class = CConstraint::on_vars(&iface.name, &iface.vars);
                 for (_, sig) in &iface.methods {
                     let mut vars = HashMap::new();
                     kinds.check_constraints(
@@ -400,13 +428,25 @@ pub(crate) fn check_kinds_with_imports(
                     );
                 }
             }
-            CDecl::TypeDecl(..) => {}
+            // `family::check` reports a head with the wrong number of
+            // arguments, so each argument is checked by itself here.
+            CDecl::DataInstance(instance) => {
+                let context = format!("data instance {}", crate::print::ref_name(&instance.family));
+                let mut vars = HashMap::new();
+                let fields = instance.variants.iter().flat_map(|(_, fields)| fields);
+                for ty in instance.args.iter().chain(fields) {
+                    kinds.check_type(d.span, ty, &mut vars, &context);
+                }
+            }
+            CDecl::TypeDecl(..) | CDecl::DataFamily(..) => {}
         }
         kinds.default_all();
     }
-    let exports = kinds
-        .env
+    // Export the `TopLevel` kinds of `imported` too: `check_unit` passes the
+    // kinds of the unit's module there, and those are the module's own types.
+    let exports = imported
         .iter()
+        .chain(&kinds.env)
         .filter(|(r, _)| matches!(r, Ref::TopLevel(_)))
         .map(|(r, k)| (r.clone(), kinds.resolve(k)))
         .collect();

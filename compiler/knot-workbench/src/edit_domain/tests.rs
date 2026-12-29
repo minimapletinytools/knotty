@@ -116,6 +116,7 @@ fn readonly_reference_can_materialize_but_dependency_or_extension_changes_reject
     let extension = EntryExtension {
         imports: vec![],
         suffix: "\nexported = program\n".into(),
+        generated: Vec::new(),
     };
     let original = p.snapshot(source, &extension);
     let domain = EditDomain::entry(&original, 4096).unwrap();
@@ -133,6 +134,7 @@ fn readonly_reference_can_materialize_but_dependency_or_extension_changes_reject
         &EntryExtension {
             imports: vec![],
             suffix: "\nexported = program + 1\n".into(),
+            generated: Vec::new(),
         },
     );
     assert!(matches!(

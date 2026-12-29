@@ -8,6 +8,7 @@ use knot_canonical::{
 };
 use knot_checker::{
     check::check_library_program,
+    family::show_type,
     print::{print_scheme, ref_name},
     program::{Definition, TypedInstance, TypedProgram},
     solve::SchemeKey,
@@ -62,7 +63,7 @@ struct ImportedValue {
 
 #[derive(Serialize)]
 struct DataNode {
-    /// The word before the name.
+    /// The words before the name: `data`, `data family` or `data instance`.
     keyword: &'static str,
     head: String,
     constructors: Vec<Constructor>,
@@ -133,12 +134,12 @@ pub fn project_module(snapshot: &ProjectSnapshot) -> Result<ModuleGraph, String>
     let entry = Origin::entry(snapshot);
     let module = &entry.program.canonical;
     let mut nodes = Vec::new();
-    for (nth, import) in module.imports.iter().filter(|i| !i.generated).enumerate() {
-        nodes.push(ModuleNode::Import(import_node(
-            snapshot,
-            import,
-            import_text(entry.source, nth),
-        )));
+    for import in module
+        .imports
+        .iter()
+        .filter(|i| !i.generated && snapshot.entry_source(i.span).is_some())
+    {
+        nodes.push(ModuleNode::Import(import_node(snapshot, &entry, import)));
     }
     // Every definition on the canvas has its own port numbers.
     let mut ports = Vec::new();
@@ -172,6 +173,18 @@ pub fn project_module(snapshot: &ProjectSnapshot) -> Result<ModuleGraph, String>
                     deriving: deriving.clone(),
                 })
             }
+            CDecl::DataFamily(name, params) => ModuleNode::Data(DataNode {
+                keyword: "data family",
+                head: head(name, params),
+                constructors: vec![],
+                deriving: vec![],
+            }),
+            CDecl::DataInstance(instance) => ModuleNode::Data(DataNode {
+                keyword: "data instance",
+                head: applied(&ref_name(&instance.family), &instance.args),
+                constructors: constructors(&instance.variants, instance.fields.as_deref()),
+                deriving: vec![],
+            }),
             CDecl::Instance(instance) => {
                 let checked = entry
                     .program
@@ -233,7 +246,7 @@ fn constructors(variants: &[(String, Vec<CType>)], fields: Option<&[String]>) ->
 fn context(constraints: &[CConstraint]) -> String {
     let shown: Vec<_> = constraints
         .iter()
-        .map(|c| head(&c.interface, &c.type_vars))
+        .map(|c| applied(&c.interface, &c.args))
         .collect();
     match shown.as_slice() {
         [] => String::new(),
@@ -353,14 +366,14 @@ impl<'a> CFnSpan<'a> {
     }
 }
 
-fn import_node(snapshot: &ProjectSnapshot, import: &Import, text: String) -> ImportNode {
+fn import_node(snapshot: &ProjectSnapshot, entry: &Origin, import: &Import) -> ImportNode {
     let module = import.module.join(".");
     let loaded = snapshot
         .graph
         .modules
         .iter()
         .find(|m| m.program.canonical.name == import.module);
-    let found: Option<(Origin, std::borrow::Cow<ModuleInterface>)> = match loaded {
+    let found: Option<(Origin, &ModuleInterface)> = match loaded {
         Some(m) => Some((
             Origin {
                 program: &m.program,
@@ -371,10 +384,13 @@ fn import_node(snapshot: &ProjectSnapshot, import: &Import, text: String) -> Imp
                     .map(|f| f.to_string_lossy().into_owned())
                     .unwrap_or_default(),
             },
-            std::borrow::Cow::Borrowed(&m.interface.exports),
+            &m.interface.exports,
         )),
-        None => library(&module).zip(library_exports(&import.module).map(std::borrow::Cow::Owned)),
+        None => library(&module).zip(library_exports(&import.module)),
     };
+    let text = entry.source[import.span.start as usize..import.span.end as usize]
+        .trim()
+        .to_string();
     let (mut types, mut values) = (vec![], vec![]);
     let (mut file, mut about) = (String::new(), String::new());
     if let Some((origin, exports)) = found {
@@ -398,7 +414,9 @@ fn import_node(snapshot: &ProjectSnapshot, import: &Import, text: String) -> Imp
                             .unwrap_or_default(),
                     });
                 }
-                CDecl::TypeDecl(name, params, ..) | CDecl::TypeAlias(name, params, _)
+                CDecl::TypeDecl(name, params, ..)
+                | CDecl::TypeAlias(name, params, _)
+                | CDecl::DataFamily(name, params)
                     if exports.types.contains(name) && brings(&import.names, name) =>
                 {
                     types.push(head(name, params));
@@ -447,51 +465,4 @@ fn first_comment(source: &str) -> String {
         .take_while(|l| !l.is_empty())
         .collect::<Vec<_>>()
         .join(" ")
-}
-
-/// `ty` as source text. `atom` parenthesizes an application.
-fn show_type(ty: &CType, atom: bool) -> String {
-    let wrap = |text: String, compound: bool| {
-        if atom && compound {
-            format!("({text})")
-        } else {
-            text
-        }
-    };
-    let apply = |head: String, args: &[CType]| {
-        let mut text = head;
-        for a in args {
-            text.push(' ');
-            text.push_str(&show_type(a, true));
-        }
-        wrap(text, !args.is_empty())
-    };
-    match ty {
-        CType::Var(v) => v.clone(),
-        CType::Unit => "()".to_string(),
-        CType::Named(r, args) => apply(ref_name(r), args),
-        CType::VarApp(v, args) => apply(v.clone(), args),
-        CType::Tuple(elems) => {
-            let parts: Vec<_> = elems.iter().map(|e| show_type(e, false)).collect();
-            format!("({})", parts.join(", "))
-        }
-        CType::Fn(a, b) => wrap(
-            format!("{} -> {}", show_type(a, true), show_type(b, false)),
-            true,
-        ),
-    }
-}
-
-/// The import number `nth` as the source writes it: its line and the indented lines below it.
-fn import_text(source: &str, nth: usize) -> String {
-    let mut lines = source.lines();
-    let first = lines
-        .by_ref()
-        .filter(|l| l.starts_with("import "))
-        .nth(nth)
-        .unwrap_or_default();
-    std::iter::once(first)
-        .chain(lines.take_while(|l| l.starts_with(' ')))
-        .collect::<Vec<_>>()
-        .join("\n")
 }

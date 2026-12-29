@@ -17,22 +17,119 @@ pub fn lower(modules: &[TypedProgram]) -> Program {
     out
 }
 /// Append checked modules to an existing library arena without renumbering it.
+///
+/// A program names the units of the derived data family that it needs at run
+/// time (`TypedProgram::demands`): the constructors and the class instance
+/// that the compiler generates for a data type are in no module's
+/// declarations. This lowers each unit that a module demands after the
+/// module, and the units that a unit demands after it, unless `out` holds
+/// the unit already.
 pub fn lower_into(out: &mut Program, modules: &[TypedProgram]) {
+    lower_linked(out, modules, &LinkedUnits::new());
+}
+
+/// The units of the derived data family of the user modules that a linker
+/// has lowered into one program, by module: for each module, the units of
+/// the checked program that the linked program holds.
+pub(crate) type LinkedUnits =
+    std::collections::BTreeMap<Vec<String>, std::sync::Arc<knot_checker::request::Units>>;
+
+/// Lowers `modules` into `out` as `lower_into` does, with the units of the
+/// modules in `linked` taken from `linked`.
+///
+/// A program names the units of an imported module that it was checked
+/// against. A program that outlives an edit of a module it imports, because
+/// the edit left it valid, names units of the module before the edit, with
+/// the spans of the old source. `linked` has the units of the module that
+/// `out` holds.
+pub(crate) fn lower_linked(out: &mut Program, modules: &[TypedProgram], linked: &LinkedUnits) {
     let mut next = out.next_local;
     for module in modules {
-        let mut l = Lower {
-            p: module,
-            out,
-            next: &mut next,
-            bindings: HashMap::new(),
-            params: HashMap::new(),
-        };
-        l.module();
+        lower_module(out, &mut next, module, module.revision);
+        lower_units(out, &mut next, module, linked);
     }
     out.next_local = next;
 }
+
+fn lower_module(
+    out: &mut Program,
+    next: &mut usize,
+    module: &TypedProgram,
+    revision: knot_checker::program::ModuleRevisionId,
+) {
+    let mut l = Lower {
+        p: module,
+        revision,
+        out,
+        next,
+        bindings: HashMap::new(),
+        params: HashMap::new(),
+    };
+    l.module();
+}
+
+/// Lowers the units that `program` demands and `out` does not hold. The
+/// order is that of the demands, each unit before the units it demands, so
+/// two links of the same programs give the same core.
+///
+/// A unit is code of the module that declares its data type, so its
+/// expressions get the revision that the module's own code has in `out`.
+fn lower_units(out: &mut Program, next: &mut usize, program: &TypedProgram, linked: &LinkedUnits) {
+    if program.demands.is_empty() {
+        return;
+    }
+    // The units of `module`: the program's own, those of the module that
+    // `out` holds, or else `seen`, the units that the code with the demand
+    // was checked against.
+    let current = |module: &[String], seen: Option<std::sync::Arc<_>>| {
+        if module == program.canonical.name {
+            program.units.clone()
+        } else {
+            linked.get(module).cloned().or(seen)
+        }
+    };
+    let mut pending: Vec<_> = program
+        .demands
+        .iter()
+        .rev()
+        .filter_map(|(module, ty)| Some((current(module, program.units_of(module))?, ty.clone())))
+        .collect();
+    while let Some((units, ty)) = pending.pop() {
+        let (interface, dictionary) = units.dictionary(&ty);
+        if out.globals.contains_key(&Global::Instance(interface, dictionary)) {
+            continue;
+        }
+        // A demand names every dictionary of the class by its type: the
+        // Prelude declares the ones of the built-in types in its source.
+        let Some(unit) = units.unit(&ty) else { continue };
+        let first = Global::Value(GlobalName {
+            module: units.module().to_vec(),
+            name: String::new(),
+        });
+        let revision = match out.globals.first_from(&first) {
+            Some((Global::Value(name), id)) if name.module == units.module() => {
+                out.expressions[id.0].origin.node.revision
+            }
+            // The module declares no value.
+            _ => units.revision(),
+        };
+        lower_module(out, next, &unit, revision);
+        for (module, ty) in unit.demands.iter().rev() {
+            let seen = match module.as_slice() {
+                [prelude] if prelude == "Prelude" => program.units_of(module),
+                _ => units.of_module(module).cloned(),
+            };
+            if let Some(source) = current(module, seen) {
+                pending.push((source, ty.clone()));
+            }
+        }
+    }
+}
 pub(crate) struct Lower<'a> {
     pub(crate) p: &'a TypedProgram,
+    /// The revision that the origins of the lowered expressions name: that
+    /// of `p`, or for a unit that of the module it belongs to.
+    revision: knot_checker::program::ModuleRevisionId,
     pub(crate) out: &'a mut Program,
     next: &'a mut usize,
     bindings: HashMap<BindingId, LocalId>,
@@ -68,7 +165,10 @@ impl Lower<'_> {
     }
     fn origin(&self, id: NodeId) -> Origin {
         Origin {
-            node: self.p.node_ref(id),
+            node: NodeRef {
+                revision: self.revision,
+                node: id,
+            },
             span: self.p.nodes[&id].span,
             role: Role::Primary,
         }
@@ -524,8 +624,9 @@ impl Lower<'_> {
                         e,
                     );
                 }
-                CDecl::TypeDecl(_, _, ctors, _, _) => {
-                    for (name, args) in ctors {
+                // A data instance's constructors are ordinary constructors.
+                node if node.constructors().is_some() => {
+                    for (name, args) in node.constructors().unwrap().variants {
                         let name = GlobalName {
                             module: self.p.canonical.name.clone(),
                             name: name.clone(),

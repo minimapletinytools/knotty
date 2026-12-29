@@ -1,250 +1,281 @@
 module Constrictions where
 
--- Drawing-specific constrictions; the engine knows neither field names nor SVG.
+-- Requests for the values of Types.knot. The request type of a value of type
+-- `T` is the generated `Sensitivity T`. This module declares no request type
+-- of its own.
 import Types
 
-data FillConstriction = FillConstriction
-    { paint :: Maybe (Paint)
-    , opacity :: Maybe (Float)
-    , rule :: Maybe (FillRule)
-    }
+-- Open requests of the record types. `anyFill` is the request for a `Fill`
+-- with an open request for each field, and every fill fits it. `openFill`
+-- takes a request for a `Fill` and returns the same request with its fields:
+--
+-- | Request | `openFill` returns |
+-- | --- | --- |
+-- | `Sensitivity.Types.Fill.Any` | `anyFill` |
+-- | `Sensitivity.Types.Fill.Fill { .. }` | the request |
+--
+-- `Any` has no fields, and code that reads or updates a field of it stops
+-- with a run-time error. A caller that sets one field of a request updates
+-- `anyFill`, and a caller that reads a field of a request that it receives
+-- calls `openFill` first. The other record types have the same two names.
 
-instance Constriction FillConstriction Fill
+anyFill :: Sensitivity Fill
+anyFill = Sensitivity.Types.Fill.Fill { paint = anything, opacity = anything, rule = anything }
 
-anyFill :: FillConstriction
-anyFill = FillConstriction { paint = Nothing, opacity = Nothing, rule = Nothing }
+openFill :: Sensitivity Fill -> Sensitivity Fill
+openFill request = case request of
+  Sensitivity.Types.Fill.Any -> anyFill
+  _ -> request
 
-data StrokeConstriction = StrokeConstriction
-    { paint :: Maybe (Paint)
-    , width :: Maybe (Float)
-    , opacity :: Maybe (Float)
-    , cap :: Maybe (LineCap)
-    , join :: Maybe (LineJoin)
-    , miterLimit :: Maybe (Float)
-    , dashes :: Maybe (List Float)
-    , dashOffset :: Maybe (Float)
-    }
+anyStroke :: Sensitivity Stroke
+anyStroke = Sensitivity.Types.Stroke.Stroke { paint = anything, width = anything, opacity = anything, cap = anything, join = anything, miterLimit = anything, dashes = anything, dashOffset = anything }
 
-instance Constriction StrokeConstriction Stroke
+openStroke :: Sensitivity Stroke -> Sensitivity Stroke
+openStroke request = case request of
+  Sensitivity.Types.Stroke.Any -> anyStroke
+  _ -> request
 
-anyStroke :: StrokeConstriction
-anyStroke = StrokeConstriction { paint = Nothing, width = Nothing, opacity = Nothing, cap = Nothing, join = Nothing, miterLimit = Nothing, dashes = Nothing, dashOffset = Nothing }
+anyFont :: Sensitivity Font
+anyFont = Sensitivity.Types.Font.Font { family = anything, size = anything, anchor = anything, baseline = anything }
 
-data FontConstriction = FontConstriction
-    { family :: Maybe (String)
-    , size :: Maybe (Float)
-    , anchor :: Maybe (TextAnchor)
-    , baseline :: Maybe (DominantBaseline)
-    }
+openFont :: Sensitivity Font -> Sensitivity Font
+openFont request = case request of
+  Sensitivity.Types.Font.Any -> anyFont
+  _ -> request
 
-instance Constriction FontConstriction Font
+anyCommon :: Sensitivity Common
+anyCommon = Sensitivity.Types.Common.Common { id = anything, transform = anything, opacity = anything, visible = anything }
 
-anyFont :: FontConstriction
-anyFont = FontConstriction { family = Nothing, size = Nothing, anchor = Nothing, baseline = Nothing }
+openCommon :: Sensitivity Common -> Sensitivity Common
+openCommon request = case request of
+  Sensitivity.Types.Common.Any -> anyCommon
+  _ -> request
 
-data CommonConstriction = CommonConstriction
-    { id :: Maybe (Maybe Id)
-    , transform :: Maybe (Transform)
-    , opacity :: Maybe (Float)
-    , visible :: Maybe (Bool)
-    }
+anyRect :: Sensitivity Rect
+anyRect = Sensitivity.Types.Rect.Rect { x = anything, y = anything, width = anything, height = anything, rx = anything, ry = anything, fill = anything, stroke = anything }
 
-instance Constriction CommonConstriction Common
+openRect :: Sensitivity Rect -> Sensitivity Rect
+openRect request = case request of
+  Sensitivity.Types.Rect.Any -> anyRect
+  _ -> request
 
-anyCommon :: CommonConstriction
-anyCommon = CommonConstriction { id = Nothing, transform = Nothing, opacity = Nothing, visible = Nothing }
+anyCircle :: Sensitivity Circle
+anyCircle = Sensitivity.Types.Circle.Circle { cx = anything, cy = anything, r = anything, fill = anything, stroke = anything }
 
-data RectConstriction = RectConstriction
-    { x :: Maybe (Float)
-    , y :: Maybe (Float)
-    , width :: Maybe (Float)
-    , height :: Maybe (Float)
-    , rx :: Maybe (Float)
-    , ry :: Maybe (Float)
-    , fill :: FillConstriction
-    , stroke :: StrokeConstriction
-    }
+openCircle :: Sensitivity Circle -> Sensitivity Circle
+openCircle request = case request of
+  Sensitivity.Types.Circle.Any -> anyCircle
+  _ -> request
 
-instance Constriction RectConstriction Rect
+anyEllipse :: Sensitivity Ellipse
+anyEllipse = Sensitivity.Types.Ellipse.Ellipse { cx = anything, cy = anything, rx = anything, ry = anything, fill = anything, stroke = anything }
 
-anyRect :: RectConstriction
-anyRect = RectConstriction { x = Nothing, y = Nothing, width = Nothing, height = Nothing, rx = Nothing, ry = Nothing, fill = anyFill, stroke = anyStroke }
+openEllipse :: Sensitivity Ellipse -> Sensitivity Ellipse
+openEllipse request = case request of
+  Sensitivity.Types.Ellipse.Any -> anyEllipse
+  _ -> request
 
-data CircleConstriction = CircleConstriction
-    { cx :: Maybe (Float)
-    , cy :: Maybe (Float)
-    , r :: Maybe (Float)
-    , fill :: FillConstriction
-    , stroke :: StrokeConstriction
-    }
+anyLine :: Sensitivity Line
+anyLine = Sensitivity.Types.Line.Line { x1 = anything, y1 = anything, x2 = anything, y2 = anything, stroke = anything }
 
-instance Constriction CircleConstriction Circle
+openLine :: Sensitivity Line -> Sensitivity Line
+openLine request = case request of
+  Sensitivity.Types.Line.Any -> anyLine
+  _ -> request
 
-anyCircle :: CircleConstriction
-anyCircle = CircleConstriction { cx = Nothing, cy = Nothing, r = Nothing, fill = anyFill, stroke = anyStroke }
+anyPolyline :: Sensitivity Polyline
+anyPolyline = Sensitivity.Types.Polyline.Polyline { points = anything, closed = anything, fill = anything, stroke = anything }
 
-data EllipseConstriction = EllipseConstriction
-    { cx :: Maybe (Float)
-    , cy :: Maybe (Float)
-    , rx :: Maybe (Float)
-    , ry :: Maybe (Float)
-    , fill :: FillConstriction
-    , stroke :: StrokeConstriction
-    }
+openPolyline :: Sensitivity Polyline -> Sensitivity Polyline
+openPolyline request = case request of
+  Sensitivity.Types.Polyline.Any -> anyPolyline
+  _ -> request
 
-instance Constriction EllipseConstriction Ellipse
+anyPath :: Sensitivity Path
+anyPath = Sensitivity.Types.Path.Path { commands = anything, fill = anything, stroke = anything }
 
-anyEllipse :: EllipseConstriction
-anyEllipse = EllipseConstriction { cx = Nothing, cy = Nothing, rx = Nothing, ry = Nothing, fill = anyFill, stroke = anyStroke }
+openPath :: Sensitivity Path -> Sensitivity Path
+openPath request = case request of
+  Sensitivity.Types.Path.Any -> anyPath
+  _ -> request
 
-data LineConstriction = LineConstriction
-    { x1 :: Maybe (Float)
-    , y1 :: Maybe (Float)
-    , x2 :: Maybe (Float)
-    , y2 :: Maybe (Float)
-    , stroke :: StrokeConstriction
-    }
+anyText :: Sensitivity Text
+anyText = Sensitivity.Types.Text.Text { x = anything, y = anything, content = anything, font = anything, fill = anything, stroke = anything }
 
-instance Constriction LineConstriction Line
+openText :: Sensitivity Text -> Sensitivity Text
+openText request = case request of
+  Sensitivity.Types.Text.Any -> anyText
+  _ -> request
 
-anyLine :: LineConstriction
-anyLine = LineConstriction { x1 = Nothing, y1 = Nothing, x2 = Nothing, y2 = Nothing, stroke = anyStroke }
+anyViewport :: Sensitivity Viewport
+anyViewport = Sensitivity.Types.Viewport.Viewport { width = anything, height = anything, viewBox = anything }
 
-data PolylineConstriction = PolylineConstriction
-    { points :: Maybe (List Point)
-    , closed :: Maybe (Bool)
-    , fill :: FillConstriction
-    , stroke :: StrokeConstriction
-    }
+openViewport :: Sensitivity Viewport -> Sensitivity Viewport
+openViewport request = case request of
+  Sensitivity.Types.Viewport.Any -> anyViewport
+  _ -> request
 
-instance Constriction PolylineConstriction Polyline
+anyViewBox :: Sensitivity ViewBox
+anyViewBox = Sensitivity.Types.ViewBox.ViewBox { minX = anything, minY = anything, width = anything, height = anything }
 
-anyPolyline :: PolylineConstriction
-anyPolyline = PolylineConstriction { points = Nothing, closed = Nothing, fill = anyFill, stroke = anyStroke }
+openViewBox :: Sensitivity ViewBox -> Sensitivity ViewBox
+openViewBox request = case request of
+  Sensitivity.Types.ViewBox.Any -> anyViewBox
+  _ -> request
 
-data PathConstriction = PathConstriction
-    { commands :: Maybe (List PathCommand)
-    , fill :: FillConstriction
-    , stroke :: StrokeConstriction
-    }
+anyContainer :: Sensitivity Container
+anyContainer = Sensitivity.Types.Container.Container { kind = anything, common = anything, children = anything }
 
-instance Constriction PathConstriction Path
+openContainer :: Sensitivity Container -> Sensitivity Container
+openContainer request = case request of
+  Sensitivity.Types.Container.Any -> anyContainer
+  _ -> request
 
-anyPath :: PathConstriction
-anyPath = PathConstriction { commands = Nothing, fill = anyFill, stroke = anyStroke }
+-- Conversions to `Maybe` requests. `sensitivityWanted` calls these instances
+-- to read the one value that a request names. `DrawingUnravel.merge` compares
+-- two requests by those values, and `DrawingUnravel.🧶hsl` reads a colour.
+instance FromSensitivity (Maybe Color) Color where
+  fromSensitivity request = case request of
+    Sensitivity.Types.Color.Any -> Just Nothing
+    Sensitivity.Types.Color.Rgb red green blue ->
+      case (sensitivityWanted red, sensitivityWanted green, sensitivityWanted blue) of
+        (Just (Just r), Just (Just g), Just (Just b)) -> Just (Just (Rgb r g b))
+        (Just Nothing, Just Nothing, Just Nothing) -> Just Nothing
+        _ -> Nothing
 
-data TextConstriction = TextConstriction
-    { x :: Maybe (Float)
-    , y :: Maybe (Float)
-    , content :: Maybe (String)
-    , font :: FontConstriction
-    , fill :: FillConstriction
-    , stroke :: StrokeConstriction
-    }
+-- `Solid` with an open colour rejects `NoPaint`, so it has no `Maybe` request.
+instance FromSensitivity (Maybe Paint) Paint where
+  fromSensitivity request = case request of
+    Sensitivity.Types.Paint.Any -> Just Nothing
+    Sensitivity.Types.Paint.NoPaint -> Just (Just NoPaint)
+    Sensitivity.Types.Paint.Solid color -> case sensitivityWanted color of
+      Just (Just wanted) -> Just (Just (Solid wanted))
+      _ -> Nothing
 
-instance Constriction TextConstriction Text
+instance FromSensitivity (Maybe FillRule) FillRule where
+  fromSensitivity request = case request of
+    Sensitivity.Types.FillRule.Any -> Just Nothing
+    Sensitivity.Types.FillRule.NonZero -> Just (Just NonZero)
+    Sensitivity.Types.FillRule.EvenOdd -> Just (Just EvenOdd)
 
-anyText :: TextConstriction
-anyText = TextConstriction { x = Nothing, y = Nothing, content = Nothing, font = anyFont, fill = anyFill, stroke = anyStroke }
+instance FromSensitivity (Maybe LineCap) LineCap where
+  fromSensitivity request = case request of
+    Sensitivity.Types.LineCap.Any -> Just Nothing
+    Sensitivity.Types.LineCap.Butt -> Just (Just Butt)
+    Sensitivity.Types.LineCap.RoundCap -> Just (Just RoundCap)
+    Sensitivity.Types.LineCap.Square -> Just (Just Square)
 
-data ViewportConstriction = ViewportConstriction
-    { width :: Maybe (Float)
-    , height :: Maybe (Float)
-    , viewBox :: Maybe (Maybe ViewBox)
-    }
+instance FromSensitivity (Maybe LineJoin) LineJoin where
+  fromSensitivity request = case request of
+    Sensitivity.Types.LineJoin.Any -> Just Nothing
+    Sensitivity.Types.LineJoin.Miter -> Just (Just Miter)
+    Sensitivity.Types.LineJoin.RoundJoin -> Just (Just RoundJoin)
+    Sensitivity.Types.LineJoin.Bevel -> Just (Just Bevel)
 
-instance Constriction ViewportConstriction Viewport
+instance FromSensitivity (Maybe TextAnchor) TextAnchor where
+  fromSensitivity request = case request of
+    Sensitivity.Types.TextAnchor.Any -> Just Nothing
+    Sensitivity.Types.TextAnchor.AnchorStart -> Just (Just AnchorStart)
+    Sensitivity.Types.TextAnchor.AnchorMiddle -> Just (Just AnchorMiddle)
+    Sensitivity.Types.TextAnchor.AnchorEnd -> Just (Just AnchorEnd)
 
-anyViewport :: ViewportConstriction
-anyViewport = ViewportConstriction { width = Nothing, height = Nothing, viewBox = Nothing }
+instance FromSensitivity (Maybe DominantBaseline) DominantBaseline where
+  fromSensitivity request = case request of
+    Sensitivity.Types.DominantBaseline.Any -> Just Nothing
+    Sensitivity.Types.DominantBaseline.BaselineAlphabetic -> Just (Just BaselineAlphabetic)
+    Sensitivity.Types.DominantBaseline.BaselineMiddle -> Just (Just BaselineMiddle)
+    Sensitivity.Types.DominantBaseline.BaselineCentral -> Just (Just BaselineCentral)
+    Sensitivity.Types.DominantBaseline.BaselineHanging -> Just (Just BaselineHanging)
 
-data ShapeConstriction
-    = AnyShape
-    | RequestRect RectConstriction
-    | RequestCircle CircleConstriction
-    | RequestEllipse EllipseConstriction
-    | RequestLine LineConstriction
-    | RequestPolyline PolylineConstriction
-    | RequestPath PathConstriction
-    | RequestText TextConstriction
+-- A function that takes a request and returns the one value that it names, or
+-- `Nothing` where the request leaves the value or a part of it open.
+namedValue :: FromSensitivity (Maybe a) a => Sensitivity a -> Maybe a
+namedValue request = do
+  wanted <- sensitivityWanted request
+  wanted
 
-instance Constriction ShapeConstriction Shape where
-  fits request actual = case request of
-    AnyShape -> True
-    RequestRect r -> case actual of
-      RectShape v -> fits r v
-      _ -> False
-    RequestCircle r -> case actual of
-      CircleShape v -> fits r v
-      _ -> False
-    RequestEllipse r -> case actual of
-      EllipseShape v -> fits r v
-      _ -> False
-    RequestLine r -> case actual of
-      LineShape v -> fits r v
-      _ -> False
-    RequestPolyline r -> case actual of
-      PolylineShape v -> fits r v
-      _ -> False
-    RequestPath r -> case actual of
-      PathShape v -> fits r v
-      _ -> False
-    RequestText r -> case actual of
-      TextShape v -> fits r v
-      _ -> False
+-- No unravel of this library calls the three instances below. The engine calls
+-- them where an unravel of a drawing takes a `Maybe` request for the type. A
+-- request for one constructor with an open field converts to `Nothing`.
+instance FromSensitivity (Maybe TransformOp) TransformOp where
+  fromSensitivity request = case request of
+    Sensitivity.Types.TransformOp.Any -> Just Nothing
+    Sensitivity.Types.TransformOp.Translate rx ry -> do
+      x <- namedValue rx
+      y <- namedValue ry
+      Just (Just (Translate x y))
+    Sensitivity.Types.TransformOp.Scale rx ry -> do
+      x <- namedValue rx
+      y <- namedValue ry
+      Just (Just (Scale x y))
+    Sensitivity.Types.TransformOp.Rotate rangle rcenter -> do
+      angle <- namedValue rangle
+      center <- namedValue rcenter
+      Just (Just (Rotate angle center))
+    Sensitivity.Types.TransformOp.SkewX rangle -> fmap (\angle -> Just (SkewX angle)) (namedValue rangle)
+    Sensitivity.Types.TransformOp.SkewY rangle -> fmap (\angle -> Just (SkewY angle)) (namedValue rangle)
 
-data KindConstriction = AnyKind | GroupKind | ViewportKind ViewportConstriction
+instance FromSensitivity (Maybe PathCommand) PathCommand where
+  fromSensitivity request = case request of
+    Sensitivity.Types.PathCommand.Any -> Just Nothing
+    Sensitivity.Types.PathCommand.MoveTo rx ry -> do
+      x <- namedValue rx
+      y <- namedValue ry
+      Just (Just (MoveTo x y))
+    Sensitivity.Types.PathCommand.LineTo rx ry -> do
+      x <- namedValue rx
+      y <- namedValue ry
+      Just (Just (LineTo x y))
+    Sensitivity.Types.PathCommand.CurveTo rx1 ry1 rx2 ry2 rx ry -> do
+      x1 <- namedValue rx1
+      y1 <- namedValue ry1
+      x2 <- namedValue rx2
+      y2 <- namedValue ry2
+      x <- namedValue rx
+      y <- namedValue ry
+      Just (Just (CurveTo x1 y1 x2 y2 x y))
+    Sensitivity.Types.PathCommand.ClosePath -> Just (Just ClosePath)
 
-instance Constriction KindConstriction ContainerKind where
-  fits request actual = case request of
-    AnyKind -> True
-    GroupKind -> case actual of
-      Group -> True
-      _ -> False
-    ViewportKind r -> case actual of
-      ViewportContainer v -> fits r v
-      _ -> False
+-- `ViewBox` has one constructor, so every view box fits the request that
+-- leaves each field open.
+instance FromSensitivity (Maybe ViewBox) ViewBox where
+  fromSensitivity request =
+    let box = openViewBox request
+        origin = sensitivityWanted (Sensitivity.Tuple2.Tuple2 box.minX box.minY)
+        size = sensitivityWanted (Sensitivity.Tuple2.Tuple2 box.width box.height)
+    in case (origin, size) of
+      (Just Nothing, Just Nothing) -> Just Nothing
+      (Just (Just (x, y)), Just (Just (width, height))) ->
+        Just (Just ViewBox { minX = x, minY = y, width = width, height = height })
+      _ -> Nothing
 
-data ContainerConstriction = ContainerConstriction
-    { kind :: KindConstriction
-    , common :: CommonConstriction
-    , children :: ListConstriction NodeConstriction
-    }
+-- A function that takes a request for a list and returns the
+-- `ListConstriction` that it holds. The unravels of functions that take a
+-- callback, such as `map`, take a `ListConstriction` and no
+-- `Sensitivity (List a)`, and the engine converts no request at such a call.
+-- An unravel of this library therefore returns a `ListConstriction` for a
+-- list argument.
+listRequest :: Sensitivity (List a) -> ListConstriction (Sensitivity a)
+listRequest (Sensitivity.List request) = request
 
-instance Constriction ContainerConstriction Container
-
-data NodeConstriction
-    = AnyNode
-    | ShapeNodeRequest CommonConstriction ShapeConstriction
-    | ContainerNodeRequest ContainerConstriction
-
-instance Constriction NodeConstriction Node where
-  fits request actual = case request of
-    AnyNode -> True
-    ShapeNodeRequest common geometry -> case actual of
-      ShapeNode c g -> fits common c && fits geometry g
-      _ -> False
-    ContainerNodeRequest r -> case actual of
-      ContainerNode c -> fits r c
-      _ -> False
-
-anyContainer :: ContainerConstriction
-anyContainer = ContainerConstriction { kind = AnyKind, common = anyCommon, children = AnyRemainder }
-
--- Positions are revision-local. An out-of-range request fails validation;
--- negative indices are rejected before building a constriction.
-nodeAt :: List Int -> NodeConstriction -> Maybe ContainerConstriction
+-- A function that takes the path of child indices from the root container to
+-- a node and a request for that node, and returns the request for the root
+-- container, or `Nothing` for an empty path or a negative index. An index past
+-- the last child gives a request that the container does not fit.
+nodeAt :: List Int -> Sensitivity Node -> Maybe (Sensitivity Container)
 nodeAt path request = case path of
   [] -> Nothing
   index : rest ->
     if index < 0 then Nothing else
       case rest of
-        [] -> Just anyContainer { children = slot index request }
+        [] -> Just anyContainer { children = Sensitivity.List (slot index request) }
         _ -> case nodeAt rest request of
           Nothing -> Nothing
-          Just child -> Just anyContainer { children = slot index (ContainerNodeRequest child) }
+          Just child -> Just anyContainer { children = Sensitivity.List (slot index (Sensitivity.Types.Node.ContainerNode child)) }
 
-slot :: Int -> NodeConstriction -> ListConstriction NodeConstriction
+-- A function that takes the index of a child and a request for it, and
+-- returns the request for the list of children that leaves the others open.
+slot :: Int -> Sensitivity Node -> ListConstriction (Sensitivity Node)
 slot index request =
   if index <= 0 then Prepend request AnyRemainder
-  else Prepend AnyNode (slot (index - 1) request)
+  else Prepend anything (slot (index - 1) request)

@@ -238,6 +238,7 @@ mod tests {
             let extension = EntryExtension {
                 imports: vec![(vec!["Scene".into()], "SceneExport".into())],
                 suffix: "\nlegacyScene :: String\nlegacyScene = SceneExport.scene_json program\ntypedScene :: SceneExport.Json\ntypedScene = SceneExport.scene_value program\ncontrols :: SceneExport.Json\ncontrols = SceneExport.JsonString \"é\\t\\n\\u{1}\\\"\\\\\"\n".into(),
+                generated: Vec::new(),
             };
             let snapshot = ProjectSnapshot::load(
                 &app.join("tests/fixtures").join(fixture),

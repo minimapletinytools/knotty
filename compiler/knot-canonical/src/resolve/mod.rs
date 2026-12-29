@@ -57,6 +57,10 @@ pub fn unresolved_to_ref(
             module,
             name: name.to_string(),
         },
+        UnresolvedKind::NoDerivedInstance { reason } => CanonErrorKind::NoDerivedInstance {
+            name: name.to_string(),
+            reason,
+        },
     };
     errors.push(CanonError::new(error_kind, span));
     Ref::Unresolved(name.to_string())

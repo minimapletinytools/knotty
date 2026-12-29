@@ -16,6 +16,9 @@ pub struct LinkedProgram {
     hosts: HostDeclarations,
     modules: BTreeSet<Vec<String>>,
     revisions: BTreeMap<Vec<String>, ModuleRevisionId>,
+    /// The units of the derived data family of each module that `extend`
+    /// linked, for the lowering of a later program that demands one.
+    units: lower::LinkedUnits,
     overlays: Vec<Arc<()>>,
 }
 impl LinkedProgram {
@@ -34,6 +37,7 @@ impl LinkedProgram {
             hosts: hosts.clone(),
             modules,
             revisions: BTreeMap::new(),
+            units: lower::LinkedUnits::new(),
             overlays: vec![],
         })
     }
@@ -49,16 +53,19 @@ impl LinkedProgram {
             }
             revisions.insert(module.canonical.name.clone(), module.revision);
         }
+        let units = with_units(&self.units, modules);
         Ok(Self {
             program: Arc::new(append(
                 self.program.as_ref().clone(),
                 modules,
                 &self.hosts,
                 self.program.expressions.len(),
+                &units,
             )?),
             hosts: self.hosts.clone(),
             modules: linked_modules,
             revisions,
+            units,
             overlays: self.overlays.clone(),
         })
     }
@@ -135,13 +142,30 @@ pub fn link_borrowed(
     modules: &[&TypedProgram],
     hosts: &HostDeclarations,
 ) -> Result<Program, String> {
-    append(libraries, modules, hosts, 0)
+    let units = with_units(&lower::LinkedUnits::new(), modules);
+    append(libraries, modules, hosts, 0, &units)
 }
+
+/// A function that gives `linked` with the units of each of `modules` that
+/// has any.
+fn with_units(linked: &lower::LinkedUnits, modules: &[&TypedProgram]) -> lower::LinkedUnits {
+    let mut linked = linked.clone();
+    for module in modules {
+        if let Some(units) = &module.units {
+            linked.insert(module.canonical.name.clone(), units.clone());
+        }
+    }
+    linked
+}
+
+/// `linked` holds the units of the derived data family of `modules` and of
+/// the user modules in `libraries` (`lower::lower_linked`).
 fn append(
     mut libraries: Program,
     modules: &[&TypedProgram],
     hosts: &HostDeclarations,
     checked_prefix: usize,
+    linked: &lower::LinkedUnits,
 ) -> Result<Program, String> {
     let mut names = BTreeSet::new();
     for module in modules {
@@ -169,7 +193,10 @@ fn append(
         for decl in &module.canonical.decls {
             let values = match &decl.node {
                 CDecl::Primitive(n, _) => vec![n],
-                CDecl::TypeDecl(_, _, ctors, _, _) => ctors.iter().map(|(n, _)| n).collect(),
+                node if node.constructors().is_some() => {
+                    let constructors = node.constructors().unwrap();
+                    constructors.variants.iter().map(|(n, _)| n).collect()
+                }
                 _ => vec![],
             };
             for name in values {
@@ -186,7 +213,7 @@ fn append(
         }
     }
     for module in modules {
-        lower::lower_into(&mut libraries, std::slice::from_ref(*module));
+        lower::lower_linked(&mut libraries, std::slice::from_ref(*module), linked);
     }
     for index in checked_prefix..libraries.expressions.len() {
         let expr = &libraries.expressions[index];

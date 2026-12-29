@@ -26,9 +26,15 @@ pub fn parse(source: &str) -> Result<ast::decl::Module, ParseError> {
 }
 
 /// Like `parse`, for a library module (the prelude): it may also declare
-/// classes, primitives, and opaque types.
+/// classes, primitives, opaque types, data families and data instances.
 pub fn parse_library(source: &str) -> Result<ast::decl::Module, ParseError> {
     parse_with(source, validate::validate_library_module)
+}
+
+/// Like `parse`, for a module that the compiler generates: it may also
+/// declare data families and data instances, which a user module can't.
+pub fn parse_generated(source: &str) -> Result<ast::decl::Module, ParseError> {
+    parse_with(source, validate::validate_generated_module)
 }
 
 fn parse_with(

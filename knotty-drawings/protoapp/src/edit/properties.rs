@@ -1,6 +1,9 @@
 //! Scene schema -> typed requests. User text is encoded as values, never code.
 use super::*;
 
+/// The constructor of a request for a container, before its argument.
+const CONTAINER: &str = "Sensitivity.Types.Node.ContainerNode ";
+
 pub(super) fn supported(kind: &str, field: &str) -> bool {
     let geometry: &[&str] = match kind {
         "rect" => &["x", "y", "width", "height", "rx", "ry"],
@@ -67,17 +70,26 @@ pub(super) fn request_in_frame(
     values: &std::collections::BTreeMap<String, FieldValue>,
     frames: &[Value],
 ) -> Result<Request, String> {
+    if key.is_empty() && !matches!(kind, "svg" | "group") {
+        return Err("The drawing root must be a container.".into());
+    }
+    in_frames(key, node_request(kind, values)?, frames)
+}
+
+/// The request for a node of `kind` with the values `values`. Its type is
+/// `Sensitivity Types.Node`.
+pub(super) fn node_request(
+    kind: &str,
+    values: &std::collections::BTreeMap<String, FieldValue>,
+) -> Result<String, String> {
     if values.is_empty() || values.keys().any(|field| !supported(kind, field)) {
         return Err("This shape has no such editable property.".into());
-    }
-    if key.len() > 32 || key.iter().any(|&n| n > 1000) {
-        return Err("Scene key exceeds bounded edit traversal.".into());
     }
     let mut common = vec![];
     let mut geometry = vec![];
     let mut nested = std::collections::BTreeMap::<&str, Vec<String>>::new();
     for (field, value) in values {
-        let assignment = |name: &str| format!("{name} = Just ({})", value.source());
+        let assignment = |name: &str| format!("{name} = exactly ({})", value.source());
         if ["id", "opacity", "visible", "transform"].contains(&field.as_str()) {
             common.push(assignment(field));
         } else if let Some((group, name)) = field.split_once('.') {
@@ -97,11 +109,11 @@ pub(super) fn request_in_frame(
     }
     let common = updated("Common", &common);
     let mut container = format!("Constrictions.anyContainer {{ common = ({common}) }}");
-    let mut node = if matches!(kind, "svg" | "group") {
+    Ok(if matches!(kind, "svg" | "group") {
         if !geometry.is_empty() {
-            container = format!("Constrictions.anyContainer {{ common = ({common}), kind = Constrictions.ViewportKind ({}) }}", updated("Viewport", &geometry));
+            container = format!("Constrictions.anyContainer {{ common = ({common}), kind = Sensitivity.Types.ContainerKind.ViewportContainer ({}) }}", updated("Viewport", &geometry));
         }
-        format!("Constrictions.ContainerNodeRequest ({container})")
+        format!("{CONTAINER}({container})")
     } else {
         let shape = match kind {
             "rect" => "Rect",
@@ -114,57 +126,72 @@ pub(super) fn request_in_frame(
             _ => unreachable!(),
         };
         let geometry = if geometry.is_empty() {
-            "Constrictions.AnyShape".into()
+            "Sensitivity.Types.Shape.Any".into()
         } else {
-            format!("Constrictions.Request{shape} ({})", updated(shape, &geometry))
+            format!("Sensitivity.Types.Shape.{shape}Shape ({})", updated(shape, &geometry))
         };
-        format!("Constrictions.ShapeNodeRequest ({common}) ({geometry})")
-    };
-    if key.is_empty() && !matches!(kind, "svg" | "group") {
-        return Err("The drawing root must be a container.".into());
+        format!("Sensitivity.Types.Node.ShapeNode ({common}) ({geometry})")
+    })
+}
+
+/// The request for the drawing whose node at `key` is asked for `node`.
+/// `frames` has the containers on the way to it, whose transforms and
+/// viewports the request keeps as they are.
+pub(super) fn in_frames(
+    key: &[usize],
+    mut node: String,
+    frames: &[Value],
+) -> Result<Request, String> {
+    if key.len() > 32 || key.iter().any(|&n| n > 1000) {
+        return Err("Scene key exceeds bounded edit traversal.".into());
     }
     for (depth, index) in key.iter().enumerate().rev() {
         let mut children = format!("Prepend ({node}) AnyRemainder");
         for _ in 0..*index {
-            children = format!("Prepend Constrictions.AnyNode ({children})");
+            children = format!("Prepend Sensitivity.Types.Node.Any ({children})");
         }
-        let mut frame_fields = vec![format!("children = {children}")];
+        let mut frame_fields = vec![format!("children = Sensitivity.List ({children})")];
         if let Some(frame) = frames.get(depth) {
             let transform = decode_field("transform", &frame["props"]["transform"])?;
             frame_fields.push(format!(
                 "common = ({})",
                 updated(
                     "Common",
-                    &[format!("transform = Just ({})", transform.source())]
+                    &[format!("transform = exactly ({})", transform.source())]
                 )
             ));
             if frame["kind"] == "svg" {
                 let mut viewport = vec![];
                 for field in ["width", "height", "viewBox"] {
                     viewport.push(format!(
-                        "{field} = Just ({})",
+                        "{field} = exactly ({})",
                         decode_field(field, &frame["props"][field])?.source()
                     ));
                 }
                 frame_fields.push(format!(
-                    "kind = Constrictions.ViewportKind ({})",
+                    "kind = Sensitivity.Types.ContainerKind.ViewportContainer ({})",
                     updated("Viewport", &viewport)
                 ));
             }
         }
-        container = format!(
+        let container = format!(
             "Constrictions.anyContainer {{ {} }}",
             frame_fields.join(", ")
         );
-        node = format!("Constrictions.ContainerNodeRequest ({container})");
+        node = format!("{CONTAINER}({container})");
     }
+    // The drawing is a `Container`, and `node` wraps one.
+    let expression = node
+        .strip_prefix(CONTAINER)
+        .ok_or("The drawing root must be a container.")?
+        .to_string();
     Ok(Request {
-        expression: container,
-        type_name: "Constrictions.ContainerConstriction".into(),
+        expression,
+        type_name: "Sensitivity Types.Container".into(),
     })
 }
 
-fn updated(default: &str, fields: &[String]) -> String {
+pub(super) fn updated(default: &str, fields: &[String]) -> String {
     if fields.is_empty() {
         format!("Constrictions.any{default}")
     } else {

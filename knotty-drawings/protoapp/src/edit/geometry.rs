@@ -72,6 +72,12 @@ pub(super) fn build_request(
     Ok((request, argument))
 }
 
+/// The offset `{"dx": …, "dy": …}` of a group's move.
+pub(super) fn group_offset(value: &Value) -> Result<(f64, f64), String> {
+    let part = |name: &str| value[name].as_f64().filter(|n| n.is_finite());
+    part("dx").zip(part("dy")).ok_or_else(|| "A group's move needs dx and dy.".into())
+}
+
 // Keep every ancestor that contributes to getScreenCTM fixed as well. The
 // displayed scene may wrap a group-valued source in a synthetic SVG root.
 pub(super) fn frames(render: &crate::drawing::Render, key: &[usize]) -> Result<Vec<Value>, String> {
@@ -96,6 +102,8 @@ pub struct GeometryTask {
     transform: Value,
     frames: Vec<Value>,
     pub(crate) prepare_path: bool,
+    /// The selection and the scene it is in, if it is a group.
+    group: Option<(group_move::Group, std::sync::Arc<Value>)>,
 }
 impl GeometryTask {
     #[cfg(not(target_os = "wasi"))]
@@ -106,7 +114,7 @@ impl GeometryTask {
     #[cfg(any(test, target_os = "wasi"))]
     pub fn evaluate(
         &self,
-        engine: &SourceEditor,
+        engine: &mut SourceEditor,
         cancellation: std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) -> Value {
         match engine.context(&self.snapshot) {
@@ -116,13 +124,16 @@ impl GeometryTask {
     }
     pub fn evaluate_in(
         &self,
-        engine: &SourceEditor,
+        engine: &mut SourceEditor,
         context: knot_workbench::traversal::PreparedContext,
         cancellation: std::sync::Arc<std::sync::atomic::AtomicBool>,
         publish: impl FnOnce(knot_workbench::traversal::PreparedContext),
     ) -> Value {
         use std::sync::atomic::Ordering;
         let started = std::time::Instant::now();
+        if let Some((group, scene)) = &self.group {
+            return self.evaluate_group(engine, &context, cancellation, group, scene);
+        }
         let mut capabilities = Map::new();
         let mut evaluated: Vec<(&Value, Value)> = vec![];
         let context = if self.prepare_path {
@@ -196,6 +207,53 @@ impl GeometryTask {
         json!({"ok":true,"snapshot":self.check.snapshot,"key":self.check.key,"capabilities":capabilities,
             "timings":{"compute_ms":started.elapsed().as_secs_f64()*1000.0,"probes":evaluated.len(),"path_ready_ms":path_ready_ms}})
     }
+    fn evaluate_group(
+        &self,
+        engine: &mut SourceEditor,
+        context: &knot_workbench::traversal::PreparedContext,
+        cancellation: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        group: &group_move::Group,
+        scene: &Value,
+    ) -> Value {
+        use std::sync::atomic::Ordering;
+        let started = std::time::Instant::now();
+        let mut probes = BTreeMap::new();
+        for (name, value) in &self.check.probes {
+            match group_offset(value) {
+                Ok(offset) => probes.insert(name.clone(), offset),
+                Err(reason) => return self.error(&reason),
+            };
+        }
+        let (route, answers) = group_move::plan(group, scene, &self.check.key, &probes, |route, request| {
+            if cancellation.load(Ordering::Relaxed) {
+                return Err("Cancelled.".into());
+            }
+            let mut limits = EditLimits::default();
+            limits.runtime.cancellation = cancellation.clone();
+            engine.set_lashing(route.lashing());
+            let edit = engine.prepare_in(&self.snapshot, context, "program", &request, &self.roots, limits);
+            engine.set_lashing(Default::default());
+            edit.map_err(edit_error)
+        });
+        if cancellation.load(Ordering::Relaxed) {
+            return self.cancelled();
+        }
+        if !self.snapshot.matches_disk() {
+            return self.error("Drawing changed; reload before editing.");
+        }
+        let capabilities: Map<String, Value> = answers
+            .into_iter()
+            .map(|(name, answer)| {
+                let answer = match answer {
+                    Ok(()) => json!({"editable":true}),
+                    Err(reason) => json!({"editable":false,"reason":reason}),
+                };
+                (name, answer)
+            })
+            .collect();
+        json!({"ok":true,"snapshot":self.check.snapshot,"key":self.check.key,"route":route,"capabilities":capabilities,
+            "timings":{"compute_ms":started.elapsed().as_secs_f64()*1000.0,"probes":probes.len()}})
+    }
     pub fn cancelled(&self) -> Value {
         json!({"ok":false,"cancelled":true,"snapshot":self.check.snapshot,"key":self.check.key})
     }
@@ -218,13 +276,14 @@ impl Editor {
         let render = drawing.check_snapshot(&check.snapshot)?;
         let node = crate::find_node(&render.scene, &check.key).ok_or("Unknown scene element.")?;
         let kind = node["kind"].as_str().unwrap_or("");
-        fields(kind).ok_or("This selection has no canvas geometry editor.")?;
-        if check.probes.len() != 4
-            || ["moveX", "moveY", "sizeX", "sizeY"]
-                .iter()
-                .any(|k| !check.probes.contains_key(*k))
-        {
-            return Err("Expected four bounded geometry checks.".into());
+        let names: &[&str] = if kind == "group" {
+            &["moveX", "moveY"]
+        } else {
+            fields(kind).ok_or("This selection has no canvas geometry editor.")?;
+            &["moveX", "moveY", "sizeX", "sizeY"]
+        };
+        if check.probes.len() != names.len() || names.iter().any(|k| !check.probes.contains_key(*k)) {
+            return Err(format!("Expected the geometry checks {}.", names.join(", ")));
         }
         let key = render.source_key(&check.key)?;
         let frames = frames(render, &key)?;
@@ -236,9 +295,13 @@ impl Editor {
             snapshot: render.snapshot.clone(),
             roots: drawing.roots().to_vec(),
             check,
-            key,
+            key: key.clone(),
             kind: kind.to_owned(),
             transform: node["props"]["transform"].clone(),
+            group: (kind == "group").then(|| {
+                let group = group_move::Group { key, node: node.clone(), frames: frames.clone() };
+                (group, render.scene.clone())
+            }),
             frames,
         })
     }
@@ -250,7 +313,7 @@ impl Editor {
                 if self.engine.is_none() {
                     self.engine = Some(crate::edit::new_engine().unwrap());
                 }
-                task.evaluate(self.engine.as_ref().unwrap(), Default::default())
+                task.evaluate(self.engine.as_mut().unwrap(), Default::default())
             }
             Err(reason) => json!({"ok":false,"reason":reason}),
         }

@@ -59,7 +59,7 @@ impl GeometryWorker {
                 let result = if job.cancel.load(Ordering::Relaxed) {
                     job.task.cancelled()
                 } else {
-                    let engine = engine.as_ref().unwrap();
+                    let engine = engine.as_mut().unwrap();
                     if context
                         .as_ref()
                         .is_none_or(|c| c.snapshot() != job.task.snapshot.id())

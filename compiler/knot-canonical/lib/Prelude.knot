@@ -30,8 +30,14 @@ data Unit
 data IO a
 -- `[]` and `x : xs` are built into the syntax.
 data List a
-data Sensitivity a
 data UnravelInput a
+
+-- The default request type (unravel-design.md §5): `Sensitivity t` is a request
+-- for a value of type `t`. The instances for the types above follow the
+-- `Constriction` class below. The compiler generates the instance of every
+-- data type, and a program names each constructor of an instance under the
+-- qualifier `Sensitivity`: `Sensitivity.Int`, `Sensitivity.Prelude.Maybe.Just`.
+data family Sensitivity a
 
 
 -- Fixities -------------------------------------------------------------------
@@ -159,26 +165,244 @@ until p f x = if p x then x else until p f (f x)
 -- Interfaces -----------------------------------------------------------------
 
 -- A relation between an author-chosen constriction and a value type.
+--
+-- `fits constriction value` returns `True` if `value` meets `constriction`.
+--
+-- `materialize constriction current` returns a value that fits
+-- `constriction`, or `Nothing` where the instance builds none. A caller
+-- passes `Just` of the value at the place that it writes to, and `Nothing`
+-- where that place has no value: a new element of a list, or a field of a
+-- constructor that the current value was not built with.
+--
+-- | `current` | Result |
+-- | --- | --- |
+-- | `Just value`, and `value` fits | `Just value` |
+-- | `Just value`, and `value` does not fit | `value` changed only where the constriction requires a change |
+-- | `Nothing` | a value built from the constriction, and from `default` where the instance uses it |
+--
+-- The default `materialize` builds no value: it returns `current` where the
+-- current value fits, and `Nothing` otherwise. An instance that defines
+-- `fits` alone therefore checks values and changes none. The compiler writes
+-- both methods for an instance between two records that defines neither
+-- (language-spec-notes.md §10.7).
 class Constriction s t where
   fits :: s -> t -> Bool
-  materialize :: s -> Maybe t
-  materialize _ = Nothing
+  materialize :: s -> Maybe t -> Maybe t
+  materialize constriction current = fittingOr constriction current Nothing
+
+-- A function that takes a constriction, the current value, and a value built
+-- from the constriction alone. It returns `current` where the current value
+-- fits the constriction, and `built` otherwise. An instance whose
+-- `materialize` changes the whole value or none of it calls `fittingOr` with
+-- the value that it builds.
+fittingOr :: Constriction s t => s -> Maybe t -> Maybe t -> Maybe t
+fittingOr constriction current built = case current of
+  Nothing -> built
+  Just value -> if fits constriction value then current else built
 
 instance Eq t => Constriction t t where
   fits expected actual = expected == actual
-  materialize expected = Just expected
+  materialize expected _ = Just expected
 
 instance Eq t => Constriction (Maybe t) t where
   fits constriction actual = case constriction of
     Nothing -> True
     Just expected -> expected == actual
-  materialize request = request
+  materialize request current = case request of
+    Nothing -> current
+    Just _ -> request
 
 instance Eq t => Constriction (List t) t where
   fits alternatives actual = any (\expected -> expected == actual) alternatives
-  materialize alternatives = case alternatives of
+  materialize alternatives current = fittingOr alternatives current (case alternatives of
     [] -> Nothing
-    first : _ -> Just first
+    first : _ -> Just first)
+
+-- The requests for the built-in types. Each wraps the request type that the
+-- type already has: an exact value or none, a list request, one request for
+-- each element of a tuple. The request for a tuple has `Any` as well, which
+-- every tuple fits, as the request that the compiler generates for a data
+-- type has. The constructors of a tuple's request have the tuple's size in
+-- their names: `Sensitivity.Tuple2.Tuple2` and `Sensitivity.Tuple2.Any`.
+data instance Sensitivity Int = Int (Maybe Int)
+data instance Sensitivity Integer = Integer (Maybe Integer)
+data instance Sensitivity Float = Float (Maybe Float)
+data instance Sensitivity String = String (Maybe String)
+data instance Sensitivity () = Unit (Maybe ())
+data instance Sensitivity (List a) = List (ListConstriction (Sensitivity a))
+data instance Sensitivity (a, b) = Tuple2 (Sensitivity a) (Sensitivity b) | Any
+data instance Sensitivity (a, b, c) = Tuple3 (Sensitivity a) (Sensitivity b) (Sensitivity c) | Any
+
+-- A class of the types that have a `Sensitivity` instance. Its two methods
+-- build requests: `anything` is the request that every value fits, and
+-- `exactly value` returns the request that `value` alone fits. Code that
+-- knows the type of a request can write the constructors of the request.
+-- Code for every type `a` states `Sensitive a` and calls these methods.
+--
+-- The Prelude declares the instances for the types above. The compiler
+-- generates the instance of each data type that has a `Sensitivity`
+-- instance: `anything` is the constructor `Any`, and `exactly` returns the
+-- request for the constructor of the value, which holds `exactly` of each
+-- field. A program declares no instance of this class.
+class Sensitive a where
+  anything :: Sensitivity a
+  exactly :: a -> Sensitivity a
+
+instance Sensitive Int where
+  anything = Sensitivity.Int Nothing
+  exactly value = Sensitivity.Int (Just value)
+
+instance Sensitive Integer where
+  anything = Sensitivity.Integer Nothing
+  exactly value = Sensitivity.Integer (Just value)
+
+instance Sensitive Float where
+  anything = Sensitivity.Float Nothing
+  exactly value = Sensitivity.Float (Just value)
+
+instance Sensitive String where
+  anything = Sensitivity.String Nothing
+  exactly value = Sensitivity.String (Just value)
+
+instance Sensitive () where
+  anything = Sensitivity.Unit Nothing
+  exactly value = Sensitivity.Unit (Just value)
+
+instance Sensitive a => Sensitive (List a) where
+  anything = Sensitivity.List AnyRemainder
+  exactly values = Sensitivity.List (sensitivityOfEach values)
+
+-- The request for exactly the list `values`: the request `exactly` of each
+-- element, and no element after them.
+sensitivityOfEach :: Sensitive a => List a -> ListConstriction (Sensitivity a)
+sensitivityOfEach values = case values of
+  [] -> ExactEnd
+  x : xs -> Prepend (exactly x) (sensitivityOfEach xs)
+
+instance (Sensitive a, Sensitive b) => Sensitive (a, b) where
+  anything = Sensitivity.Tuple2.Any
+  exactly (x, y) = Sensitivity.Tuple2.Tuple2 (exactly x) (exactly y)
+
+instance (Sensitive a, Sensitive b, Sensitive c) => Sensitive (a, b, c) where
+  anything = Sensitivity.Tuple3.Any
+  exactly (x, y, z) = Sensitivity.Tuple3.Tuple3 (exactly x) (exactly y) (exactly z)
+
+-- `materialize` of a `Sensitivity` request keeps each part of the current
+-- value that the request leaves open, and fills an open part that has no
+-- current value from `default`:
+--
+-- | Request | `current` | Result |
+-- | --- | --- | --- |
+-- | a scalar request that holds a value | any | `Just` of that value |
+-- | a scalar request that holds none | `Just value` | `Just value` |
+-- | a scalar request that holds none | `Nothing` | `Just default` |
+-- | `Any` of a tuple | `Just value` | `Just value` |
+-- | `Any` of a tuple | `Nothing` | the tuple of `materialize anything Nothing` for each element |
+-- | a request for each element of a tuple | `Just` of a tuple | the tuple of `materialize` of each request with `Just` of the element |
+-- | a request for each element of a tuple | `Nothing` | the tuple of `materialize` of each request with `Nothing` |
+-- | a list request | any | `materialize` of the `ListConstriction` that the request holds |
+--
+-- The request `Any` of a tuple holds no request for an element. The
+-- `Constriction` instance of a tuple takes `Sensitive` of each element in its
+-- context, and calls `anything` for the request of an element.
+-- `materialize` returns `Nothing` where it returns `Nothing` for a part.
+-- `materialize request Nothing` returns the same value for the request for
+-- exactly the default and for the request that every value fits. Code that
+-- needs the value a request names matches the request's constructor, or
+-- reads it with `sensitivityWanted`.
+
+-- A function that takes the value that a scalar request holds and the
+-- current value, and returns the first of these that exists: the value that
+-- the request holds, the current value, the default of the type.
+materializeScalar :: Default a => Maybe a -> Maybe a -> Maybe a
+materializeScalar wanted current = case wanted of
+  Just _ -> wanted
+  Nothing -> case current of
+    Just _ -> current
+    Nothing -> Just default
+
+instance Constriction (Sensitivity Int) Int where
+  fits request actual = case request of
+    Sensitivity.Int inner -> fits inner actual
+  materialize request current = case request of
+    Sensitivity.Int inner -> materializeScalar inner current
+
+instance Constriction (Sensitivity Integer) Integer where
+  fits request actual = case request of
+    Sensitivity.Integer inner -> fits inner actual
+  materialize request current = case request of
+    Sensitivity.Integer inner -> materializeScalar inner current
+
+instance Constriction (Sensitivity Float) Float where
+  fits request actual = case request of
+    Sensitivity.Float inner -> fits inner actual
+  materialize request current = case request of
+    Sensitivity.Float inner -> materializeScalar inner current
+
+instance Constriction (Sensitivity String) String where
+  fits request actual = case request of
+    Sensitivity.String inner -> fits inner actual
+  materialize request current = case request of
+    Sensitivity.String inner -> materializeScalar inner current
+
+instance Constriction (Sensitivity ()) () where
+  fits request actual = case request of
+    Sensitivity.Unit inner -> fits inner actual
+  materialize request current = case request of
+    Sensitivity.Unit inner -> materializeScalar inner current
+
+instance Constriction (Sensitivity a) a => Constriction (Sensitivity (List a)) (List a) where
+  fits request actual = case request of
+    Sensitivity.List inner -> fits inner actual
+  materialize request current = case request of
+    Sensitivity.List inner -> materialize inner current
+
+instance (Constriction (Sensitivity a) a, Constriction (Sensitivity b) b, Sensitive a, Sensitive b) => Constriction (Sensitivity (a, b)) (a, b) where
+  fits request actual = case request of
+    Sensitivity.Tuple2.Any -> True
+    Sensitivity.Tuple2.Tuple2 ra rb -> case actual of
+      (a, b) -> fits ra a && fits rb b
+  materialize request current = case request of
+    Sensitivity.Tuple2.Any -> case current of
+      Just _ -> current
+      Nothing -> do
+        x <- materialize anything Nothing
+        y <- materialize anything Nothing
+        pure (x, y)
+    Sensitivity.Tuple2.Tuple2 ra rb -> case current of
+      Just (a, b) -> do
+        x <- materialize ra (Just a)
+        y <- materialize rb (Just b)
+        pure (x, y)
+      Nothing -> do
+        x <- materialize ra Nothing
+        y <- materialize rb Nothing
+        pure (x, y)
+
+instance (Constriction (Sensitivity a) a, Constriction (Sensitivity b) b, Constriction (Sensitivity c) c, Sensitive a, Sensitive b, Sensitive c) => Constriction (Sensitivity (a, b, c)) (a, b, c) where
+  fits request actual = case request of
+    Sensitivity.Tuple3.Any -> True
+    Sensitivity.Tuple3.Tuple3 ra rb rc -> case actual of
+      (a, b, c) -> fits ra a && fits rb b && fits rc c
+  materialize request current = case request of
+    Sensitivity.Tuple3.Any -> case current of
+      Just _ -> current
+      Nothing -> do
+        x <- materialize anything Nothing
+        y <- materialize anything Nothing
+        z <- materialize anything Nothing
+        pure (x, y, z)
+    Sensitivity.Tuple3.Tuple3 ra rb rc -> case current of
+      Just (a, b, c) -> do
+        x <- materialize ra (Just a)
+        y <- materialize rb (Just b)
+        z <- materialize rc (Just c)
+        pure (x, y, z)
+      Nothing -> do
+        x <- materialize ra Nothing
+        y <- materialize rb Nothing
+        z <- materialize rc Nothing
+        pure (x, y, z)
 
 -- A starting value for making one from nothing. A reverse edit that has to
 -- create a value, with no current one to adjust, refines this. Tuples, records
@@ -186,22 +410,26 @@ instance Eq t => Constriction (List t) t where
 class Default a where
   default :: a
 
--- Optional demand for any input, even when its constriction has no wildcard.
--- This is an explicit wrapper, not an implicit conversion.
-data FieldConstriction s = NoRequest | RequestField s
+-- A request type that adds "no request" to the request type `s`. An unravel
+-- returns it for an input that it may leave open, where `s` has no request that
+-- every value fits.
+--
+-- | Request | Values that fit |
+-- | --- | --- |
+-- | `NoRequest` | every value |
+-- | `JustRequest request` | the values that fit `request` |
+--
+-- An unravel wraps its requests itself: the engine converts no request to this
+-- type.
+data MaybeRequest s = NoRequest | JustRequest s
 
-instance Constriction s a => Constriction (FieldConstriction s) a where
+instance Constriction s a => Constriction (MaybeRequest s) a where
   fits request actual = case request of
     NoRequest -> True
-    RequestField constriction -> fits constriction actual
-  materialize request = case request of
-    NoRequest -> Nothing
-    RequestField constriction -> materialize constriction
-
-fitsFieldConstriction :: Constriction s a => FieldConstriction s -> a -> Bool
-fitsFieldConstriction request actual = case request of
-  NoRequest -> True
-  RequestField constriction -> fits constriction actual
+    JustRequest constriction -> fits constriction actual
+  materialize request current = case request of
+    NoRequest -> current
+    JustRequest constriction -> materialize constriction current
 
 -- Shared reverse-edit protocol. A wildcard tail never forces the remaining list.
 data ListConstriction s
@@ -219,13 +447,49 @@ instance Constriction s t => Constriction (ListConstriction s) (List t) where
     Prepend head tail -> case actual of
       [] -> False
       x : xs -> fits head x && fits tail xs
-  materialize constriction = case constriction of
-    AnyRemainder -> Just []
-    ExactEnd -> Just []
-    Prepend head tail -> do
-      x <- materialize head
-      xs <- materialize tail
-      pure (x : xs)
+  -- Pass each element that the current list has to the constriction of its
+  -- place, and `Nothing` for each element past the end of the current list.
+  materialize constriction current = materializeList
+    (\head x -> materialize head (Just x))
+    (\head -> materialize head Nothing)
+    constriction
+    (case current of
+      Just values -> values
+      Nothing -> [])
+
+-- A function that builds the list that fits `request` from the list
+-- `current`. `kept` takes the request for an element that `current` has and
+-- the element, and `added` takes the request for an element past the end of
+-- `current`. Each returns the element of the new list, and the function
+-- returns `Nothing` where one of them returns `Nothing`.
+--
+-- The source editor calls the function with an `added` that starts from the
+-- `default` of the element type (`Walker::growth_policy` in
+-- `knot-workbench/src/traversal/growth.rs`).
+materializeList :: (s -> t -> Maybe t) -> (s -> Maybe t) -> ListConstriction s -> List t -> Maybe (List t)
+materializeList kept added request current = case request of
+  AnyRemainder -> Just current
+  ExactEnd -> Just []
+  Prepend head tail -> case current of
+    x : xs -> do
+      y <- kept head x
+      ys <- materializeList kept added tail xs
+      pure (y : ys)
+    [] -> do
+      y <- added head
+      ys <- materializeList kept added tail []
+      pure (y : ys)
+
+-- A function that returns the first of these values that exists: the value
+-- `kept request initial` where it fits `request`, and `materialize request
+-- Nothing`. The source editor calls it with the `default` of the element type
+-- for each new element of a list.
+materializeFrom :: Constriction s t => (s -> t -> Maybe t) -> t -> s -> Maybe t
+materializeFrom kept initial request =
+  let fresh = materialize request Nothing
+  in case kept request initial of
+    Just value -> if fits request value then Just value else fresh
+    Nothing -> fresh
 
 class Eq a where
   (==) :: a -> a -> Bool
@@ -1352,58 +1616,109 @@ unravelledToMaybe answer = case answer of
 🧶id :: Constriction s a => a -> s -> Unravelled s
 🧶id _ request = Unravel request
 
-🧶fst :: (Constriction s a, Eq b) => (a, b) -> s -> Unravelled (s, Maybe b)
-🧶fst _ request = Unravel (request, Nothing)
+-- `fst`, `snd` and `const` return one of their two values and never read the
+-- other. Each unravel returns the request as the request for the value that
+-- the function returns, and the request that every value fits for the other.
+🧶fst :: (Constriction s a, Sensitive b) => (a, b) -> s -> Unravelled (s, Sensitivity b)
+🧶fst _ request = Unravel (request, anything)
 
-🧶snd :: (Eq a, Constriction s b) => (a, b) -> s -> Unravelled (Maybe a, s)
-🧶snd _ request = Unravel (Nothing, request)
+🧶snd :: (Sensitive a, Constriction s b) => (a, b) -> s -> Unravelled (Sensitivity a, s)
+🧶snd _ request = Unravel (anything, request)
 
-🧶const :: (Constriction s a, Eq b) => (a, b) -> s -> Unravelled (s, Maybe b)
-🧶const _ request = Unravel (request, Nothing)
+🧶const :: (Constriction s a, Sensitive b) => (a, b) -> s -> Unravelled (s, Sensitivity b)
+🧶const _ request = Unravel (request, anything)
 
-unravelUnary :: (Eq a, Eq b) => (a -> b) -> (b -> Maybe a) -> a -> Maybe b -> Unravelled (Maybe a)
-unravelUnary forward inverse input request = case request of
-  Nothing -> Unravel Nothing
-  Just target ->
-    if forward input == target then Unravel (Just input)
-    else do
-      candidate <- orSnag (inverse target)
-      if forward candidate == target then Unravel (Just candidate) else Snag
+-- The unravel of a function of scalars (arithmetic, a numeric conversion,
+-- `<>` at `String`, `not`) takes the `Sensitivity` request of its output and
+-- returns the `Sensitivity` request of each input. A caller that holds a
+-- `Maybe` request sends it through the conversions of requests, below.
+--
+-- An unravel for one type matches the constructor of the request, and builds
+-- its answer with the same constructor: `Sensitivity.Float wanted`.
+-- `Sensitivity a` has no constructor while `a` is a type variable, so an
+-- unravel for every type `a` reads the request with `sensitivityWanted` and
+-- builds its answer with `exactly` and `anything`. Such an unravel serves
+-- every type that has a `Sensitivity` instance and the instance
+-- `FromSensitivity (Maybe a) a`. No unravel reads the value that a request
+-- names with `materialize`: `materialize request Nothing` returns the default
+-- of the type for a request that names no value.
 
-unravelBinary :: Eq a => (a -> a -> a) -> (a -> a -> a -> Maybe a) -> (a -> a -> a -> Maybe a) -> (a -> Bool) -> (Feed a, Feed a) -> Maybe a -> Unravelled (Maybe a, Maybe a)
-unravelBinary forward solveLeft solveRight valid (left, right) request = case request of
-  Nothing -> Unravel (Nothing, Nothing)
-  Just target ->
-    let a = effectiveFeed left
-        b = effectiveFeed right
-        finish x y =
-          if valid x && valid y && forward x y == target
-             && pinAllows left (Just x) && pinAllows right (Just y)
-          then Unravel (Just x, Just y) else Snag
-        viaLeft = case left.pinned of
-          Just _ -> Snag
-          Nothing -> do
-            candidate <- orSnag (solveLeft a target b)
-            finish candidate b
-        viaRight = case right.pinned of
-          Just _ -> Snag
-          Nothing -> do
-            candidate <- orSnag (solveRight b target a)
-            finish a candidate
-    in if not (valid target) then Snag
-       else if valid a && valid b && forward a b == target then finish a b
-       else case viaLeft of
-         -- The left input is pinned or has no answer: ask the right.
-         Snag -> viaRight
-         answer -> answer
+-- A function that builds the unravel of a function of one input. `forward`
+-- is the function, and `inverse target` returns an input for which `forward`
+-- returns `target`, or `Nothing`.
+--
+-- | Request | Answer |
+-- | --- | --- |
+-- | every value fits | the request that every value fits |
+-- | exactly `target`, which `forward` returns for the input | exactly the input |
+-- | exactly `target`, and `forward` returns `target` for the value that `inverse` returns | exactly that value |
+-- | any other | `Snag` |
+unravelUnary :: (Eq a, Eq b, FromSensitivity (Maybe b) b, Sensitive a) => (a -> b) -> (b -> Maybe a) -> a -> Sensitivity b -> Unravelled (Sensitivity a)
+unravelUnary forward inverse input request = do
+  wanted <- orSnag (sensitivityWanted request)
+  case wanted of
+    Nothing -> Unravel anything
+    Just target ->
+      if forward input == target then Unravel (exactly input)
+      else do
+        candidate <- orSnag (inverse target)
+        if forward candidate == target then Unravel (exactly candidate) else Snag
+
+-- A function that builds the unravel of a function of two inputs of the type
+-- of its output. `forward` is the function. `solveLeft old target other`
+-- returns the left input for which `forward` returns `target` while the
+-- right input is `other`, or `Nothing`; `old` is the left input as it is.
+-- `solveRight` does the same for the right input. `valid` returns `True` for
+-- a value that an input and the output may take. An input is its pinned
+-- value where it has one.
+--
+-- | Request | Answer |
+-- | --- | --- |
+-- | every value fits | the request that every value fits, for each input |
+-- | exactly `target`, which `forward` returns for the two inputs | exactly each input |
+-- | exactly `target`, and the left input has no pin and `solveLeft` returns a value | exactly that value, and exactly the right input |
+-- | exactly `target`, and the left input is pinned or the row above ends in `Snag` | exactly the left input, and exactly the value that `solveRight` returns |
+-- | any other | `Snag` |
+--
+-- A row that answers with two values ends in `Snag` where `valid` returns
+-- `False` for `target` or for one of the values, where `forward` does not
+-- return `target` for them, or where an input is pinned at another value.
+unravelBinary :: (Eq a, FromSensitivity (Maybe a) a, Sensitive a) => (a -> a -> a) -> (a -> a -> a -> Maybe a) -> (a -> a -> a -> Maybe a) -> (a -> Bool) -> (Feed a, Feed a) -> Sensitivity a -> Unravelled (Sensitivity a, Sensitivity a)
+unravelBinary forward solveLeft solveRight valid (left, right) request = do
+  wanted <- orSnag (sensitivityWanted request)
+  case wanted of
+    Nothing -> Unravel (anything, anything)
+    Just target ->
+      let a = effectiveFeed left
+          b = effectiveFeed right
+          finish x y =
+            if valid x && valid y && forward x y == target
+               && pinAllows left x && pinAllows right y
+            then Unravel (exactly x, exactly y) else Snag
+          viaLeft = case left.pinned of
+            Just _ -> Snag
+            Nothing -> do
+              candidate <- orSnag (solveLeft a target b)
+              finish candidate b
+          viaRight = case right.pinned of
+            Just _ -> Snag
+            Nothing -> do
+              candidate <- orSnag (solveRight b target a)
+              finish a candidate
+      in if not (valid target) then Snag
+         else if valid a && valid b && forward a b == target then finish a b
+         else case viaLeft of
+           -- The left input is pinned or has no answer: ask the right.
+           Snag -> viaRight
+           answer -> answer
 
 isFinite :: Float -> Bool
 isFinite x = not (isNaN x || isInfinite x)
 
-🧶plusFloat :: (Feed Float, Feed Float) -> Maybe Float -> Unravelled (Maybe Float, Maybe Float)
+🧶plusFloat :: (Feed Float, Feed Float) -> Sensitivity Float -> Unravelled (Sensitivity Float, Sensitivity Float)
 🧶plusFloat = unravelBinary (+) (\_ target other -> Just (target - other)) (\_ target other -> Just (target - other)) isFinite
 
-🧶minusFloat :: (Feed Float, Feed Float) -> Maybe Float -> Unravelled (Maybe Float, Maybe Float)
+🧶minusFloat :: (Feed Float, Feed Float) -> Sensitivity Float -> Unravelled (Sensitivity Float, Sensitivity Float)
 🧶minusFloat = unravelBinary (-) (\_ target other -> Just (target + other)) (\_ target other -> Just (other - target)) isFinite
 
 solveFloatProductInput :: Float -> Float -> Float -> Maybe Float
@@ -1411,7 +1726,7 @@ solveFloatProductInput old target other =
   if other == 0.0 then if target == 0.0 then Just old else Nothing
   else Just (target / other)
 
-🧶timesFloat :: (Feed Float, Feed Float) -> Maybe Float -> Unravelled (Maybe Float, Maybe Float)
+🧶timesFloat :: (Feed Float, Feed Float) -> Sensitivity Float -> Unravelled (Sensitivity Float, Sensitivity Float)
 🧶timesFloat = unravelBinary (*) solveFloatProductInput solveFloatProductInput isFinite
 
 solveFloatNumerator :: Float -> Float -> Float -> Maybe Float
@@ -1425,13 +1740,14 @@ solveFloatDenominator old target numerator =
   else let candidate = numerator / target
        in if candidate == 0.0 then Nothing else Just candidate
 
-🧶divideFloat :: (Feed Float, Feed Float) -> Maybe Float -> Unravelled (Maybe Float, Maybe Float)
+🧶divideFloat :: (Feed Float, Feed Float) -> Sensitivity Float -> Unravelled (Sensitivity Float, Sensitivity Float)
 🧶divideFloat = unravelBinary (/) solveFloatNumerator solveFloatDenominator isFinite
 
-🧶plusIntegral :: Integral a => (Feed a, Feed a) -> Maybe a -> Unravelled (Maybe a, Maybe a)
+-- The unravels of `+`, `-` and `*` at every integral type.
+🧶plusIntegral :: (Integral a, FromSensitivity (Maybe a) a, Sensitive a) => (Feed a, Feed a) -> Sensitivity a -> Unravelled (Sensitivity a, Sensitivity a)
 🧶plusIntegral = unravelBinary (+) (\_ target other -> Just (target - other)) (\_ target other -> Just (target - other)) (\_ -> True)
 
-🧶minusIntegral :: Integral a => (Feed a, Feed a) -> Maybe a -> Unravelled (Maybe a, Maybe a)
+🧶minusIntegral :: (Integral a, FromSensitivity (Maybe a) a, Sensitive a) => (Feed a, Feed a) -> Sensitivity a -> Unravelled (Sensitivity a, Sensitivity a)
 🧶minusIntegral = unravelBinary (-) (\_ target other -> Just (target + other)) (\_ target other -> Just (other - target)) (\_ -> True)
 
 -- Multiplication chooses an ordinary exact integer quotient, not modular search.
@@ -1445,16 +1761,16 @@ solveIntegralProductInput old target other =
            candidate = fromInteger q
        in if rem n d == 0 && toInteger candidate == q then Just candidate else Nothing
 
-🧶timesIntegral :: Integral a => (Feed a, Feed a) -> Maybe a -> Unravelled (Maybe a, Maybe a)
+🧶timesIntegral :: (Integral a, FromSensitivity (Maybe a) a, Sensitive a) => (Feed a, Feed a) -> Sensitivity a -> Unravelled (Sensitivity a, Sensitivity a)
 🧶timesIntegral = unravelBinary (*) solveIntegralProductInput solveIntegralProductInput (\_ -> True)
 
-🧶negate :: (Num a, Eq a) => a -> Maybe a -> Unravelled (Maybe a)
+🧶negate :: (Num a, Eq a, FromSensitivity (Maybe a) a, Sensitive a) => a -> Sensitivity a -> Unravelled (Sensitivity a)
 🧶negate = unravelUnary negate (\target -> Just (negate target))
 
-🧶negateFloat :: Float -> Maybe Float -> Unravelled (Maybe Float)
-🧶negateFloat input request = case request of
-  Nothing -> Unravel Nothing
-  Just target -> if isFinite target then 🧶negate input request else Snag
+🧶negateFloat :: Float -> Sensitivity Float -> Unravelled (Sensitivity Float)
+🧶negateFloat input (Sensitivity.Float wanted) = case wanted of
+  Nothing -> Unravel (Sensitivity.Float Nothing)
+  Just target -> if isFinite target then 🧶negate input (Sensitivity.Float wanted) else Snag
 
 -- Restrict conversion inverses to integral targets. Roundtrip guards reject
 -- overflow/wrapping and floating rounding rather than silently approximating.
@@ -1465,22 +1781,29 @@ integralCandidate target =
       candidate = fromInteger n
   in if denominator ratio == 1 && toInteger candidate == n then Just candidate else Nothing
 
-🧶fromIntegral :: (Integral a, Real b) => a -> Maybe b -> Unravelled (Maybe a)
-🧶fromIntegral input request = case request of
-  Nothing -> Unravel Nothing
-  Just target ->
-    if target - target == 0 then unravelUnary fromIntegral integralCandidate input request
-    else Snag
+-- The input and the output of `fromIntegral` have a type variable each, so
+-- the unravel reads a request for the one and builds a request for the other.
+🧶fromIntegral :: (Integral a, Real b, FromSensitivity (Maybe b) b, Sensitive a) => a -> Sensitivity b -> Unravelled (Sensitivity a)
+🧶fromIntegral input request = do
+  wanted <- orSnag (sensitivityWanted request)
+  case wanted of
+    Nothing -> Unravel anything
+    Just target ->
+      if target - target == 0 then unravelUnary fromIntegral integralCandidate input request
+      else Snag
 
-🧶integralToFloat :: Integral a => a -> Maybe Float -> Unravelled (Maybe a)
-🧶integralToFloat input request = case request of
-  Nothing -> Unravel Nothing
-  Just target -> if isFinite target then 🧶fromIntegral input request else Snag
+-- The unravel of `fromInteger` at `Float`.
+🧶integralToFloat :: (Integral a, Sensitive a) => a -> Sensitivity Float -> Unravelled (Sensitivity a)
+🧶integralToFloat input (Sensitivity.Float wanted) = case wanted of
+  Nothing -> Unravel anything
+  Just target -> if isFinite target then 🧶fromIntegral input (Sensitivity.Float wanted) else Snag
 
-🧶integerToInt :: Integer -> Maybe Int -> Unravelled (Maybe Integer)
+-- The unravel of `fromInteger` at `Int`.
+🧶integerToInt :: Integer -> Sensitivity Int -> Unravelled (Sensitivity Integer)
 🧶integerToInt = unravelUnary fromInteger (\target -> Just (toInteger target))
 
-🧶intToInteger :: Int -> Maybe Integer -> Unravelled (Maybe Int)
+-- The unravel of `toInteger` at `Int`.
+🧶intToInteger :: Int -> Sensitivity Integer -> Unravelled (Sensitivity Int)
 🧶intToInteger = 🧶fromIntegral
 
 -- Split only the demanded prefix. ExactEnd cannot delete an existing cell;
@@ -1515,9 +1838,12 @@ matchesListShape values request = case request of
      && pinAllows left l && pinAllows right r
   then Unravel (l, r) else Snag
 
-🧶cons :: Eq a => (Feed a, Feed (List a)) -> ListConstriction (Maybe a) -> Unravelled (Maybe a, ListConstriction (Maybe a))
+-- The request for a list with a first element is the request for the head
+-- and the request for the tail. `AnyRemainder` holds no request for the
+-- head, and the unravel returns the request that every value fits for it.
+🧶cons :: (Constriction (Sensitivity a) a, Sensitive a) => (Feed a, Feed (List a)) -> ListConstriction (Sensitivity a) -> Unravelled (Sensitivity a, ListConstriction (Sensitivity a))
 🧶cons (head, tail) request = case request of
-  AnyRemainder -> Unravel (Nothing, AnyRemainder)
+  AnyRemainder -> Unravel (anything, AnyRemainder)
   ExactEnd -> Snag
   Prepend h t ->
     if pinAllows head h && pinAllows tail t && matchesListShape (effectiveFeed tail) t
@@ -1535,7 +1861,7 @@ solveStringRight _ target prefix =
   then Just (primStringDrop (primStringLength prefix) target)
   else Nothing
 
-🧶appendString :: (Feed String, Feed String) -> Maybe String -> Unravelled (Maybe String, Maybe String)
+🧶appendString :: (Feed String, Feed String) -> Sensitivity String -> Unravelled (Sensitivity String, Sensitivity String)
 🧶appendString = unravelBinary (<>) solveStringLeft solveStringRight (\_ -> True)
 
 -- Higher-order defaults receive an explicitly selected companion. Automatic
@@ -1575,37 +1901,30 @@ solveStringRight _ target prefix =
 🧶concatMapListWith forward ruleF values request =
   🧶concatMapWith forward (\x r -> snagOnSplice (ruleF x r)) values request
 
--- Candidate selection for exact requests at editable leaves/reference sites.
--- Printing constructors, escaping strings and choosing a writable span remain
--- engine responsibilities. No arbitrary Constriction predicate is inverted here.
-chooseExact :: Eq a => Feed a -> Maybe a -> Maybe a
-chooseExact input request =
-  let candidate = case request of
-        Nothing -> effectiveFeed input
-        Just value -> value
-  in if pinAllows input (Just candidate) then Just candidate else Nothing
+-- `not` has one input value for each output value, so the unravel returns
+-- the request for the other constructor and never reads the input.
+🧶not :: Bool -> Sensitivity Bool -> Unravelled (Sensitivity Bool)
+🧶not _ request = Unravel (case request of
+  Sensitivity.Prelude.Bool.True -> Sensitivity.Prelude.Bool.False
+  Sensitivity.Prelude.Bool.False -> Sensitivity.Prelude.Bool.True
+  Sensitivity.Prelude.Bool.Any -> Sensitivity.Prelude.Bool.Any)
 
--- Update existing slots; only a missing suffix uses instance materialization.
-applyListRequest :: Constriction s a => (a -> s -> Maybe a) -> List a -> ListConstriction s -> Maybe (List a)
-applyListRequest update values request = case request of
-  AnyRemainder -> Just values
-  ExactEnd -> Just []
-  Prepend head tail -> case values of
-    [] -> materialize request
-    x : xs -> do
-      y <- update x head
-      ys <- applyListRequest update xs tail
-      pure (y : ys)
-
-🧶not :: Bool -> Maybe Bool -> Unravelled (Maybe Bool)
-🧶not = unravelUnary not (\target -> Just (not target))
-
--- Ordinary cons rule; the engine supplies separate head and tail feeds.
-unravelListCons :: Constriction s a => (Feed a, Feed (List a)) -> ListConstriction s -> Unravelled (FieldConstriction s, FieldConstriction (ListConstriction s))
+-- The unravel of `:`. It takes a feed for the head and one for the tail, and
+-- returns a request for each.
+--
+-- | Request | Result |
+-- | --- | --- |
+-- | `Prepend head tail` | the request `head` for the head and the request `tail` for the tail |
+-- | `ExactEnd` | `Snag`, because a list with a head is not empty |
+-- | `AnyRemainder` | `Snag`, because the unravel cannot build a request of the type `s` that every head fits |
+--
+-- The engine never calls the unravel with `AnyRemainder`: it leaves a value
+-- that fits its request unchanged, and every list fits `AnyRemainder`.
+unravelListCons :: Constriction s a => (Feed a, Feed (List a)) -> ListConstriction s -> Unravelled (s, ListConstriction s)
 unravelListCons _ request = case request of
-  AnyRemainder -> Unravel (NoRequest, NoRequest)
+  Prepend head tail -> Unravel (head, tail)
   ExactEnd -> Snag
-  Prepend head tail -> Unravel (RequestField head, RequestField tail)
+  AnyRemainder -> Snag
 
 -- Companion contracts are inferred from these generic rule signatures.
 🧶mapList :: Constriction sIn a => Unraveller a b sIn sOut -> (List a) -> ListConstriction sOut -> Unravelled (ListConstriction sIn)
@@ -1617,7 +1936,7 @@ unravelListCons _ request = case request of
 🧶concatMap unraveler =
   let rule input request = do
         proposed <- unraveler.unravel input request
-        candidate <- orSnag (if fits proposed input then Just input else materialize proposed)
+        candidate <- orSnag (materialize proposed (Just input))
         if fits proposed candidate && length (unraveler.forward candidate) == length (unraveler.forward input)
         then Unravel proposed else Snag
   in 🧶concatMapListWith unraveler.forward rule
@@ -1637,7 +1956,7 @@ materializationDraft factory unravel =
 
 -- The request for each of the first n elements, with NoRequest where the
 -- request says nothing. Nothing if it asks for a different length.
-requestSlots :: Int -> ListConstriction s -> Maybe (List (FieldConstriction s))
+requestSlots :: Int -> ListConstriction s -> Maybe (List (MaybeRequest s))
 requestSlots n request = case request of
   AnyRemainder -> Just (replicate n NoRequest)
   ExactEnd -> if n == 0 then Just [] else Nothing
@@ -1645,25 +1964,25 @@ requestSlots n request = case request of
     if n <= 0 then Nothing
     else do
       rest <- requestSlots (n - 1) more
-      pure (RequestField s : rest)
+      pure (JustRequest s : rest)
 
-slotsRequest :: List (FieldConstriction s) -> ListConstriction (FieldConstriction s)
+slotsRequest :: List (MaybeRequest s) -> ListConstriction (MaybeRequest s)
 slotsRequest slots = foldr Prepend AnyRemainder slots
 
--- The same request, with every element's request marked as present.
-requestedFields :: ListConstriction s -> ListConstriction (FieldConstriction s)
-requestedFields request = case request of
+-- The same request, with every element's request inside a `JustRequest`.
+justRequests :: ListConstriction s -> ListConstriction (MaybeRequest s)
+justRequests request = case request of
   AnyRemainder -> AnyRemainder
   ExactEnd -> ExactEnd
-  Prepend s more -> Prepend (RequestField s) (requestedFields more)
+  Prepend s more -> Prepend (JustRequest s) (justRequests more)
 
-🧶reverse :: Constriction s a => (List a) -> ListConstriction s -> Unravelled (ListConstriction (FieldConstriction s))
+🧶reverse :: Constriction s a => (List a) -> ListConstriction s -> Unravelled (ListConstriction (MaybeRequest s))
 🧶reverse input request = do
   slots <- orSnag (requestSlots (length input) request)
   pure (slotsRequest (reverse slots))
 
 -- The count stays as it is; the request lands on the elements that were kept.
-🧶take :: Constriction s a => (Feed Int, Feed (List a)) -> ListConstriction s -> Unravelled (Maybe Int, ListConstriction s)
+🧶take :: Constriction s a => (Feed Int, Feed (List a)) -> ListConstriction s -> Unravelled (Sensitivity Int, ListConstriction s)
 🧶take (count, input) request =
   let walk kept wanted = case wanted of
         AnyRemainder -> Unravel AnyRemainder
@@ -1675,20 +1994,20 @@ requestedFields request = case request of
             pure (Prepend s rest)
   in do
     wanted <- walk (length (take (effectiveFeed count) (effectiveFeed input))) request
-    if pinAllows input wanted then Unravel (Nothing, wanted) else Snag
+    if pinAllows input wanted then Unravel (Sensitivity.Int Nothing, wanted) else Snag
 
 -- The count stays as it is; the request lands after the elements that were dropped.
-🧶drop :: Constriction s a => (Feed Int, Feed (List a)) -> ListConstriction s -> Unravelled (Maybe Int, ListConstriction (FieldConstriction s))
+🧶drop :: Constriction s a => (Feed Int, Feed (List a)) -> ListConstriction s -> Unravelled (Sensitivity Int, ListConstriction (MaybeRequest s))
 🧶drop (count, input) request =
   let skipped = take (effectiveFeed count) (effectiveFeed input)
-      wanted = foldr (\_ rest -> Prepend NoRequest rest) (requestedFields request) skipped
-  in if pinAllows input wanted then Unravel (Nothing, wanted) else Snag
+      wanted = foldr (\_ rest -> Prepend NoRequest rest) (justRequests request) skipped
+  in if pinAllows input wanted then Unravel (Sensitivity.Int Nothing, wanted) else Snag
 
 -- Each output element came from one input element that passed the test. The
 -- rule takes the test as a plain function: a filter never reverses it.
 -- An edit that would make an element fail the test changes the output's
 -- length, and the final check refuses it.
-🧶filter :: Constriction s a => (a -> Bool) -> (List a) -> ListConstriction s -> Unravelled (ListConstriction (FieldConstriction s))
+🧶filter :: Constriction s a => (a -> Bool) -> (List a) -> ListConstriction s -> Unravelled (ListConstriction (MaybeRequest s))
 🧶filter test input request =
   let walk values wanted = case values of
         [] -> case wanted of
@@ -1700,11 +2019,228 @@ requestedFields request = case request of
             ExactEnd -> Snag
             Prepend s more -> do
               others <- walk rest more
-              pure (Prepend (RequestField s) others)
+              pure (Prepend (JustRequest s) others)
           else do
             others <- walk rest wanted
             pure (Prepend NoRequest others)
   in walk input request
+
+-- Conversions of requests -----------------------------------------------------
+
+-- A request type other than `Sensitivity t` declares how it converts to and
+-- from the `Sensitivity` request for the same values (unravel-design.md §5).
+-- A call converts a request when none of its unravels takes the type of the
+-- request: a `Sensitivity t` request goes through the `FromSensitivity`
+-- instances for `t` in the order of their declaration, to the first whose
+-- request type an unravel takes, and a request of another type `s` goes
+-- through its `ToSensitivity` instance to an unravel that takes
+-- `Sensitivity t`. A call makes one conversion and never a chain of them. A
+-- conversion that answers `Nothing` is a snag at the call.
+--
+-- The conversion law: a value that fits the converted request fits the
+-- request it came from. A conversion may narrow a request and never widens
+-- one. The candidate of an edit is checked against both requests.
+class ToSensitivity s t where
+  toSensitivity :: s -> Maybe (Sensitivity t)
+
+class FromSensitivity s t where
+  fromSensitivity :: Sensitivity t -> Maybe s
+
+-- `Sensitivity (List a)` holds a `ListConstriction (Sensitivity a)`. The
+-- unravels of the list functions take `ListConstriction s` for every `s`, so
+-- these two instances send a `Sensitivity` request for a list to them, with
+-- `Sensitivity a` as the request of an element, and send the request that
+-- such an unravel answers with to an unravel that takes `Sensitivity (List a)`.
+instance FromSensitivity (ListConstriction (Sensitivity a)) (List a) where
+  fromSensitivity (Sensitivity.List request) = Just request
+
+instance ToSensitivity (ListConstriction (Sensitivity a)) (List a) where
+  toSensitivity request = Just (Sensitivity.List request)
+
+-- `Sensitivity (a, b)` holds one request for each element of the pair, and
+-- `Sensitivity (a, b, c)` one for each element of the triple. A program also
+-- writes the same requests as a tuple, `(x, y)` of the type
+-- `(Sensitivity a, Sensitivity b)`, which is a request for `(a, b)` through
+-- the compiler's `Constriction` instance for a tuple of requests. The same
+-- values fit both. These instances send a `Sensitivity` request for a tuple
+-- to an unravel that takes the tuple of requests, and the tuple of requests
+-- to an unravel that takes `Sensitivity (a, b)`. A tuple with an element
+-- that is not a `Sensitivity` request, such as the `(Maybe a, Sensitivity b)`
+-- that `🧶fst` returns for a `Maybe a` request, has no conversion.
+--
+-- `Any` holds no request for an element, and these instances have no
+-- context to build an open request for an element from. `fromSensitivity`
+-- returns `Nothing` for `Any`, which is a snag at the call.
+instance FromSensitivity (Sensitivity a, Sensitivity b) (a, b) where
+  fromSensitivity request = case request of
+    Sensitivity.Tuple2.Tuple2 x y -> Just (x, y)
+    Sensitivity.Tuple2.Any -> Nothing
+
+instance ToSensitivity (Sensitivity a, Sensitivity b) (a, b) where
+  toSensitivity (x, y) = Just (Sensitivity.Tuple2.Tuple2 x y)
+
+instance FromSensitivity (Sensitivity a, Sensitivity b, Sensitivity c) (a, b, c) where
+  fromSensitivity request = case request of
+    Sensitivity.Tuple3.Tuple3 x y z -> Just (x, y, z)
+    Sensitivity.Tuple3.Any -> Nothing
+
+instance ToSensitivity (Sensitivity a, Sensitivity b, Sensitivity c) (a, b, c) where
+  toSensitivity (x, y, z) = Just (Sensitivity.Tuple3.Tuple3 x y z)
+
+-- A `Maybe t` is a request too: every value fits `Nothing`, and `v` alone
+-- fits `Just v`. This instance converts it to the `Sensitivity` request for
+-- the same values, for every type `t` with a `Sensitivity` instance:
+--
+-- | `Maybe` request | `toSensitivity` returns |
+-- | --- | --- |
+-- | `Nothing` | `Just anything` |
+-- | `Just v` | `Just (exactly v)` |
+--
+-- A program declares `ToSensitivity` for request types of its own. An
+-- instance that overlaps this one, as `ToSensitivity (Maybe Shape) Shape` and
+-- `ToSensitivity s Shape` do, is an error as any overlap is.
+instance Sensitive a => ToSensitivity (Maybe a) a where
+  toSensitivity wanted = Just (sensitivityOf wanted)
+
+-- `FromSensitivity (Maybe t) t` converts in the other direction. The method
+-- reads what a `Sensitivity` request names:
+--
+-- | `Sensitivity` request | `fromSensitivity` returns |
+-- | --- | --- |
+-- | one that every value fits | `Just Nothing` |
+-- | one that `v` alone fits | `Just (Just v)` |
+-- | any other: it fixes a part of the value and leaves another part open | `Nothing` |
+--
+-- The Prelude declares an instance for each built-in scalar type, for
+-- `List a`, for pairs and triples, and for its data types `Bool`, `Ordering`,
+-- `Maybe a`, `Either e a` and `Ratio a`. The instance of a type with a
+-- parameter takes the instance of each parameter in its context. The
+-- compiler generates no such instance. A program declares one for a data type
+-- of its own where it calls `sensitivityWanted` for the type, or where a call
+-- sends a `Sensitivity` request for the type to an unravel that takes `Maybe`.
+instance FromSensitivity (Maybe Int) Int where
+  fromSensitivity (Sensitivity.Int request) = Just request
+
+instance FromSensitivity (Maybe Integer) Integer where
+  fromSensitivity (Sensitivity.Integer request) = Just request
+
+instance FromSensitivity (Maybe Float) Float where
+  fromSensitivity (Sensitivity.Float request) = Just request
+
+instance FromSensitivity (Maybe String) String where
+  fromSensitivity (Sensitivity.String request) = Just request
+
+instance FromSensitivity (Maybe ()) () where
+  fromSensitivity (Sensitivity.Unit request) = Just request
+
+-- The list that only fits `request`, where `request` is the request for
+-- exactly one value of each element and for no element after them.
+sensitivityWantedEach :: FromSensitivity (Maybe a) a => ListConstriction (Sensitivity a) -> Maybe (List a)
+sensitivityWantedEach request = case request of
+  ExactEnd -> Just []
+  AnyRemainder -> Nothing
+  Prepend head tail -> case sensitivityWanted head of
+    Just (Just x) -> case sensitivityWantedEach tail of
+      Just xs -> Just (x : xs)
+      Nothing -> Nothing
+    _ -> Nothing
+
+-- The list request `AnyRemainder`, which every list fits, converts to
+-- `Just Nothing`. A request for exactly each element that ends in `ExactEnd`
+-- converts to `Just` of the list. Any other list request, such as one that
+-- fixes the first element and leaves the rest open, converts to `Nothing`.
+instance FromSensitivity (Maybe a) a => FromSensitivity (Maybe (List a)) (List a) where
+  fromSensitivity (Sensitivity.List request) = case request of
+    AnyRemainder -> Just Nothing
+    _ -> fmap Just (sensitivityWantedEach request)
+
+-- The request `Any` of a tuple converts to `Just Nothing`, and so does the
+-- request that holds a request that every value fits for each element: every
+-- tuple fits both. The request that names exactly one value of each element
+-- converts to `Just` of the tuple. A request that fixes one element and
+-- leaves another open converts to `Nothing`.
+instance (FromSensitivity (Maybe a) a, FromSensitivity (Maybe b) b) => FromSensitivity (Maybe (a, b)) (a, b) where
+  fromSensitivity request = case request of
+    Sensitivity.Tuple2.Any -> Just Nothing
+    Sensitivity.Tuple2.Tuple2 rx ry -> case (sensitivityWanted rx, sensitivityWanted ry) of
+      (Just (Just x), Just (Just y)) -> Just (Just (x, y))
+      (Just Nothing, Just Nothing) -> Just Nothing
+      _ -> Nothing
+
+instance (FromSensitivity (Maybe a) a, FromSensitivity (Maybe b) b, FromSensitivity (Maybe c) c) => FromSensitivity (Maybe (a, b, c)) (a, b, c) where
+  fromSensitivity request = case request of
+    Sensitivity.Tuple3.Any -> Just Nothing
+    Sensitivity.Tuple3.Tuple3 rx ry rz -> case (sensitivityWanted rx, sensitivityWanted ry, sensitivityWanted rz) of
+      (Just (Just x), Just (Just y), Just (Just z)) -> Just (Just (x, y, z))
+      (Just Nothing, Just Nothing, Just Nothing) -> Just Nothing
+      _ -> Nothing
+
+-- The request of a data type has one constructor for each constructor of the
+-- type, which holds one request for each field, and `Any`, which every value
+-- fits. `Any` converts to `Just Nothing`. A request for a constructor that
+-- names exactly one value of each field converts to `Just` of the value. Any
+-- other request for a constructor of `Maybe a` or `Either e a` converts to
+-- `Nothing`: a value of the other constructor does not fit it. `Ratio a` has
+-- one constructor, so every value fits the request that holds a request that
+-- every value fits for each field, and that request converts to `Just Nothing`.
+instance FromSensitivity (Maybe Bool) Bool where
+  fromSensitivity request = Just (case request of
+    Sensitivity.Prelude.Bool.Any -> Nothing
+    Sensitivity.Prelude.Bool.False -> Just False
+    Sensitivity.Prelude.Bool.True -> Just True)
+
+instance FromSensitivity (Maybe Ordering) Ordering where
+  fromSensitivity request = Just (case request of
+    Sensitivity.Prelude.Ordering.Any -> Nothing
+    Sensitivity.Prelude.Ordering.LT -> Just LT
+    Sensitivity.Prelude.Ordering.EQ -> Just EQ
+    Sensitivity.Prelude.Ordering.GT -> Just GT)
+
+instance FromSensitivity (Maybe a) a => FromSensitivity (Maybe (Maybe a)) (Maybe a) where
+  fromSensitivity request = case request of
+    Sensitivity.Prelude.Maybe.Any -> Just Nothing
+    Sensitivity.Prelude.Maybe.Nothing -> Just (Just Nothing)
+    Sensitivity.Prelude.Maybe.Just inner -> case sensitivityWanted inner of
+      Just (Just x) -> Just (Just (Just x))
+      _ -> Nothing
+
+instance (FromSensitivity (Maybe e) e, FromSensitivity (Maybe a) a) => FromSensitivity (Maybe (Either e a)) (Either e a) where
+  fromSensitivity request = case request of
+    Sensitivity.Prelude.Either.Any -> Just Nothing
+    Sensitivity.Prelude.Either.Left inner -> case sensitivityWanted inner of
+      Just (Just x) -> Just (Just (Left x))
+      _ -> Nothing
+    Sensitivity.Prelude.Either.Right inner -> case sensitivityWanted inner of
+      Just (Just x) -> Just (Just (Right x))
+      _ -> Nothing
+
+instance FromSensitivity (Maybe a) a => FromSensitivity (Maybe (Ratio a)) (Ratio a) where
+  fromSensitivity request = case request of
+    Sensitivity.Prelude.Ratio.Any -> Just Nothing
+    Sensitivity.Prelude.Ratio.Ratio rn rd -> case (sensitivityWanted rn, sensitivityWanted rd) of
+      (Just (Just n), Just (Just d)) -> Just (Just (Ratio n d))
+      (Just Nothing, Just Nothing) -> Just Nothing
+      _ -> Nothing
+
+-- An unravel for every type `a` has no constructor of `Sensitivity a` to match
+-- or to build with. It reads the request with `sensitivityWanted`, which takes
+-- the instance `FromSensitivity (Maybe a) a`, and builds a request with the
+-- methods `exactly` and `anything` of `Sensitive a`.
+
+-- The `Maybe` that says what `request` says: `Just (Just v)` for the request
+-- for exactly `v`, and `Just Nothing` for the request that every value fits.
+-- The signature names `Maybe a` as the type to read: `fromSensitivity` alone
+-- reads any request type that converts from `Sensitivity a`.
+sensitivityWanted :: FromSensitivity (Maybe a) a => Sensitivity a -> Maybe (Maybe a)
+sensitivityWanted = fromSensitivity
+
+-- The `Sensitivity` request that says what `wanted` says: the request for
+-- exactly the value that `wanted` holds, or the request that every value fits
+-- where `wanted` holds none.
+sensitivityOf :: Sensitive a => Maybe a -> Sensitivity a
+sensitivityOf wanted = case wanted of
+  Nothing -> anything
+  Just value -> exactly value
 
 -- Pin an element of a pinned list at its value, so the callback's unravel
 -- sends the request to the element of the other list.
@@ -1735,30 +2271,33 @@ elementPin list element = case list.pinned of
 
 -- Opt-in positional growth; ordinary map stays shape preserving. Forward,
 -- growMap is map. When unravelled, a request longer than the input adds elements.
--- A new element has no current value to adjust, so its callback is reversed
--- against the element type's default, and the result is handed to the input
--- list to create. Existing elements are reversed through the callback as usual.
+-- A new element has no current value, so the callback's unravel runs on the
+-- `default` of the element type, and the source editor writes the `default`
+-- with the request that the unravel returns applied to it.
 @unravel(🧶growMap)
 growMap :: (a -> b) -> List a -> List b
 growMap f values = map f values
 
--- unraveler: the callback, as its forward function and its reverse rule.
--- input: the current list and its pin. request: the wanted output list.
--- Returns the wanted input list, with an exact value for each new element.
-🧶growMap :: (Eq a, Default a) => Unraveller a b (Maybe a) s -> (List a) -> ListConstriction s -> Unravelled (ListConstriction (Maybe a))
-🧶growMap unraveler input request =
-  let walk values wanted = case wanted of
-        AnyRemainder -> Unravel AnyRemainder
-        ExactEnd -> Unravel ExactEnd
-        Prepend head tail -> case values of
-          old : rest -> do
-            chosen <- snagOnSplice (unraveler.unravel old head)
-            more <- walk rest tail
-            pure (Prepend chosen more)
-          [] -> do
-            let draft = materializationDraft (\_ -> default) chooseExact
-            wanted <- snagOnSplice (unraveler.unravel draft.value head)
-            candidate <- orSnag (draft.finish wanted)
-            more <- walk [] tail
-            pure (Prepend (Just candidate) more)
-  in walk input request
+-- An unravel that takes the callback as its forward function and its unravel,
+-- the current list, and the request for the output list. It returns the
+-- request for the input list, which holds one request for each element:
+--
+-- | Element | Request |
+-- | --- | --- |
+-- | the list has it | the request that the callback's unravel returns for the element |
+-- | the request adds it | the request that the callback's unravel returns for `default` |
+--
+-- The request for a new element can leave a part open. The source editor
+-- takes that part from the same `default`: it resolves `Default` for the
+-- element type with the instances of every module that the program loads.
+🧶growMap :: Default a => Unraveller a b sIn s -> List a -> ListConstriction s -> Unravelled (ListConstriction sIn)
+🧶growMap unraveler input request = case request of
+  AnyRemainder -> Unravel AnyRemainder
+  ExactEnd -> Unravel ExactEnd
+  Prepend head tail -> do
+    let (current, rest) = case input of
+          old : more -> (old, more)
+          [] -> (default, [])
+    first <- snagOnSplice (unraveler.unravel current head)
+    others <- 🧶growMap unraveler rest tail
+    pure (Prepend first others)

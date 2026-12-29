@@ -52,8 +52,8 @@ impl Slider {
                 return Err(format!("{} requires a positive number.", self.label));
             }
             return Ok(Request {
-                expression: format!("Just ({value:?})"),
-                type_name: "Maybe Float".into(),
+                expression: format!("Sensitivity.Float (Just ({value:?}))"),
+                type_name: "Sensitivity Float".into(),
             });
         }
         if self.value.is_none()
@@ -66,8 +66,8 @@ impl Slider {
             ));
         }
         Ok(Request {
-            expression: format!("Just ({})", value as i64),
-            type_name: "Maybe Int".into(),
+            expression: format!("Sensitivity.Int (Just ({}))", value as i64),
+            type_name: "Sensitivity Int".into(),
         })
     }
 }

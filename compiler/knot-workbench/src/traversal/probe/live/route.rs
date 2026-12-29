@@ -15,6 +15,8 @@ pub(in crate::traversal::probe) struct Recording {
 
 pub(in crate::traversal::probe) struct Image {
     prepared: PreparedOperations,
+    /// The start of the sessions of the program of `prepared`.
+    start: std::sync::OnceLock<twine::Start>,
     operations: HashMap<String, (String, Option<String>)>,
     modules: usize,
 }
@@ -33,8 +35,11 @@ impl Probes {
         if let Some(image) = self.context.route.get() {
             let prepared = &image.prepared;
             let started = Instant::now();
+            let start = image
+                .start
+                .get_or_init(|| twine::Start::new(prepared.shared_program().clone()));
             let session = prepared
-                .start(self.limits.runtime.clone())
+                .start_from(start, self.limits.runtime.clone())
                 .map_err(operation_error)?;
             self.link_ms += started.elapsed().as_secs_f64() * 1000.;
             self.live = Some(Live::new(prepared.clone(), session, image.modules, 0));
@@ -91,6 +96,7 @@ impl Probes {
         }
         self.pending_route = Some(Arc::new(Image {
             prepared: live.prepared.clone(),
+            start: Default::default(),
             operations: recording.operations,
             modules: live.sequence,
         }));

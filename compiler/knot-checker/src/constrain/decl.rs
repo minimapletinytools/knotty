@@ -309,9 +309,9 @@ fn build_declared(sub: &mut Substitution, sig: &CTypeSignature) -> (TypeVarId, D
             (
                 {
                     let args = c
-                        .type_vars
+                        .args
                         .iter()
-                        .map(|v| rigid_var(sub, &mut rigids, v))
+                        .map(|a| instantiate_rigid(sub, a, &mut rigids))
                         .collect();
                     crate::predicate::pack(sub, args)
                 },
@@ -408,36 +408,52 @@ pub fn seed_user_constructors(
     decls: &[Spanned<CDecl>],
 ) {
     for d in decls {
-        let CDecl::TypeDecl(type_name, params, variants, _deriving, _) = &d.node else {
-            continue;
+        // Every constructor of a declaration builds the same type: the
+        // declared type applied to its parameters, or the data family applied
+        // to the head of the data instance.
+        let (result, variants) = match &d.node {
+            CDecl::TypeDecl(type_name, params, variants, _deriving, _) => (
+                CType::Named(
+                    Ref::TopLevel(type_name.clone()),
+                    params.iter().cloned().map(CType::Var).collect(),
+                ),
+                variants,
+            ),
+            CDecl::DataInstance(instance) => (instance.result(), &instance.variants),
+            _ => continue,
         };
         for (ctor_name, field_types) in variants {
-            let mut vars = HashMap::new();
-            let field_tys: Vec<TypeVarId> = field_types
-                .iter()
-                .map(|t| instantiate_flexible(sub, t, &mut vars))
-                .collect();
-            for p in params {
-                vars.entry(p.clone()).or_insert_with(|| sub.fresh_unbound());
-            }
-            let param_vars: Vec<TypeVarId> = params.iter().map(|p| vars[p]).collect();
-            let result_ty =
-                sub.fresh_bound(Structure::App(Ref::TopLevel(type_name.clone()), param_vars));
-            let ctor_ty = field_tys
-                .iter()
-                .rev()
-                .fold(result_ty, |acc, &f| sub.fresh_bound(Structure::Fn(f, acc)));
-            let mut quantified: Vec<_> = vars.into_values().collect();
-            quantified.sort();
             env.insert(
                 crate::solve::SchemeKey::TopLevel(ctor_name.clone()),
-                crate::ty::Scheme {
-                    vars: quantified,
-                    constraints: vec![],
-                    ty: ctor_ty,
-                },
+                constructor_scheme(sub, &result, field_types),
             );
         }
+    }
+}
+
+/// The scheme of a constructor with the fields `field_types` that builds a
+/// value of the type `result`: every type variable of the two is quantified.
+pub(crate) fn constructor_scheme(
+    sub: &mut Substitution,
+    result: &CType,
+    field_types: &[CType],
+) -> crate::ty::Scheme {
+    let mut vars = HashMap::new();
+    let field_tys: Vec<TypeVarId> = field_types
+        .iter()
+        .map(|t| instantiate_flexible(sub, t, &mut vars))
+        .collect();
+    let result_ty = instantiate_flexible(sub, result, &mut vars);
+    let ctor_ty = field_tys
+        .iter()
+        .rev()
+        .fold(result_ty, |acc, &f| sub.fresh_bound(Structure::Fn(f, acc)));
+    let mut quantified: Vec<_> = vars.into_values().collect();
+    quantified.sort();
+    crate::ty::Scheme {
+        vars: quantified,
+        constraints: vec![],
+        ty: ctor_ty,
     }
 }
 
@@ -714,9 +730,9 @@ fn constrain_instance(
         .into_iter()
         .map(|c| {
             let args = c
-                .type_vars
+                .args
                 .iter()
-                .map(|v| rigid_var(sub, &mut rigids, v))
+                .map(|a| instantiate_rigid(sub, a, &mut rigids))
                 .collect();
             (crate::predicate::pack(sub, args), c.interface)
         })
@@ -738,7 +754,7 @@ fn constrain_instance(
             .constraints
             .iter()
             .filter_map(|c| {
-                crate::sig::constraint_args(sub, &vars, &c.type_vars)
+                crate::sig::constraint_args(sub, &vars, &c.args)
                     .map(|ty| (ty, c.interface.clone()))
             })
             .collect();
@@ -802,7 +818,7 @@ fn constrain_defaults(
             ty
         });
         for c in &sig.constraints {
-            if let Some(v) = crate::sig::constraint_args(sub, &vars, &c.type_vars) {
+            if let Some(v) = crate::sig::constraint_args(sub, &vars, &c.args) {
                 given.push((v, c.interface.clone()));
             }
         }

@@ -170,6 +170,10 @@ pub struct Fieldwise {
     /// position of the same field in the request record, and the
     /// `Constriction` dictionary for the two field types.
     pub fields: Vec<(usize, DictExpr)>,
+    /// The `Default` dictionary for the value record, or `None` where the
+    /// module sees no `Default` instance that resolves with the context that
+    /// the `Constriction` instance declares.
+    pub default: Option<DictExpr>,
 }
 
 #[derive(Debug)]
@@ -182,7 +186,7 @@ pub struct DefaultMethod {
 
 #[derive(Debug)]
 pub struct TypedProgram {
-    pub kinds: HashMap<Ref, crate::kind::Kind>,
+    pub kinds: std::sync::Arc<HashMap<Ref, crate::kind::Kind>>,
     pub hosts: crate::host::HostDeclarations,
     pub revision: ModuleRevisionId,
     /// Retains type/primitive declarations, imports and unchecked annotations.
@@ -207,6 +211,14 @@ pub struct TypedProgram {
     pub references: BTreeMap<EvidenceSite, ResolvedReference>,
     pub dictionaries: BTreeMap<EvidenceSite, Vec<DictExpr>>,
     pub warnings: Vec<crate::exhaustiveness::Warning>,
+    /// The units of the derived data family that the program needs at run
+    /// time (`crate::request`): no declaration of any module's program holds
+    /// a generated instance, so lowering adds the unit of each one named
+    /// here.
+    pub demands: crate::request::Demands,
+    /// The units of the module's own data types. `None` for a module that
+    /// declares no data type, and for a unit.
+    pub units: Option<std::sync::Arc<crate::request::Units>>,
 }
 
 impl TypedProgram {
@@ -272,6 +284,19 @@ impl TypedProgram {
             .iter()
             .find(|d| self.bindings[&d.binding].name == name)
     }
+
+    /// The units of the data types of `module`, if `module` is this module
+    /// or one that it imports, and has a generated instance. Every module
+    /// imports the Prelude.
+    pub fn units_of(&self, module: &[String]) -> Option<std::sync::Arc<crate::request::Units>> {
+        if module == self.canonical.name {
+            return self.units.clone();
+        }
+        if module == ["Prelude"] {
+            return Some(crate::prelude::units().clone());
+        }
+        self.instances_table.requests.units(module).cloned()
+    }
 }
 
 type Scope = HashMap<String, BindingId>;
@@ -288,6 +313,7 @@ struct Exporter<'a> {
     pattern_bindings: BTreeMap<NodeId, Vec<BindingId>>,
     references: BTreeMap<EvidenceSite, ResolvedReference>,
     dictionaries: BTreeMap<EvidenceSite, Vec<DictExpr>>,
+    demands: crate::request::Demands,
     errors: Vec<TypeError>,
 }
 
@@ -320,6 +346,17 @@ fn parameters(
 }
 
 impl Exporter<'_> {
+    /// The global that `reference` names. A constructor or a dictionary of a
+    /// class instance of a generated instance of the derived data family is
+    /// a demand for that instance's unit.
+    fn global(&mut self, reference: &Ref) -> Option<GlobalName> {
+        let name = global(self.module, reference)?;
+        if let Some(unit) = crate::request::unit_of_global(&name.module, &name.name) {
+            self.demands.insert(unit);
+        }
+        Some(name)
+    }
+
     fn binding(
         &mut self,
         name: &str,
@@ -416,11 +453,28 @@ impl Exporter<'_> {
             let pair = crate::predicate::pack(self.sub, vec![request_types[index], value_type]);
             fields.push((index, self.proof("Constriction", pair, active, span)?));
         }
+        let default = self.available("Default", args[1], active, span);
         Some(Fieldwise {
             request: (global(self.module, &request.ctor)?, request_types.len()),
             value: global(self.module, &value.ctor)?,
             fields,
+            default,
         })
+    }
+
+    /// The dictionary of `interface` for `ty`, or `None`, without an error,
+    /// where the instances in scope and `active` give none.
+    fn available(
+        &mut self,
+        interface: &str,
+        ty: TypeVarId,
+        active: &[DictionaryParameter],
+        span: Span,
+    ) -> Option<DictExpr> {
+        let errors = self.errors.len();
+        let proof = self.proof(interface, ty, active, span);
+        self.errors.truncate(errors);
+        proof
     }
 
     fn proof(
@@ -458,7 +512,7 @@ impl Exporter<'_> {
         match evidence {
             Evidence::Instance { dictionary, args } => Some(DictExpr::Instance {
                 interface: dictionary.interface,
-                head: global(self.module, &dictionary.head)?,
+                head: self.global(&dictionary.head)?,
                 args: args
                     .into_iter()
                     .map(|e| self.convert(e, active, span))
@@ -578,10 +632,10 @@ impl Exporter<'_> {
                         .len(),
                 })
             } else {
-                global(self.module, reference).map(ResolvedReference::Global)
+                self.global(reference).map(ResolvedReference::Global)
             }
         } else {
-            global(self.module, reference).map(ResolvedReference::Global)
+            self.global(reference).map(ResolvedReference::Global)
         };
         if let Some(target) = target {
             self.references.insert(site, target);
@@ -770,6 +824,7 @@ pub(crate) fn export(
         kinds,
         hosts,
         is_prelude,
+        is_unit,
         mut sub,
         env,
         table,
@@ -793,6 +848,7 @@ pub(crate) fn export(
         pattern_bindings: BTreeMap::new(),
         references: BTreeMap::new(),
         dictionaries: BTreeMap::new(),
+        demands: Default::default(),
         errors: Vec::new(),
     };
     let declaration_nodes = module
@@ -977,10 +1033,29 @@ pub(crate) fn export(
         pattern_bindings,
         references,
         dictionaries,
+        mut demands,
         ..
     } = ex;
+    if !is_unit && crate::request::every_unit() {
+        let types = module.requests.types().iter();
+        demands.extend(types.map(|ty| (module.name.clone(), ty.name.clone())));
+    }
     let revision = ModuleRevisionId::fresh();
+    let kinds = std::sync::Arc::new(kinds);
+    let units = (!is_unit && module.requests.declares_type()).then(|| {
+        std::sync::Arc::new(crate::request::Units::new(
+            &module.name,
+            revision,
+            sub.next_node(),
+            is_prelude,
+            module.requests.clone(),
+            kinds.clone(),
+            table.clone(),
+        ))
+    });
     Ok(TypedProgram {
+        demands,
+        units,
         kinds,
         hosts,
         revision,

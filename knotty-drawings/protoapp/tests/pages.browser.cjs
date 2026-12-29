@@ -244,6 +244,30 @@ async function checkLanternWaddle(page) {
     await story.locator("dialog [data-action=ok]").click();
     await story.locator("dialog").waitFor({ state: "detached" });
     await page.waitForFunction(() => /circle \(120/.test(document.querySelector("#drawing").contentDocument.querySelector(".view-lines")?.innerText.replaceAll("\u00a0", " ")));
+    // Dragging a window of the building moves that window and changes only its entry.
+    await page.goto(base + "unravel/?story=drag-a-group");
+    const windowGroup = story.locator('#stage [data-key="3"]');
+    await windowGroup.waitFor();
+    const drawingText = () => page.evaluate(async () =>
+      (await (await document.querySelector("#drawing").contentWindow.drawingGraphHost.request("/api/scene")).json()).source);
+    const centre = async () => { const b = await windowGroup.boundingBox(); return [b.x + b.width / 4, b.y + b.height / 4]; };
+    const [startX, startY] = await centre();
+    await page.mouse.click(startX, startY);
+    await story.locator(".geometry-move").waitFor({ state: "attached" });
+    const beforeDrag = await drawingText();
+    await page.mouse.move(startX, startY);
+    await page.mouse.down();
+    await page.mouse.move(startX + 20, startY + 10, { steps: 3 });
+    await page.mouse.move(startX + 40, startY + 20, { steps: 3 });
+    await page.mouse.up();
+    await page.waitForFunction(() => { const w = document.querySelector("#drawing").contentWindow; return w.eval("!geometryDrag && !paintPicker && Boolean(state.geometry?.route)"); });
+    const [endX, endY] = await centre();
+    assert(Math.abs(endX - startX - 40) < 1.5 && Math.abs(endY - startY - 20) < 1.5, `${endX - startX} ${endY - startY}`);
+    const changed = (await drawingText()).split("\n").filter((line, i) => line !== beforeDrag.split("\n")[i]);
+    assert.equal(changed.length, 1, changed.join("\n"));
+    const zoom = await windowGroup.evaluate(el => el.getScreenCTM().a);
+    const [, x, y] = changed[0].match(/^    , Opening \{ x = \((.*?)\), y = \((.*?)\), width = 40, height = 50 \}$/);
+    assert(Math.abs(x - 105 - 40 / zoom) < 0.5 && Math.abs(y - 45 - 20 / zoom) < 0.5, `${changed[0]} at ${zoom}`);
     // The story list folds away and stays folded on the next story.
     const listToggle = page.getByRole("button", { name: "☰ Stories" });
     await listToggle.click();

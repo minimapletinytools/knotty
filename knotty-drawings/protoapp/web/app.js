@@ -286,6 +286,7 @@ function zoomAt(px, py, factor) {
 }
 
 let spaceHeld = false;
+let groupPress = null; // the press on a selected group, until it moves or ends
 let pan = null; // { x, y, viewX, viewY, moved }
 
 function setupCanvas() {
@@ -306,7 +307,11 @@ function setupCanvas() {
     if (paintPicker || shapeTool?.committing) return;
     if (shapeTool && event.button===0 && !spaceHeld) {startShape(event);return;}
     const handle=event.target.closest?.("[data-geometry]")?.getAttribute("data-geometry");
-    if (handle && event.button===0 && !spaceHeld) { startGeometryDrag(event,handle); return; }
+    if (handle && event.button===0 && !spaceHeld) {
+      // A press on a group may be a click or a double-click on something in it.
+      if (state.geometry?.model.kind==="group") groupPress=event; else startGeometryDrag(event,handle);
+      return;
+    }
     if (event.button === 1 || (event.button === 0 && spaceHeld)) {
       event.preventDefault();
       canvas.setPointerCapture(event.pointerId);
@@ -318,6 +323,9 @@ function setupCanvas() {
   canvas.addEventListener("pointermove", (event) => {
     if (shapeTool?.gesture) {moveShape(event);return;}
     if (scaleDrag) { moveScaleDrag(event); return; }
+    if (groupPress && (event.buttons&1) && Math.hypot(event.clientX-groupPress.clientX,event.clientY-groupPress.clientY)>=3) {
+      startGeometryDrag(groupPress,"move"); groupPress=null;
+    }
     if (geometryDrag) { moveGeometryDrag(event); return; }
     if (pan) {
       state.view.x = pan.viewX + event.clientX - pan.x;
@@ -325,7 +333,7 @@ function setupCanvas() {
       applyView();
       return;
     }
-    showHover(pick(keyAt(event.target), event.metaKey || event.ctrlKey));
+    showHover(pick(keyUnder(event), event.metaKey || event.ctrlKey));
   });
 
   const endPan = () => {
@@ -333,6 +341,7 @@ function setupCanvas() {
     canvas.classList.remove("panning");
   };
   canvas.addEventListener("pointerup", event => {
+    groupPress=null;
     if (shapeTool?.gesture) {finishShape(event);return;}
     if (scaleDrag && event.pointerId===scaleDrag.pointerId) { moveScaleDrag(event); finishScaleDrag(true); return; }
     if (geometryDrag && event.pointerId===geometryDrag.pointerId) { moveGeometryDrag(event); finishGeometryDrag(true); } else endPan();
@@ -341,18 +350,21 @@ function setupCanvas() {
   canvas.addEventListener("lostpointercapture", () => { if (shapeTool?.gesture) stopShape(); if (geometryDrag && !geometryDrag.ended) finishGeometryDrag(false); });
   canvas.addEventListener("pointerleave", () => showHover(null));
 
+  // The first click of a double-click can replace the handles under the pointer, and the browser
+  // then sends no dblclick: time the clicks here.
+  let lastClick = null;
   canvas.addEventListener("click", (event) => {
-    if (suppressCanvasClick) { suppressCanvasClick=false; return; }
+    if (suppressCanvasClick) { suppressCanvasClick=false; lastClick=null; return; }
     if (event.button !== 0 || spaceHeld || paintPicker || shapeTool) return;
-    select(pick(keyAt(event.target), event.metaKey || event.ctrlKey));
-  });
-  // The two clicks of a double-click have selected the group under the pointer. Step into it.
-  canvas.addEventListener("dblclick", (event) => {
-    if (event.button !== 0 || event.metaKey || event.ctrlKey || spaceHeld || paintPicker || shapeTool || geometryDrag) return;
-    const key = keyAt(event.target);
-    if (key === null || state.selected === null || !contains(state.selected, key)) return;
-    select(childToward(state.selected, key));
-    showHover(null);
+    const key = keyUnder(event), deep = event.metaKey || event.ctrlKey;
+    const second = lastClick && event.timeStamp - lastClick.time < 500
+      && Math.hypot(event.clientX - lastClick.x, event.clientY - lastClick.y) < 5;
+    lastClick = second || deep ? null : { time: event.timeStamp, x: event.clientX, y: event.clientY };
+    // The first click has selected the group under the pointer. Step into it.
+    if (second && !deep && key !== null && state.selected !== null && contains(state.selected, key)) {
+      select(childToward(state.selected, key));
+      showHover(null);
+    } else select(pick(key, deep));
   });
 
   // Keep the middle button from starting the browser's autoscroll.
@@ -369,6 +381,13 @@ function keyAt(target) {
   if (!element || !$("stage").contains(element)) return null;
   const key = element.getAttribute("data-key");
   return key === "" ? null : key;
+}
+
+// `keyAt` for a pointer event. The handles of a selected group cover the group, and a click
+// replaces them: look beneath a target that is not in the drawing.
+function keyUnder(event) {
+  if ($("stage").contains(event.target)) return keyAt(event.target);
+  return document.elementsFromPoint(event.clientX, event.clientY).map(keyAt).find(key => key !== null) ?? null;
 }
 
 function parentKey(key) {
@@ -545,6 +564,7 @@ async function finishShape(event) {
 let geometryDrag = null, geometrySequence = 0, geometryTimer = null, suppressCanvasClick = false;
 const geometryCache = new Map(); // bounded to 64 selections within the displayed snapshot
 let geometryPending = null;
+const INSIDE_GROUP = "Double-click to select inside this group.";
 window.knotSelectionProfile = [];
 function cancelGeometryCheck() {
   if (!geometryPending) return;
@@ -552,6 +572,10 @@ function cancelGeometryCheck() {
   geometryPending=null;
   abort.abort();
   drawingRequest("/api/geometry/cancel",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({ticket})}).catch(()=>{});
+}
+// The matrix of the element's own transform attribute.
+function ownMatrix(element) {
+  return Array.from(element.transform?.baseVal ?? []).reduce((m,item)=>m.multiply(DOMMatrix.fromMatrix(item.matrix)),new DOMMatrix());
 }
 function scheduleGeometryCheck() {
   clearTimeout(geometryTimer);
@@ -563,10 +587,9 @@ function scheduleGeometryCheck() {
   if (key === null || !snapshot || state.error || paintPicker || shapeTool) return;
   const node=findNode(key), element=elementFor(key);
   if (!node || !element || typeof element.getBBox!=="function") return;
-  if (node.kind === "group" && node.children.length) $("geometry-status").textContent="Double-click to select inside this group.";
   let model;
   try {
-    model=CanvasGeometry.model(node,element.getBBox());
+    model=CanvasGeometry.model(node,element.getBBox(),ownMatrix(element));
     const matrix=element.getScreenCTM();
     if (!matrix || !Number.isFinite(matrix.inverse().a)) return;
   } catch {return;}
@@ -582,7 +605,7 @@ function scheduleGeometryCheck() {
   }
   const probes=CanvasGeometry.probes(model), cacheKey=JSON.stringify([key,probes]);
   function install(result,cached) {
-    state.geometry={snapshot,key,model,curveEditable,capabilities:result.capabilities || {},reason:result.reason};
+    state.geometry={snapshot,key,model,curveEditable,capabilities:result.capabilities || {},reason:result.reason,route:result.route};
     renderGeometryWidget();
     window.knotSelectionProfile.push({key,cached,handles_ms:performance.now()-started,...result.timings});
     if (window.knotSelectionProfile.length>200) window.knotSelectionProfile.shift();
@@ -593,7 +616,7 @@ function scheduleGeometryCheck() {
     if (sequence!==geometrySequence || paintPicker) return;
     const ticket=crypto.randomUUID(),abort=new AbortController();
     geometryPending={ticket,abort};
-    $("geometry-status").textContent=(curveEditable?"Drag Bézier knobs to reshape. ":"")+"Checking move and resize…";
+    $("geometry-status").textContent=(curveEditable?"Drag Bézier knobs to reshape. ":"")+(model.kind==="group"?"Checking move…":"Checking move and resize…");
     try {
       const response=await drawingRequest("/api/geometry",{method:"POST",headers:{"Content-Type":"application/json"},signal:abort.signal,body:JSON.stringify({snapshot,key,probes,ticket})});
       const result=await response.json();
@@ -750,14 +773,16 @@ function renderGeometryHandles() {
   const curveModel=geometryDrag ? {...model,values:active.latest.values} : model;
   const controls=active.curveEditable ? CanvasGeometry.curveControls(curveModel) : [];
   if (!movable && !handles.length && !controls.length) {
-    $("geometry-status").textContent="This selection cannot be moved or resized.";
-    $("selection-box").title = active.reason || Object.values(capabilities).find(c=>c.reason)?.reason || "This geometry cannot be edited.";
+    const reason=active.reason || Object.values(capabilities).find(c=>c.reason)?.reason;
+    $("geometry-status").textContent=model.kind==="group" ? `${reason || "This group cannot be moved."} ${INSIDE_GROUP}`
+      : "This selection cannot be moved or resized.";
+    $("selection-box").title = reason || "This geometry cannot be edited.";
     return;
   }
   const element = elementFor(active.key), matrix = geometryDrag ? active.matrix : element?.getScreenCTM();
   if (!matrix) return;
   $("selection-box").hidden = true;
-  $("geometry-status").textContent=(movable?"Drag to move. ":"")+(handles.length?"Drag box handles to resize. ":"")+(controls.length?"Drag anchors or Bézier knobs to reshape. ":"")+"Escape cancels.";
+  $("geometry-status").textContent=(movable?"Drag to move. ":"")+(handles.length?"Drag box handles to resize. ":"")+(controls.length?"Drag anchors or Bézier knobs to reshape. ":"")+(model.kind==="group" && !geometryDrag ? INSIDE_GROUP : "Escape cancels.");
   const b = geometryDrag ? active.latest.bounds : model.bounds, canvas = $("canvas").getBoundingClientRect();
   const point = (x,y) => { const p = new DOMPoint(x,y).matrixTransform(matrix); return [p.x-canvas.left,p.y-canvas.top]; };
   const corners = [[b.x,b.y],[b.x+b.width,b.y],[b.x+b.width,b.y+b.height],[b.x,b.y+b.height]].map(([x,y])=>point(x,y));
@@ -809,7 +834,7 @@ function startGeometryDrag(event,handle) {
   const drag={...active,curve,matrix,inverse:matrix.inverse(),origin,handle,pointerId:event.pointerId,startX:event.clientX,startY:event.clientY,moved:false,finishing:false,error:null,latest:{values:active.model.values,bounds:active.model.bounds}};
   geometryDrag=drag;
   const controller=new PaintSession({
-    request:paintRequest,session,snapshot:state.snapshot,key:active.key,beginAction:"begin_geometry",
+    request:paintRequest,session,snapshot:state.snapshot,key:active.key,beginAction:"begin_geometry",begin:active.route?{route:active.route}:{},
     drawing(data) { ++state.loadSequence; return displayScene(data); },
     status(message,error) { if (error) drag.error=message; else drag.error=null; $("edit-status").textContent=error?message:"Drag to edit; release to keep, Escape to cancel."; $("edit-status").classList.toggle("error",error); },
     profile: recordPaintTiming,

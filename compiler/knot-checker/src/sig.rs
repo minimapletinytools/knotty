@@ -96,14 +96,22 @@ pub fn var_id(vars: &HashMap<String, VarBinding>, name: &str) -> Option<TypeVarI
 pub(crate) fn constraint_args(
     sub: &mut Substitution,
     vars: &HashMap<String, VarBinding>,
-    names: &[String],
+    args: &[Type],
 ) -> Option<TypeVarId> {
-    let args = names
+    let args = args
         .iter()
-        .map(|name| match vars.get(name)? {
-            VarBinding::Ty(id) => Some(*id),
-            VarBinding::Ctor(r, args) => {
-                Some(sub.fresh_bound(Structure::Ctor(r.clone(), args.clone())))
+        .map(|arg| {
+            let Type::Var(name) = arg else {
+                // A type that the context applies, such as `Sensitivity a`:
+                // build it from the variables of the signature.
+                let mut vars = vars.clone();
+                return Some(build(sub, arg, &mut vars, &mut |sub, _| sub.fresh_unbound()));
+            };
+            match vars.get(name)? {
+                VarBinding::Ty(id) => Some(*id),
+                VarBinding::Ctor(r, args) => {
+                    Some(sub.fresh_bound(Structure::Ctor(r.clone(), args.clone())))
+                }
             }
         })
         .collect::<Option<Vec<_>>>()?;

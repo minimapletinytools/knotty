@@ -3,6 +3,7 @@
 //! which constructor field a `.field`, an update or a pattern selects.
 use super::*;
 use knot_checker::program::TypedProgram;
+use std::collections::HashMap;
 
 #[derive(Debug)]
 pub(super) struct RecordShape {
@@ -10,6 +11,9 @@ pub(super) struct RecordShape {
     /// Field names in declaration order.
     pub fields: Vec<String>,
     params: Vec<String>,
+    /// The head of the data instance that declares the record, as `module`
+    /// refers to it. `None` for a record declared with `data`.
+    head: Option<Vec<CType>>,
     /// The declared type of each field, as `module` refers to it.
     types: Vec<CType>,
     module: Vec<String>,
@@ -28,19 +32,48 @@ impl RecordShape {
     }
     /// The type of every field of a record with type arguments `args`.
     fn field_types(&self, args: &[Ty]) -> Option<Vec<Ty>> {
-        let arguments = self
-            .params
-            .iter()
-            .map(String::as_str)
-            .zip(args)
-            .collect::<BTreeMap<_, _>>();
+        let bound;
+        let arguments = match &self.head {
+            None => self
+                .params
+                .iter()
+                .map(String::as_str)
+                .zip(args)
+                .collect::<BTreeMap<_, _>>(),
+            Some(_) => {
+                bound = self.bind(args)?;
+                bound.iter().map(|(name, ty)| (name.as_str(), ty)).collect()
+            }
+        };
         self.types
             .iter()
             .map(|ty| instantiate(ty, &arguments, &self.module))
             .collect()
     }
+    /// The type of each variable of the record's data instance head when the
+    /// family's arguments are `args`, or `None` if `args` do not have the
+    /// constructors that the head names. A record declared with `data` has no
+    /// head and matches every `args`.
+    fn bind(&self, args: &[Ty]) -> Option<HashMap<String, Ty>> {
+        let Some(head) = &self.head else {
+            return Some(HashMap::new());
+        };
+        knot_checker::family::match_head(head, args, |pattern, arg| match (pattern, arg) {
+            (CType::Named(name, patterns), Ty::Named(actual, parts))
+                if type_name(&reference(name, &self.module)) == *actual
+                    && patterns.len() == parts.len() =>
+            {
+                Some(parts.clone())
+            }
+            (CType::Tuple(patterns), Ty::Tuple(parts)) if patterns.len() == parts.len() => {
+                Some(parts.clone())
+            }
+            (CType::Unit, Ty::Unit) => Some(Vec::new()),
+            _ => None,
+        })
+    }
 }
-fn instantiate(
+pub(super) fn instantiate(
     ty: &CType,
     arguments: &BTreeMap<&str, &Ty>,
     module: &[String],
@@ -76,6 +109,8 @@ fn instantiate(
 pub(super) struct RecordIndex {
     by_ctor: BTreeMap<GlobalName, Arc<RecordShape>>,
     by_type: BTreeMap<String, Arc<RecordShape>>,
+    /// The record data instances of each data family, by the family's name.
+    by_family: BTreeMap<String, Vec<Arc<RecordShape>>>,
 }
 impl RecordIndex {
     pub fn new<'a>(programs: impl IntoIterator<Item = &'a TypedProgram>) -> Self {
@@ -91,10 +126,16 @@ impl RecordIndex {
                     ctor: ctor.clone(),
                     fields: info.field_names().map(str::to_owned).collect(),
                     params: info.params.clone(),
+                    head: info.head.clone(),
                     types: info.fields.iter().map(|(_, ty)| ty.clone()).collect(),
                     module: program.canonical.name.clone(),
                 });
-                index.by_type.insert(type_name(&ty), shape.clone());
+                if info.head.is_some() {
+                    let records = index.by_family.entry(type_name(&ty)).or_default();
+                    records.push(shape.clone());
+                } else {
+                    index.by_type.insert(type_name(&ty), shape.clone());
+                }
                 index.by_ctor.insert(ctor, shape);
             }
         }
@@ -105,7 +146,12 @@ impl RecordIndex {
     }
     pub fn of_type(&self, ty: &Ty) -> Option<&Arc<RecordShape>> {
         match ty {
-            Ty::Named(name, _) => self.by_type.get(name),
+            Ty::Named(name, args) => self.by_type.get(name).or_else(|| {
+                self.by_family
+                    .get(name)?
+                    .iter()
+                    .find(|shape| shape.bind(args).is_some())
+            }),
             _ => None,
         }
     }
@@ -184,9 +230,31 @@ impl Walker<'_> {
         Ok((shape.ctor.clone(), children))
     }
 
-    /// Select a rule for the fields of a record from the registered product
-    /// rules or, when the request is a record with the same field names, the
-    /// rule that requests each field from the field of the same name.
+    /// Select a rule for the fields of the record at `site` from the product
+    /// rules that the application registered for its type.
+    pub(super) fn select_registered_record_rule(
+        &mut self,
+        site: &Site,
+        args: &[Site],
+        request: &Ty,
+    ) -> Result<Option<(String, Ty)>, EditError> {
+        let Some(value) = &site.ty else {
+            return Ok(None);
+        };
+        if args.is_empty() || self.probes.records().of_type(value).is_none() {
+            return Ok(None);
+        }
+        let rules = self.registered_products(value);
+        if rules.is_empty() {
+            return Ok(None);
+        }
+        self.select_field_rule(site, args, request, &rules)
+    }
+
+    /// Select the rule for a request that is a record with the field names of
+    /// the record at `site`: it requests each field from the field of the
+    /// same name. The callers try `select_split_rule` first, because the type
+    /// `Sensitivity value` and a plain `value` have those field names too.
     pub(super) fn select_record_rule(
         &mut self,
         site: &Site,
@@ -202,12 +270,6 @@ impl Walker<'_> {
         };
         if args.is_empty() {
             return Ok(None);
-        }
-        let rules = self.registered_products(value);
-        if !rules.is_empty() {
-            if let Some(selected) = self.select_field_rule(site, args, request, &rules)? {
-                return Ok(Some(selected));
-            }
         }
         let Some((request_shape, positions)) = index
             .of_type(request)

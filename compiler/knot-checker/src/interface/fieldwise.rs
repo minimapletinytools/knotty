@@ -1,9 +1,13 @@
 //! The fieldwise `Constriction` between two records (spec §10.7).
 //!
-//! An instance that leaves out `fits` gets a `fits` that validates field by
-//! field, in the value record's declaration order, with each field pair's
-//! own `Constriction`. A `materialize` left out with it is built the same
-//! way. Both records must have exactly the same field names, all in scope.
+//! The compiler writes the `fits` of an instance that leaves `fits` out. The
+//! generated `fits` checks field by field, in the value record's declaration
+//! order, with each field pair's own `Constriction`. The compiler writes a
+//! `materialize` that the instance leaves out as well: it calls `materialize`
+//! of each field pair with `Just` of the current record's field. Where there
+//! is no current record, it passes `Just` of the field of `default` if the
+//! value record has a `Default` instance, and `Nothing` otherwise. Both
+//! records must have exactly the same field names, all in scope.
 
 use knot_canonical::ast::{CDecl, CInstanceDecl, CType};
 use knot_syntax::span::Spanned;
@@ -19,7 +23,7 @@ pub fn applies(inst: &CInstanceDecl) -> bool {
 
 fn record_of<'a>(ty: &CType, records: &'a RecordTable) -> Option<&'a RecordInfo> {
     match ty {
-        CType::Named(head, _) => records.of_type(head),
+        CType::Named(head, args) => records.of_written(head, args),
         _ => None,
     }
 }

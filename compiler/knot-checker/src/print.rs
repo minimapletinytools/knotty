@@ -25,6 +25,11 @@ pub struct Printer {
 pub fn ref_name(r: &Ref) -> String {
     match r {
         Ref::Local(n) | Ref::TopLevel(n) | Ref::Builtin(n) | Ref::Unresolved(n) => n.clone(),
+        // A name under the qualifier of the derived data family already
+        // names its module, and is written that way in every module.
+        Ref::Imported { name, .. } if knot_canonical::derived::parse(name).is_some() => {
+            name.clone()
+        }
         Ref::Imported { module, name } => format!("{}.{}", module.join("."), name),
     }
 }

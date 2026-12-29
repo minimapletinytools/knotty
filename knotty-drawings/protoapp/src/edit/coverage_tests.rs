@@ -196,6 +196,90 @@ fn optional_values_constructor_changes_and_transform_centers_remain_editable() {
 }
 
 #[test]
+fn nodes_written_with_their_constructors_take_edits_in_place() {
+    let mut f = Fixture::new("svg 100 100 [ContainerNode (svg 40 50 [ellipse 1 2 3 4 |> set_fill blue]), ShapeNode defaultCommon (LineShape Line { x1 = 1, y1 = 2, x2 = 3, y2 = 4, stroke = defaultStroke }), ShapeNode defaultCommon (PathShape Path { commands = [MoveTo 1 2, LineTo 3 4], fill = defaultFill, stroke = defaultStroke })]");
+    for (key, field, value) in [
+        ("0", "width", json!(45.0)),
+        ("0.0", "rx", json!(8.0)),
+        ("0.0", "fill.paint", json!([200, 10, 10])),
+        ("1", "x2", json!(9.0)),
+        ("2", "commands", json!([["M", 1.0, 2.0], ["L", 7.0, 4.0]])),
+    ] {
+        f.edit_and_undo(key, field, value);
+    }
+}
+
+/// Each function below has an unravel that takes a `Maybe` request for a type of
+/// `Types.knot`, which the engine converts the library's request to.
+#[test]
+fn user_unravels_take_maybe_requests_for_the_types_of_the_library() {
+    let functions = r#"
+@unravel(🧶spin)
+spin :: Float -> TransformOp
+spin turns = Rotate (turns * 90) Nothing
+
+🧶spin :: Float -> Maybe TransformOp -> Unravelled (Maybe Float)
+🧶spin _ request = case request of
+  Nothing -> Unravel Nothing
+  Just (Rotate angle Nothing) -> Unravel (Just (angle / 90))
+  _ -> Snag
+
+@unravel(🧶seg)
+seg :: Float -> PathCommand
+seg x = LineTo x 0
+
+🧶seg :: Float -> Maybe PathCommand -> Unravelled (Maybe Float)
+🧶seg _ request = case request of
+  Nothing -> Unravel Nothing
+  Just (LineTo x y) -> if y == 0 then Unravel (Just x) else Snag
+  _ -> Snag
+
+@unravel(🧶fit)
+fit :: Float -> Maybe ViewBox
+fit size = Just ViewBox { minX = 0, minY = 0, width = size, height = size }
+
+🧶fit :: Float -> Maybe (Maybe ViewBox) -> Unravelled (Maybe Float)
+🧶fit _ request = case request of
+  Nothing -> Unravel Nothing
+  Just (Just box) -> if box.width == box.height then Unravel (Just box.width) else Snag
+  _ -> Snag
+"#;
+    for (program, key, field, value, written) in [
+        ("svg 100 100 [rect 1 2 3 4 |> set_transform [spin 1]]", "0", "transform", json!([["rotate", 180.0]]), "set_transform [spin (2.0)]"),
+        ("svg 100 100 [rect 1 2 3 4 |> add_transform (spin 1)]", "0", "transform", json!([["rotate", 180.0]]), "add_transform (spin (2.0))"),
+        ("svg 100 100 [path [MoveTo 0 0, seg 3]]", "0", "commands", json!([["M", 0.0, 0.0], ["L", 7.0, 0.0]]), "path [MoveTo 0 0, seg (7.0)]"),
+        ("svg 100 100 [] |> set_optional_view_box (fit 100)", "", "viewBox", json!([0.0, 0.0, 200.0, 200.0]), "set_optional_view_box (fit (200.0))"),
+    ] {
+        let mut f = Fixture::source(format!(
+            "module Drawing where\nimport KnottyDrawings\nimport Types\n{functions}\nprogram = {program}\n"
+        ));
+        let result = f.apply(key, field, value.clone());
+        assert_eq!(result["ok"], true, "{program}: {result}");
+        assert_eq!(f.value(key, field), value, "{program}");
+        let source = std::fs::read_to_string(f.drawing.path()).unwrap();
+        assert!(source.contains(written), "{program}: {source}");
+    }
+}
+
+/// The text has no `id` to change, and `apply` lashes no setter for one. The
+/// app gives the same reason for a group that the source builds with `group`
+/// as for one that it writes out with its constructors.
+#[test]
+fn a_missing_id_in_a_group_is_refused_with_a_readable_reason() {
+    for group in [
+        "group [text 1 2 \"hi\" |> set_font_size 12] |> set_opacity 0.7",
+        "ContainerNode (Container { kind = Group, common = defaultCommon { opacity = 0.7 }, children = [text 1 2 \"hi\" |> set_font_size 12] })",
+    ] {
+        let mut f = Fixture::new(&format!("svg 100 100 [{group}]"));
+        let result = f.apply("0.0", "id", json!("zz"));
+        assert_eq!(result["ok"], false, "{group}: {result}");
+        let reason = result["reason"].as_str().unwrap();
+        assert!(reason.starts_with("This change cannot satisfy the request"), "{group}: {reason}");
+        f.edit_and_undo("0.0", "x", json!(9.0));
+    }
+}
+
+#[test]
 fn concat_map_forwards_non_circle_geometry() {
     let mut f =
         Fixture::new("svg 100 100 (concatMap (\\x -> [line x 2 3 4, ellipse x 20 5 6]) [10,30])");
@@ -286,7 +370,8 @@ fn combined_geometry_previews_are_atomic_cancelable_and_one_undo_step() {
             PreviewRequest::BeginGeometry {
                 session: "drag".into(),
                 snapshot,
-                key: "0".into()
+                key: "0".into(),
+                route: None,
             }
         )["ok"],
         true
@@ -347,7 +432,8 @@ fn combined_geometry_previews_are_atomic_cancelable_and_one_undo_step() {
             PreviewRequest::BeginGeometry {
                 session: "drag2".into(),
                 snapshot,
-                key: "0".into()
+                key: "0".into(),
+                route: None,
             }
         )["ok"],
         true
@@ -1154,12 +1240,18 @@ fn unravel_stories_behave_as_their_headers_say() {
             let optional = |w: &str| (w != "-").then(|| w.to_owned());
             let result = match words.as_slice() {
                 ["edit", key, name, value] => f.apply(key, name, serde_json::from_str(value).unwrap()),
+                // One drag of a group, by an offset.
+                ["move", key, dx, dy] => {
+                    let route = check_group(&mut f, key)["route"].clone();
+                    drag_group(&mut f, key, &route, dx.parse().unwrap(), dy.parse().unwrap())
+                }
                 // One drag: every geometry field of the shape at once.
                 ["geometry", key, value] => {
                     let begin = PreviewRequest::BeginGeometry {
                         session: "story".into(),
                         snapshot: f.snapshot(),
                         key: (*key).into(),
+                        route: None,
                     };
                     let mut result = f.editor.preview(&mut f.drawing, begin);
                     if result["ok"] == true {
@@ -1252,4 +1344,155 @@ fn a_drag_on_one_axis_is_allowed_when_another_value_can_hold_the_other_axis() {
         assert_eq!(result["capabilities"][capability]["editable"], true, "{result}");
     }
     assert_eq!(std::fs::read_to_string(f.drawing.path()).unwrap(), f.original);
+}
+
+/// Check the moves of the group at `key` as the canvas does.
+fn check_group(f: &mut Fixture, key: &str) -> Value {
+    let probes = [("moveX", json!({"dx":1.0,"dy":0.0})), ("moveY", json!({"dx":0.0,"dy":1.0}))];
+    let snapshot = f.snapshot();
+    f.editor.geometry_check(
+        &mut f.drawing,
+        GeometryCheck {
+            snapshot,
+            key: key.into(),
+            probes: probes.into_iter().map(|(k, v)| (k.into(), v)).collect(),
+        },
+    )
+}
+/// Drag the group at `key` by `dx` and `dy` along `route` and keep the edit.
+fn drag_group(f: &mut Fixture, key: &str, route: &Value, dx: f64, dy: f64) -> Value {
+    let begin = json!({"action":"begin_geometry","session":"s","snapshot":f.snapshot(),"key":key,"route":route});
+    let begun = f.editor.preview(&mut f.drawing, serde_json::from_value(begin).unwrap());
+    assert_eq!(begun["ok"], true, "{begun}");
+    let mut result = Value::Null;
+    // Every update starts from the source before the drag.
+    for part in [0.5, 1.0] {
+        let update = json!({"action":"update","session":"s","snapshot":f.snapshot(),"value":{"dx":dx*part,"dy":dy*part}});
+        result = f.editor.preview(&mut f.drawing, serde_json::from_value(update).unwrap());
+    }
+    let end = if result["ok"] == true { "accept" } else { "cancel" };
+    let end = json!({"action":end,"session":"s"});
+    f.editor.preview(&mut f.drawing, serde_json::from_value(end).unwrap());
+    result
+}
+const FACADE: &str = "
+data Opening = Opening { x :: Float, y :: Float, width :: Float, height :: Float } deriving (Eq, Default)
+door = Opening { x = 150, y = 180, width = 50, height = 80 }
+windows =
+  [ Opening { x = 60, y = 60, width = 40, height = 50 }
+  , Opening { x = 150, y = 60, width = 40, height = 50 }
+  ]
+ground = 260
+draw_window :: Opening -> Node
+draw_window w = group
+  [ rect w.x w.y w.width w.height
+  , rect (w.x + 3) (w.y + 3) (w.width / 2 - 4.5) (w.height - 6)
+  ]
+draw_door :: Opening -> Node
+draw_door d = group
+  [ rect d.x (ground - d.height) d.width d.height
+  , circle (d.x + d.width - 8) (ground - d.height / 2) 2.5
+  ]
+program = svg 360 300 (map draw_window windows <> [draw_door door])
+";
+const ICON: &str = "
+icon :: Float -> Node
+icon size = group [rect 0 0 size size, circle 10 10 5]
+";
+
+#[test]
+fn a_group_moves_through_its_translate_its_data_or_a_lash() {
+    let program = |text: &str| format!("\nprogram = svg 200 200 [{text}]\n");
+    // The drawing, the group, the route, and the change to the source for a
+    // move by 20 and 10.
+    let cases = [
+        // A Translate that is there.
+        (program("group [rect 1 2 3 4] |> set_transform [Translate 5 6]"), "0", "translate",
+            "[Translate 5 6]", "[Translate (25.0) (16.0)]"),
+        (program("group [rect 1 2 3 4] |> add_transform (Translate 5 6)"), "0", "translate",
+            "(Translate 5 6)", "(Translate (25.0) (16.0))"),
+        // The position is the group's own data.
+        (FACADE.into(), "1", "data", "x = 150, y = 60", "x = (170.0), y = (70.0)"),
+        (program("group [rect (1 + left) 2 3 4]") + "left = 7\n", "0", "lash",
+            "3 4]", "3 4] |> add_transform (Types.Translate (20.0) (10.0))"),
+        // The numbers are typed into the group.
+        (program("group [rect 1 2 3 4, group [circle 5 6 7]]"), "0", "lash",
+            "7]]", "7]] |> add_transform (Types.Translate (20.0) (10.0))"),
+        (program("group (map (\\i -> rect (i * 30) 1 2 3) [1, 2])"), "0", "lash",
+            "[1, 2])", "[1, 2]) |> add_transform (Types.Translate (20.0) (10.0))"),
+        // A group in a group moves alone.
+        (program("group [rect 1 2 3 4, group [circle 5 6 7]]"), "0.1", "lash",
+            "6 7]", "6 7] |> add_transform (Types.Translate (20.0) (10.0))"),
+        // The use of a shared helper is a cleat.
+        (ICON.to_string() + &program("icon 20 |> cleat, icon 30 |> cleat"), "1", "lash",
+            "30 |> cleat", "30 |> cleat |> add_transform (Types.Translate (20.0) (10.0))"),
+    ];
+    for (source, key, route, before, after) in cases {
+        let source = format!("module Drawing where\nimport KnottyDrawings\nimport Types\n{source}");
+        assert_eq!(source.matches(before).count(), 1, "{before}");
+        let mut f = Fixture::source(source.clone());
+        let check = check_group(&mut f, key);
+        assert_eq!(check["route"], route, "{source}\n{check}");
+        for direction in ["moveX", "moveY"] {
+            assert_eq!(check["capabilities"][direction]["editable"], true, "{source}\n{check}");
+        }
+        assert_eq!(std::fs::read_to_string(f.drawing.path()).unwrap(), source, "a check writes nothing");
+        let result = drag_group(&mut f, key, &check["route"], 20.0, 10.0);
+        assert_eq!(result["ok"], true, "{source}\n{result}");
+        assert_eq!(std::fs::read_to_string(f.drawing.path()).unwrap(), source.replace(before, after));
+        // The next drag changes the Translate that the first one wrote.
+        let check = check_group(&mut f, key);
+        assert_eq!(check["route"], if route == "data" { "data" } else { "translate" }, "{check}");
+        let snapshot = f.snapshot();
+        assert_eq!(f.editor.undo(&mut f.drawing, &snapshot)["ok"], true);
+        assert_eq!(std::fs::read_to_string(f.drawing.path()).unwrap(), source, "one undo step");
+    }
+}
+
+#[test]
+fn a_door_moves_with_the_ground_that_only_it_stands_on() {
+    let source = format!("module Drawing where\nimport KnottyDrawings\nimport Types\n{FACADE}");
+    let mut f = Fixture::source(source.clone());
+    let check = check_group(&mut f, "2");
+    assert_eq!(check["route"], "data", "{check}");
+    assert_eq!(drag_group(&mut f, "2", &check["route"], 20.0, -10.0)["ok"], true);
+    assert_eq!(
+        std::fs::read_to_string(f.drawing.path()).unwrap(),
+        source.replace("x = 150, y = 180", "x = (170.0), y = 180").replace("ground = 260", "ground = (250.0)")
+    );
+}
+
+#[test]
+fn a_group_that_cannot_move_alone_is_refused() {
+    let head = "module Drawing where\nimport KnottyDrawings\nimport Types\n";
+    let mut f = Fixture::source(format!("{head}{ICON}program = svg 200 200 [icon 20, icon 30]\n"));
+    let check = check_group(&mut f, "1");
+    assert_eq!(check["route"], Value::Null, "{check}");
+    for direction in ["moveX", "moveY"] {
+        let answer = &check["capabilities"][direction];
+        assert_eq!(answer["editable"], false, "{check}");
+        assert!(answer["reason"].as_str().unwrap().contains("|> cleat"), "{check}");
+    }
+}
+
+#[test]
+fn a_transformed_group_moves_in_the_coordinates_outside_it() {
+    let head = "module Drawing where\nimport KnottyDrawings\nimport Types\n";
+    let mut f = Fixture::source(format!(
+        "{head}at = [10, 30]\nprogram = svg 200 200 (map (\\x -> group [rect x (x + 5) 4 4] |> set_transform [Rotate 90 Nothing, Scale 2 2]) at)\n"
+    ));
+    // Left 20 and down 20 on the page is right 10 and down 10 inside the group.
+    let result = drag_group(&mut f, "1", &json!("data"), -20.0, 20.0);
+    assert_eq!(result["ok"], true, "{result}");
+    assert_eq!(f.value("1.0", "x"), json!(40.0));
+    assert_eq!(f.value("1.0", "y"), json!(45.0));
+    assert_eq!(f.value("0.0", "x"), json!(10.0));
+}
+
+#[test]
+fn a_setter_for_a_child_is_not_lashed_onto_its_group() {
+    let mut f = Fixture::new("svg 100 100 [group [rect 1 2 3 4, circle 5 6 7]]");
+    assert_eq!(f.apply("0.0", "fill.paint", json!([1, 2, 3]))["ok"], true);
+    let source = std::fs::read_to_string(f.drawing.path()).unwrap();
+    assert!(source.contains("rect 1 2 3 4 |> set_fill"), "{source}");
 }

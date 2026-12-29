@@ -1,15 +1,26 @@
-//! Solver assignments are scoped to checked source nodes and lexical call frames.
+//! The pins of one attempt. A pin belongs to a place in the source: a checked
+//! source node, together with the call that reached it. A node that a pass
+//! changed is one place for every call, unless its value depends on a parameter
+//! of a function around it (`places.rs`).
 //! Source spans locate metadata; they never identify a runtime activation.
 use super::*;
-use knot_checker::program::{NodeKind, NodeRef};
+use knot_checker::{
+    ast::NodeId,
+    program::{NodeKind, NodeRef},
+};
 use std::collections::{HashMap, HashSet};
+/// The place that a pin belongs to, and the type of its value.
 #[derive(Clone, Hash, PartialEq, Eq)]
 pub(super) struct Identity {
     node: NodeRef,
+    /// The scope of the call that reached the node, or [`EVERY_CALL`] for a
+    /// node with one pin for every call.
     activation: usize,
     projection: String,
     ty: String,
 }
+/// The scope outside every function body and every `let`.
+const EVERY_CALL: usize = 0;
 type ProjectedPin = (TypedValue, Vec<projections::Projection>);
 
 #[derive(Default)]
@@ -18,9 +29,28 @@ pub(super) struct Pins {
     /// They are left alone until the pass ends. Keyed without the type.
     pub(super) held: HashSet<(NodeRef, usize, String)>,
     assignments: HashMap<Identity, TypedValue>,
-    pub(super) user: HashMap<Identity, TypedValue>,
-    pub(super) repairing: Option<Identity>,
     partial: HashSet<Identity>,
+    /// The expressions of the entry module that have one value for every call.
+    /// `decided_for_every_call` reads the module on its first use.
+    places: std::cell::OnceCell<places::Places>,
+}
+/// The expression nodes of a program by the start and end of their spans. A
+/// span that two expressions have is `None`: it does not identify a node.
+pub(super) type ExpressionNodes = HashMap<(u32, u32), Option<NodeId>>;
+
+/// Read every expression of `program` once. A walk over a source value looks
+/// up each literal in it, and a drawing can hold 100,000 of them.
+fn expression_nodes(program: &knot_checker::program::TypedProgram) -> ExpressionNodes {
+    let mut nodes = ExpressionNodes::new();
+    for (node, info) in &program.nodes {
+        if matches!(info.kind, NodeKind::Expression) {
+            nodes
+                .entry((info.span.start, info.span.end))
+                .and_modify(|same| *same = None)
+                .or_insert(Some(*node));
+        }
+    }
+    nodes
 }
 impl Walker<'_> {
     pub(super) fn restart_attempt(
@@ -45,9 +75,20 @@ impl Walker<'_> {
         self.obligations.clear();
         self.guards.clear();
         self.source_values = Default::default();
-        self.reset_user_pins();
         Ok(())
     }
+    /// Return the place that a pin at `site` belongs to.
+    ///
+    /// | Node | Pin |
+    /// | --- | --- |
+    /// | a pass changed it, and it reads no parameter | one for every call |
+    /// | reads a parameter | one for each call: its value can differ between two calls |
+    /// | no pass changed it | one for each call: a request can still change it, or a part of it |
+    ///
+    /// The last row covers a node whose request already fits. In
+    /// `y i = if i == 0 then 10 else y (i - 1) + gap i`, a pin of the `1` for
+    /// every call would pin each deeper `y (i - 1)`, and no request would reach
+    /// the `10`.
     pub(super) fn source_identity(&self, site: &Site) -> Option<Identity> {
         let (root, construction) = if site.synthetic {
             let recipe = site.recipe.as_ref()?;
@@ -63,50 +104,57 @@ impl Walker<'_> {
             .map(|m| m.program.as_ref())
             .chain(self.bundled.iter())
             .find(|p| p.canonical.name == root.module)?;
-        let mut matches = program.nodes.iter().filter(|(_, info)| {
-            matches!(info.kind, NodeKind::Expression) && info.span == root.expr.span
-        });
-        let (node, _) = matches.next()?;
-        if matches.next().is_some() {
-            return None;
-        }
+        let node = if std::ptr::eq(program, self.snapshot.graph.entry().program.as_ref()) {
+            let span = root.expr.span;
+            let nodes = self.entry_nodes.get_or_init(|| expression_nodes(program));
+            (*nodes.get(&(span.start, span.end))?)?
+        } else {
+            let mut matches = program.nodes.iter().filter(|(_, info)| {
+                matches!(info.kind, NodeKind::Expression) && info.span == root.expr.span
+            });
+            let (node, _) = matches.next()?;
+            if matches.next().is_some() {
+                return None;
+            }
+            *node
+        };
         let projection = projections::render("source".into(), &site.projections, None).ok()?;
         Some(Identity {
-            node: program.node_ref(*node),
-            activation: root.scope,
+            node: program.node_ref(node),
+            activation: if self.decided_for_every_call(root) {
+                EVERY_CALL
+            } else {
+                root.scope
+            },
             projection: format!("{construction}:{projection}"),
             ty: site.ty.as_ref().map(Ty::source).unwrap_or_default(),
         })
     }
+    /// True if a pass changed the node at `site` and the node reads no
+    /// parameter of a function around it.
+    fn decided_for_every_call(&self, site: &Site) -> bool {
+        let span = site.expr.span;
+        self.patches.contains_key(&(span.start, span.end))
+            && self.editable(site)
+            && self
+                .solver_pins
+                .places
+                .get_or_init(|| places::Places::of(&self.snapshot.graph.entry().program.canonical))
+                .same_in_every_call(span)
+    }
     fn assignment(&self, site: &Site, depth: usize) -> (Option<ProjectedPin>, bool) {
         if self.solver_pins.assignments.is_empty()
-            && self.solver_pins.user.is_empty()
             && self.solver_pins.partial.is_empty()
         {
             return (None, false);
         }
         if depth >= 128 {
-            self.too_deep.set(true);
+            self.walks.stop_too_deep();
             return (None, false);
         }
         let mut partial = false;
         if let Some(id) = self.source_identity(site) {
-            if self.solver_pins.repairing.as_ref() == Some(&id) {
-                return (None, false);
-            }
-            // User locks are monomorphic entry bindings. An untyped syntax
-            // projection may locate that same binding before recovering its type.
-            let user = self
-                .solver_pins
-                .user
-                .iter()
-                .find(|(key, _)| {
-                    key.node == id.node
-                        && key.activation == id.activation
-                        && key.projection == id.projection
-                })
-                .map(|(_, value)| value);
-            if let Some(value) = user.or_else(|| self.solver_pins.assignments.get(&id)) {
+            if let Some(value) = self.solver_pins.assignments.get(&id) {
                 return (Some((value.clone(), vec![])), false);
             }
             partial = self.solver_pins.partial.contains(&id);
@@ -233,16 +281,14 @@ impl Walker<'_> {
         for mut site in std::mem::take(&mut self.proposals) {
             let value = self.source_value(&site)?;
             let ty = Ty::from_value(value.value_type());
-            site.ty = Some(ty.clone());
+            site.ty = Some(ty);
             let identity = self.source_identity(&site).ok_or_else(|| {
                 EditError::Unsupported(
                     "solver assignment needs an unambiguous checked source node and activation"
                         .into(),
                 )
             })?;
-            if self.solver_pins.assignments.contains_key(&identity)
-                || self.solver_pins.user.contains_key(&identity)
-            {
+            if self.solver_pins.assignments.contains_key(&identity) {
                 continue;
             }
             if self.probes.has_structural_fields(&value)? && !self.materialized_assignment(&site) {
@@ -251,14 +297,9 @@ impl Walker<'_> {
                 self.solver_pins.partial.insert(identity);
                 continue;
             }
-            let reference = self.probes.reference(&value)?;
-            let request_type = Ty::Named("Maybe".into(), vec![ty]);
-            self.probes.declarations.clear();
-            let (request, _) = self
-                .probes
-                .evaluate_lazy(&format!("Just {reference}"), Some(&request_type))?;
-            // Exact pins use the checked Eq semantics, including rejection of
-            // non-reflexive values. They never replace capture provenance.
+            let (request, request_type) = self.exact_request(&value)?;
+            // Refuse a value that does not equal itself, such as NaN. The pin
+            // does not replace the capture provenance of the value.
             if !self.fits(&site, &request, &request_type)? {
                 return Err(EditError::ValidationFailed);
             }

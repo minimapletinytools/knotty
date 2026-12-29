@@ -33,48 +33,59 @@ use knot_syntax::span::{Span, Spanned};
 /// them — `Ref::TopLevel("Circle")` and `Ref::TopLevel("Rectangle")` both
 /// map to the same `[(Circle, 1), (Rectangle, 2)]` list for a `data Shape =
 /// Circle Float | Rectangle Float Float`. Built-in enum-shaped types
-/// (`Bool`, `Maybe`, `Either`, `Ordering`) are seeded up front; `List`
+/// (`Bool`, `Maybe`, `Either`, `Ordering`) come from `builtin_groups`; `List`
 /// isn't — its patterns are `CPattern::Cons`/`CPattern::Nil`, a distinct
 /// pattern shape entirely, not `CPattern::Ctor`, so it's handled directly
 /// in `head_kind`/`complete_signature` instead of through this table.
 pub struct CtorTable {
+    /// The sibling sets of the constructors that the module declares and
+    /// imports.
     by_ctor: HashMap<Ref, Vec<(Ref, usize)>>,
+    /// The generated instances of the derived data family in scope
+    /// (`crate::request`): no declaration in scope gives the constructors of
+    /// one, so `siblings_of` reads them from here.
+    requests: crate::request::RequestScope,
+}
+
+/// Returns the sibling set of every built-in constructor, keyed by each
+/// constructor of the set. Every `CtorTable` reads this one map.
+///
+/// Derives every built-in sibling group straight from `knot_canonical::
+/// prelude::BUILTIN_CONSTRUCTORS` — that table already has exactly what
+/// a group needs (name, arity, owning type), grouped here by the third
+/// field instead of hardcoded a second time. This used to be its own
+/// hand-maintained literal list; found (and fixed) as a real, easy-to-
+/// miss duplicate while renaming `Option`/`Some`/`None` to `Maybe`/
+/// `Just`/`Nothing` — this file's own list had silently kept the old
+/// names for one extra edit before that was caught.
+fn builtin_groups() -> &'static HashMap<Ref, Vec<(Ref, usize)>> {
+    static GROUPS: std::sync::OnceLock<HashMap<Ref, Vec<(Ref, usize)>>> =
+        std::sync::OnceLock::new();
+    GROUPS.get_or_init(|| {
+        let mut groups: Vec<(usize, Vec<(Ref, usize)>)> = Vec::new();
+        for ctor in knot_canonical::prelude::builtin_constructors() {
+            let member = (Ref::Builtin(ctor.name.clone()), ctor.arity);
+            match groups.iter_mut().find(|(owner, _)| *owner == ctor.decl) {
+                Some((_, members)) => members.push(member),
+                None => groups.push((ctor.decl, vec![member])),
+            }
+        }
+        let mut by_ctor = HashMap::new();
+        for (_, group) in groups {
+            for (r, _) in &group {
+                by_ctor.insert(r.clone(), group.clone());
+            }
+        }
+        by_ctor
+    })
 }
 
 impl CtorTable {
-    /// Derives every built-in sibling group straight from `knot_canonical::
-    /// prelude::BUILTIN_CONSTRUCTORS` — that table already has exactly what
-    /// a group needs (name, arity, owning type), grouped here by the third
-    /// field instead of hardcoded a second time. This used to be its own
-    /// hand-maintained literal list; found (and fixed) as a real, easy-to-
-    /// miss duplicate while renaming `Option`/`Some`/`None` to `Maybe`/
-    /// `Just`/`Nothing` — this file's own list had silently kept the old
-    /// names for one extra edit before that was caught.
+    /// Returns a table that has the built-in constructors only.
     pub fn new() -> Self {
-        let mut table = CtorTable {
+        CtorTable {
             by_ctor: HashMap::new(),
-        };
-        let mut groups: Vec<(&str, Vec<(&str, usize)>)> = Vec::new();
-        for ctor in knot_canonical::prelude::builtin_constructors() {
-            let (name, arity, owner) = (ctor.name.as_str(), ctor.arity, ctor.type_name.as_str());
-            match groups.iter_mut().find(|(o, _)| *o == owner) {
-                Some((_, members)) => members.push((name, arity)),
-                None => groups.push((owner, vec![(name, arity)])),
-            }
-        }
-        for (_, members) in &groups {
-            table.add_group(members);
-        }
-        table
-    }
-
-    fn add_group(&mut self, ctors: &[(&str, usize)]) {
-        let group: Vec<(Ref, usize)> = ctors
-            .iter()
-            .map(|(name, arity)| (Ref::Builtin(name.to_string()), *arity))
-            .collect();
-        for (r, _) in &group {
-            self.by_ctor.insert(r.clone(), group.clone());
+            requests: Default::default(),
         }
     }
 
@@ -82,8 +93,11 @@ impl CtorTable {
     pub fn from_decls(decls: &[Spanned<CDecl>]) -> Self {
         let mut table = CtorTable::new();
         for d in decls {
-            if let CDecl::TypeDecl(_name, _params, variants, _deriving, _) = &d.node {
-                let group: Vec<(Ref, usize)> = variants
+            // The constructors of one data instance are a group of their own:
+            // a `case` on `F Int` needs no constructor of `F Float`.
+            if let Some(constructors) = d.node.constructors() {
+                let group: Vec<(Ref, usize)> = constructors
+                    .variants
                     .iter()
                     .map(|(ctor_name, args)| (Ref::TopLevel(ctor_name.clone()), args.len()))
                     .collect();
@@ -95,8 +109,11 @@ impl CtorTable {
         table
     }
 
-    fn siblings_of(&self, r: &Ref) -> Option<&[(Ref, usize)]> {
-        self.by_ctor.get(r).map(|v| v.as_slice())
+    fn siblings_of(&self, r: &Ref) -> Option<std::borrow::Cow<'_, [(Ref, usize)]>> {
+        match self.by_ctor.get(r).or_else(|| builtin_groups().get(r)) {
+            Some(group) => Some(group.as_slice().into()),
+            None => Some(self.requests.of_ctor(r)?.group().into()),
+        }
     }
 }
 
@@ -137,8 +154,8 @@ fn head_kind(p: &CPattern) -> Head {
         CPattern::Tuple(_) => Head::Tuple,
         CPattern::Cons(..) => Head::Cons,
         CPattern::Nil => Head::Nil,
-        // A record has one constructor and a record pattern only binds
-        // field names (spec §8.1), so it matches every value of its type.
+        // `without_records` rewrites a record pattern before any row
+        // holds it.
         CPattern::Record(..) => Head::Wildcard,
         CPattern::Unit => Head::Unit,
         CPattern::As(..) => unreachable!("unwrap_as already peeled every As"),
@@ -283,8 +300,48 @@ fn is_useful(ctors: &CtorTable, matrix: &[Row], query: &[CPattern]) -> bool {
     }
 }
 
+/// The pattern `p` with each record pattern written as its constructor
+/// applied to wildcards. A record pattern only binds field names (spec §8.1),
+/// so it matches every value that its constructor built. It does not match
+/// every value of the type: a record instance that the compiler generates has
+/// a second constructor (spec §5.8).
+fn without_records(ctors: &CtorTable, p: &CPattern) -> CPattern {
+    let each = |subs: &[Spanned<CPattern>]| -> Vec<Spanned<CPattern>> {
+        subs.iter()
+            .map(|s| Spanned::new(s.span, without_records(ctors, &s.node)))
+            .collect()
+    };
+    let one = |sub: &Spanned<CPattern>| {
+        Box::new(Spanned::new(sub.span, without_records(ctors, &sub.node)))
+    };
+    match p {
+        CPattern::Record(r, _) => {
+            let arity = ctors
+                .siblings_of(r)
+                .and_then(|group| group.iter().find(|(c, _)| c == r).map(|(_, arity)| *arity));
+            match arity {
+                Some(arity) => CPattern::Ctor(
+                    r.clone(),
+                    wildcards(arity)
+                        .into_iter()
+                        .map(|w| Spanned::new(Span::new(0, 0), w))
+                        .collect(),
+                ),
+                None => CPattern::Wildcard(None),
+            }
+        }
+        CPattern::Ctor(r, subs) => CPattern::Ctor(r.clone(), each(subs)),
+        CPattern::Tuple(subs) => CPattern::Tuple(each(subs)),
+        CPattern::Cons(head, tail) => CPattern::Cons(one(head), one(tail)),
+        CPattern::As(inner, name) => CPattern::As(one(inner), name.clone()),
+        other => other.clone(),
+    }
+}
+
 /// `true` if every value of the scrutinee's type is matched by some arm.
 pub fn is_exhaustive(ctors: &CtorTable, arm_patterns: &[CPattern]) -> bool {
+    let arm_patterns: Vec<CPattern> =
+        arm_patterns.iter().map(|p| without_records(ctors, p)).collect();
     let matrix: Vec<Row> = arm_patterns.iter().map(|p| vec![p.clone()]).collect();
     !is_useful(ctors, &matrix, &[CPattern::Wildcard(None)])
 }
@@ -292,6 +349,8 @@ pub fn is_exhaustive(ctors: &CtorTable, arm_patterns: &[CPattern]) -> bool {
 /// Indices of arms that can never be reached — each one's own pattern
 /// matches nothing that every *earlier* arm hasn't already matched.
 pub fn redundant_arms(ctors: &CtorTable, arm_patterns: &[CPattern]) -> Vec<usize> {
+    let arm_patterns: Vec<CPattern> =
+        arm_patterns.iter().map(|p| without_records(ctors, p)).collect();
     let mut redundant = Vec::new();
     for i in 0..arm_patterns.len() {
         let matrix: Vec<Row> = arm_patterns[..i].iter().map(|p| vec![p.clone()]).collect();
@@ -329,14 +388,16 @@ pub enum WarningKind {
 /// module's own doc comment for why the result is `Vec<Warning>`, not
 /// something folded into `check::check_module`'s own `Vec<TypeError>`.
 pub fn check_module_exhaustiveness(decls: &[Spanned<CDecl>]) -> Vec<Warning> {
-    check_module_with_imports(decls, &[])
+    check_module_with_imports(decls, &[], &Default::default())
 }
 
 pub(crate) fn check_module_with_imports(
     decls: &[Spanned<CDecl>],
     imports: &[&crate::modules::CheckedInterface],
+    requests: &crate::request::RequestScope,
 ) -> Vec<Warning> {
     let mut ctors = CtorTable::from_decls(decls);
+    ctors.requests = requests.clone();
     for interface in imports {
         for variants in &interface.variants {
             let group: Vec<_> = variants
@@ -391,7 +452,11 @@ pub(crate) fn check_module_with_imports(
                     walk_expr(&ctors, &default.body, &mut warnings);
                 }
             }
-            CDecl::TypeAlias(..) | CDecl::TypeDecl(..) | CDecl::Primitive(..) => {}
+            CDecl::TypeAlias(..)
+            | CDecl::TypeDecl(..)
+            | CDecl::DataFamily(..)
+            | CDecl::DataInstance(..)
+            | CDecl::Primitive(..) => {}
         }
     }
     warnings
@@ -559,6 +624,29 @@ mod tests {
         let ctors = CtorTable::new();
         let arms = arm_patterns("f x = case x of\n  _ -> 0\n  True -> 1\n  False -> 2\n");
         assert_eq!(redundant_arms(&ctors, &arms), vec![1, 2]);
+    }
+
+    #[test]
+    fn each_data_instance_is_a_group_of_alternatives_of_its_own() {
+        let decls = "data family Request a\n\
+                     data instance Request Int = Exactly Int | Anything\n\
+                     data instance Request Float = Near Float\n";
+        let ctors = CtorTable::from_decls(&self::decls(decls));
+        let one = arm_patterns(&format!("{decls}f x = case x of\n  Exactly n -> n\n"));
+        assert!(!is_exhaustive(&ctors, &one));
+        let both = arm_patterns(&format!(
+            "{decls}f x = case x of\n  Exactly n -> n\n  Anything -> 0\n"
+        ));
+        assert!(is_exhaustive(&ctors, &both));
+        assert!(redundant_arms(&ctors, &both).is_empty());
+        // `Near` is the only constructor at `Float`: no constructor at `Int`
+        // is missing from a `case` on it.
+        let float = arm_patterns(&format!("{decls}f x = case x of\n  Near y -> y\n"));
+        assert!(is_exhaustive(&ctors, &float));
+        let again = arm_patterns(&format!(
+            "{decls}f x = case x of\n  Near y -> y\n  Near z -> z\n"
+        ));
+        assert_eq!(redundant_arms(&ctors, &again), vec![1]);
     }
 
     #[test]

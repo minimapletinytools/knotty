@@ -20,10 +20,10 @@ extra = 20
 atLeast :: Float -> Float -> Float
 atLeast least more = least + more
 
-🧶atLeast :: (Feed Float, Feed Float) -> Maybe Float -> Unravelled (Maybe Float, Maybe Float)
-🧶atLeast (least, _) wanted = case wanted of
-    Nothing -> Unravel (Nothing, Nothing)
+🧶atLeast :: (Feed Float, Feed Float) -> Sensitivity Float -> Unravelled (Sensitivity Float, Sensitivity Float)
+🧶atLeast (least, _) (Sensitivity.Float wanted) = case wanted of
+    Nothing -> Unravel (anything, anything)
     Just total ->
-        if total < least.value then Snag else Unravel (Nothing, Just (total - least.value))
+        if total < least.value then Snag else Unravel (anything, exactly (total - least.value))
 
 program = svg 240 160 [circle 120 80 (atLeast base extra) |> set_fill tomato]

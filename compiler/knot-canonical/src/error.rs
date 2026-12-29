@@ -91,6 +91,14 @@ pub enum CanonErrorKind {
         section: String,
         operand: String,
     },
+    /// A constructor that two declarations of one module declare, or one
+    /// declaration twice. `first` and `second` are the declarations, as
+    /// `data A` or `data instance F Int`.
+    DuplicateConstructor {
+        name: String,
+        first: String,
+        second: String,
+    },
     /// The same field named twice in one construction, update or pattern.
     DuplicateField(String),
     /// `Point { x = 1 }` leaves out a field `Point` declares.
@@ -105,6 +113,22 @@ pub enum CanonErrorKind {
         left: String,
         right: String,
     },
+    /// A name under the qualifier of the derived data family
+    /// (`Sensitivity.M.T.Con`) whose type has no instance of the family.
+    /// `reason` says why the compiler generates none.
+    NoDerivedInstance {
+        name: String,
+        reason: String,
+    },
+    /// A module name, or the alias of an import, that the qualifier of the
+    /// derived data family reserves: `Sensitivity`, or a name below it.
+    ReservedQualifier(String),
+    /// An instance that only the compiler declares (`derived::owns_instance`).
+    /// The text says which instances those are.
+    ReservedInstance(String),
+    /// A constraint in a context that no instance can meet
+    /// (`derived::unmeetable`).
+    UnmeetableContext(String),
     Custom(String),
 }
 

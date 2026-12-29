@@ -8,7 +8,7 @@ use knot_checker::{
     modules::{check_import_list, exported_names, CheckedInterface},
     program::TypedProgram,
 };
-use knot_syntax::ast::decl::{Decl, Exports, Fixity, Import, ImportNames, Module};
+use knot_syntax::ast::decl::{Decl, ExposedItem, Exports, Fixity, Import, ImportNames, Module};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     path::{Path, PathBuf},
@@ -24,6 +24,11 @@ use std::{
 pub struct EntryExtension {
     pub imports: Vec<(Vec<String>, String)>,
     pub suffix: String,
+    /// Modules that the compiler generated, each a name and its source. An
+    /// import of one of these names loads this source and no file. A generated
+    /// module may declare data families and data instances, which a module
+    /// read from a file can't, and may import any module of the project.
+    pub generated: Vec<(Vec<String>, String)>,
 }
 
 #[derive(Clone)]
@@ -35,8 +40,22 @@ pub struct LoadedModule {
     // The import header is sufficient to re-resolve byte-identical dependency sources.
     imports: Arc<[Import]>,
     pub(crate) exports_all: bool,
+    /// Whether the compiler generated the module: see
+    /// `EntryExtension::generated`.
+    pub generated: bool,
     /// Transitive user dependencies, in deterministic dependency order.
     pub dependencies: Vec<Vec<String>>,
+}
+impl LoadedModule {
+    /// Parses the module's source again, as the loader parsed it: a generated
+    /// module may declare what a module read from a file can't.
+    pub fn parse(&self) -> Result<Module, knot_syntax::ParseError> {
+        if self.generated {
+            knot_syntax::parse_generated(&self.source)
+        } else {
+            knot_syntax::parse(&self.source)
+        }
+    }
 }
 pub struct ModuleGraph {
     /// Dependencies precede consumers. The entry module is last.
@@ -135,6 +154,7 @@ impl ModuleGraph {
                 alias: Some(alias.clone()),
                 names: ImportNames::All,
                 generated: true,
+                span: knot_syntax::span::Span::new(0, 0),
             });
         }
         let mut loader = Loader {
@@ -144,7 +164,7 @@ impl ModuleGraph {
             modules: Vec::new(),
             indices: BTreeMap::new(),
             stack: Vec::new(),
-            bundled: BTreeMap::new(),
+            generated: &extension.generated,
         };
         for (name, raw) in knot_canonical::prelude::library_modules() {
             if hosts.exports(&raw.name).is_some() {
@@ -152,9 +172,29 @@ impl ModuleGraph {
                     "host module {name} collides with a bundled library"
                 ));
             }
-            loader
-                .bundled
-                .insert(raw.name.clone(), exported_names(raw)?);
+            if extension.generated.iter().any(|(n, _)| *n == raw.name) {
+                return Err(format!(
+                    "generated module {name} collides with a bundled library"
+                ));
+            }
+        }
+        reject_reserved_name(&raw.name).map_err(|e| format!("{}: {e}", entry.display()))?;
+        for (i, (name, _)) in extension.generated.iter().enumerate() {
+            let name_text = name.join(".");
+            reject_reserved_name(name)?;
+            if hosts.exports(name).is_some() {
+                return Err(format!(
+                    "generated module {name_text} collides with a host module"
+                ));
+            }
+            if extension.generated[..i].iter().any(|(n, _)| n == name) {
+                return Err(format!("generated module {name_text} is given twice"));
+            }
+            if *name == raw.name {
+                return Err(format!(
+                    "generated module {name_text} collides with the entry module"
+                ));
+            }
         }
         loader.visit(entry, source, ModuleInput::Parsed(raw))?;
         Ok(Self {
@@ -182,7 +222,9 @@ impl ModuleGraph {
             .filter(|m| selected.dependencies.contains(&m.interface.name))
             .map(|m| m.interface.as_ref())
             .collect();
-        crate::query::prepare_with_imports(
+        let ast = selected.parse().map_err(|e| e.render(&selected.source))?;
+        crate::query::prepare_parsed(
+            ast,
             &selected.source,
             target,
             expression,
@@ -190,6 +232,24 @@ impl ModuleGraph {
             &self.registry(),
             &imports,
         )
+    }
+
+    /// The unit of the derived data family (`knot_checker::request`) that
+    /// declares the global `name`: a constructor of the instance that the
+    /// compiler generates for a data type, or the dictionary of its class
+    /// instance. `None` for every other global.
+    pub fn unit_of(&self, name: &knot_checker::program::GlobalName) -> Option<Arc<TypedProgram>> {
+        let (module, ty) = knot_checker::request::unit_of_global(&name.module, &name.name)?;
+        self.units_of(&module)?.unit(&ty)
+    }
+
+    /// The units of the data types of `module`: a module of the project or
+    /// the Prelude.
+    pub fn units_of(&self, module: &[String]) -> Option<Arc<knot_checker::request::Units>> {
+        match self.modules.iter().find(|m| m.interface.name == module) {
+            Some(loaded) => loaded.program.units.clone(),
+            None => self.entry().program.units_of(module),
+        }
     }
 
     pub(crate) fn registry(&self) -> Registry<'_> {
@@ -205,6 +265,27 @@ impl ModuleGraph {
     pub fn entry_mut(&mut self) -> &mut LoadedModule {
         self.modules.last_mut().expect("entry module")
     }
+}
+/// Refuses a module name that the qualifier of the derived data family
+/// reserves (`knot_canonical::derived`): `Sensitivity`, or a name below it. The
+/// compiler resolves that qualifier itself, so a module of such a name could
+/// never be used. This holds for a module read from a file and for one the
+/// compiler generated; a test holds the bundled library to it.
+fn reject_reserved_name(name: &[String]) -> Result<(), String> {
+    if knot_canonical::derived::is_reserved_module(name) {
+        return Err(format!(
+            "module {}: the qualifier {family} names the constructors of {family} instances, \
+             so no module can have a name that starts with {family}",
+            name.join("."),
+            family = knot_canonical::derived::FAMILY,
+        ));
+    }
+    Ok(())
+}
+/// Whether `name` is a module of the bundled library, which no file, host or
+/// generated module may replace.
+fn is_bundled(name: &[String]) -> bool {
+    knot_canonical::prelude::library_exports(name).is_some()
 }
 fn read(path: &Path) -> Result<String, String> {
     std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))
@@ -224,7 +305,17 @@ struct Loader<'a> {
     modules: Vec<LoadedModule>,
     indices: BTreeMap<Vec<String>, usize>,
     stack: Vec<Vec<String>>,
-    bundled: BTreeMap<Vec<String>, ModuleInterface>,
+    /// The modules the compiler generated: see `EntryExtension::generated`.
+    generated: &'a [(Vec<String>, String)],
+}
+/// The path that stands for the generated module `name` in diagnostics. No
+/// file is read from it.
+fn generated_path(name: &[String]) -> PathBuf {
+    PathBuf::from(format!("<generated {}>", name.join(".")))
+}
+fn parse_generated(path: &Path, source: &str) -> Result<Module, String> {
+    knot_syntax::parse_generated(source)
+        .map_err(|e| format!("{}: {}", path.display(), e.render(source)))
 }
 impl Loader<'_> {
     fn find(&self, name: &[String]) -> Result<PathBuf, String> {
@@ -260,17 +351,27 @@ impl Loader<'_> {
             ));
         }
         if self.indices.contains_key(name)
-            || self.bundled.contains_key(name)
+            || is_bundled(name)
             || self.hosts.exports(name).is_some()
         {
             return Ok(());
         }
-        let path = self
-            .find(name)
+        reject_reserved_name(name)
             .map_err(|e| format!("{e}\nimport trace: {} -> {}", self.trace(), name.join(".")))?;
+        let generated = self.generated.iter().find(|(n, _)| n == name);
+        let path = match generated {
+            Some(_) => generated_path(name),
+            None => self.find(name).map_err(|e| {
+                format!("{e}\nimport trace: {} -> {}", self.trace(), name.join("."))
+            })?,
+        };
+        let parse = if generated.is_some() { parse_generated } else { parse };
         let trace = format!("{} -> {}", self.trace(), name.join("."));
         let result = (|| {
-            let source = read(&path)?;
+            let source = match generated {
+                Some((_, source)) => source.clone(),
+                None => read(&path)?,
+            };
             // A previous entry may have synthetic imports. Only dependency modules
             // have headers and checked programs derived solely from these disk bytes.
             let previous = self.previous.and_then(|g| {
@@ -320,7 +421,7 @@ impl Loader<'_> {
     ) -> Result<(), String> {
         let (name, imports) = match &input {
             ModuleInput::Parsed(raw) => {
-                if self.bundled.contains_key(&raw.name) || self.hosts.exports(&raw.name).is_some() {
+                if is_bundled(&raw.name) || self.hosts.exports(&raw.name).is_some() {
                     return Err(format!(
                         "{}: module {} collides with a reserved bundled/host module",
                         path.display(),
@@ -336,15 +437,31 @@ impl Loader<'_> {
         for import in imports {
             self.dependency(&import.module)?;
             if let ImportNames::Only(names) | ImportNames::Hiding(names) = &import.names {
-                check_import_list(
-                    &Registry {
-                        modules: &self.modules,
-                        hosts: self.hosts,
+                let registry = Registry {
+                    modules: &self.modules,
+                    hosts: self.hosts,
+                };
+                let mut exports = registry.exports(&import.module).expect("loaded import");
+                // A list that names the derived data family is an error that
+                // name resolution reports with its own message. The module
+                // has the family's name to list where it exports a
+                // constructor of a generated instance.
+                let family = knot_canonical::derived::FAMILY;
+                let names_family = names.iter().any(|item| match item {
+                    ExposedItem::TypeWithVariants(n) | ExposedItem::TypeWithItems(n, _) => {
+                        n == family
                     }
-                    .exports(&import.module)
-                    .expect("loaded import"),
-                    names,
-                )
+                    ExposedItem::Value(_) | ExposedItem::TypeOnly(_) => false,
+                });
+                if names_family {
+                    if let Some(interface) = registry.interface(&import.module) {
+                        let constructors = interface.request_constructors();
+                        if !constructors.is_empty() {
+                            exports.constructors.insert(family.to_string(), constructors);
+                        }
+                    }
+                }
+                check_import_list(&exports, names)
                 .map_err(|e| {
                     format!(
                         "{}: import {}: {e}",
@@ -385,7 +502,11 @@ impl Loader<'_> {
                     self.modules.push(old.clone());
                     return Ok(());
                 }
-                parse(&path, &source)?
+                if old.generated {
+                    parse_generated(&path, &source)?
+                } else {
+                    parse(&path, &source)?
+                }
             }
         };
         let canonical = knot_canonical::canonicalize_module(
@@ -418,8 +539,10 @@ impl Loader<'_> {
                 })?;
         let interface = CheckedInterface::from_program(&program, &raw)?;
         self.stack.pop();
+        let generated = path == generated_path(&raw.name);
         self.indices.insert(raw.name, self.modules.len());
         self.modules.push(LoadedModule {
+            generated,
             path,
             source,
             program: Arc::new(program),
@@ -483,6 +606,9 @@ impl ModuleRegistry for Registry<'_> {
                 }
             })
     }
+    fn requests(&self, module: &[String]) -> Option<Arc<knot_canonical::derived::Requests>> {
+        self.interface(module).map(|i| i.derived.clone())
+    }
     fn constructor(&self, module: &[String], name: &str) -> Option<CtorInfo> {
         self.interface(module)
             .and_then(|i| i.constructors.get(name).cloned())
@@ -491,14 +617,22 @@ impl ModuleRegistry for Registry<'_> {
                     .iter()
                     .find(|(_, m)| m.name == module)?;
                 for d in &raw.decls {
-                    if let Decl::TypeDecl(n, _, variants, _, names) = &d.node {
-                        if let Some((_, fields)) = variants.iter().find(|(c, _)| c == name) {
-                            return Some(CtorInfo {
-                                arity: fields.len(),
-                                type_name: n.clone(),
-                                fields: names.clone(),
-                            });
+                    // A constructor of a data instance is filed under the
+                    // family's unqualified name, as the checker files it.
+                    let (n, variants, names) = match &d.node {
+                        Decl::TypeDecl(n, _, variants, _, names) => (n.as_str(), variants, names),
+                        Decl::DataInstance(i) => {
+                            let family = i.family.rsplit('.').next().unwrap_or(&i.family);
+                            (family, &i.variants, &i.fields)
                         }
+                        _ => continue,
+                    };
+                    if let Some((_, fields)) = variants.iter().find(|(c, _)| c == name) {
+                        return Some(CtorInfo {
+                            arity: fields.len(),
+                            type_name: n.to_string(),
+                            fields: names.clone(),
+                        });
                     }
                 }
                 None

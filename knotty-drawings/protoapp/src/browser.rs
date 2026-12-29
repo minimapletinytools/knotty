@@ -41,8 +41,8 @@ fn handle(msg: Message) -> Result<Value, String> {
             ("POST", "/api/geometry") => {
                 let check = serde_json::from_str(&msg.body).map_err(|e| e.to_string())?;
                 let task = editor.geometry_task(drawing, check)?;
-                let engine = edit::new_engine().map_err(|e| e.to_string())?;
-                Ok(task.evaluate(&engine, Default::default()))
+                let mut engine = edit::new_engine().map_err(|e| e.to_string())?;
+                Ok(task.evaluate(&mut engine, Default::default()))
             }
             ("POST", "/api/geometry/cancel") => Ok(json!({"ok":true})),
             _ => Ok(api::dispatch(

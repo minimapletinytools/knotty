@@ -20,12 +20,14 @@
 //! together (see `error.rs`).
 
 pub mod ast;
+pub mod derived;
 pub mod env;
 pub mod error;
 pub mod prelude;
 mod resolve;
 
 pub use env::ModuleRegistry;
+pub use resolve::decl::requests_of;
 pub use error::{CanonError, CanonErrorKind};
 
 use knot_syntax::ast::decl::{Decl, Module};
@@ -69,9 +71,19 @@ pub fn canonicalize_library(name: &str) -> Result<ast::CModule, Vec<CanonError>>
 pub fn canonicalize_decls(
     decls: &[Spanned<Decl>],
 ) -> Result<Vec<Spanned<ast::CDecl>>, Vec<CanonError>> {
-    let (cdecls, errors) = resolve::decl::resolve_decls(decls);
+    canonicalize_decls_with_requests(decls).map(|(cdecls, _)| cdecls)
+}
+
+/// `canonicalize_decls`, and the data types of the list that have an instance
+/// of the derived data family (`derived`), as a module holds them in
+/// `ast::CModule::requests`. The list is the module `Main`.
+#[allow(clippy::type_complexity)]
+pub fn canonicalize_decls_with_requests(
+    decls: &[Spanned<Decl>],
+) -> Result<(Vec<Spanned<ast::CDecl>>, std::sync::Arc<derived::Requests>), Vec<CanonError>> {
+    let (cdecls, requests, errors) = resolve::decl::resolve_decls_with_requests(decls);
     if errors.is_empty() {
-        Ok(cdecls)
+        Ok((cdecls, requests))
     } else {
         Err(errors)
     }

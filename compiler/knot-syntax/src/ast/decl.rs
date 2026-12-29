@@ -1,7 +1,8 @@
 use crate::ast::expr::{Annotation, Expr};
 use crate::ast::pattern::Pattern;
 use crate::ast::ty::{Constraint, Type, TypeSignature};
-use crate::span::Spanned;
+use crate::ast::Name;
+use crate::span::{Span, Spanned};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Assoc {
@@ -79,6 +80,21 @@ pub struct InterfaceDecl {
     pub defaults: Vec<FnDef>,
 }
 
+/// A data instance, `data instance F (T a) = Leaf | Node (F (T a)) a`: the
+/// constructors of the data family `F` at one head (spec §5.8).
+#[derive(Debug, Clone, PartialEq)]
+pub struct DataInstanceDecl {
+    /// The family's name, possibly qualified (`Families.F`).
+    pub family: Name,
+    /// One type per parameter of the family.
+    pub args: Vec<Type>,
+    /// Each constructor's name and argument types.
+    pub variants: Vec<(String, Vec<Type>)>,
+    /// The field names of a record instance's single constructor, in
+    /// declaration order.
+    pub fields: Option<Vec<String>>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Decl {
     Fn(FnDef),
@@ -94,6 +110,10 @@ pub enum Decl {
         Vec<String>,
         Option<Vec<String>>,
     ),
+    /// `data family F a b`: the name and type parameters of a data family,
+    /// which has no constructors of its own (spec §5.8).
+    DataFamily(String, Vec<String>),
+    DataInstance(DataInstanceDecl),
     Instance(InstanceDecl),
     Fixity(FixityDecl),
     Interface(InterfaceDecl),
@@ -135,6 +155,9 @@ pub struct Import {
     /// brings names into scope but no record fields, so a field that the
     /// source itself does not import stays an error.
     pub generated: bool,
+    /// The span of the import in the source. Empty for an import that a tool
+    /// added.
+    pub span: Span,
 }
 
 /// Which of a module's exports an import brings in. The choice covers both the

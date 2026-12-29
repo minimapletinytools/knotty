@@ -19,7 +19,8 @@ use std::sync::OnceLock;
 use knot_syntax::ast::decl::{Decl, ExposedItem, Exports, Fixity, Module};
 use knot_syntax::ast::ty::{Constraint, Type, TypeSignature};
 
-use crate::ast::Ref;
+use crate::ast::{CType, Ref};
+use crate::derived;
 use crate::env::ModuleInterface;
 
 /// Each library module's name and source.
@@ -35,12 +36,19 @@ pub struct BuiltinType {
     pub module: Vec<String>,
     pub name: String,
     pub params: Vec<String>,
+    /// True for a data family, whose constructors come from data instances.
+    pub family: bool,
 }
 
 #[derive(Debug, Clone)]
 pub struct BuiltinCtor {
     pub name: String,
+    /// The constructor's type, or the data family of its data instance.
     pub type_name: String,
+    /// The index, in the Prelude, of the declaration that makes the
+    /// constructor. Two constructors are alternatives of one another exactly
+    /// when they share it.
+    pub decl: usize,
     pub arity: usize,
     pub sig: TypeSignature,
     /// Field names of a record's constructor, in declaration order.
@@ -75,18 +83,54 @@ pub struct BuiltinValue {
     pub sig: TypeSignature,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct Prelude {
     pub types: Vec<BuiltinType>,
     pub ctors: Vec<BuiltinCtor>,
+    /// The family and the head of each data instance. Their constructors are
+    /// in `ctors`.
+    pub family_instances: Vec<(String, Vec<Type>)>,
     pub interfaces: Vec<BuiltinInterface>,
     pub instances: Vec<BuiltinInstance>,
     pub values: Vec<BuiltinValue>,
     /// Operator (or backticked function) name -> its declared fixity.
     pub fixities: Vec<(String, Fixity)>,
+    /// The data types of the Prelude that have an instance of the derived
+    /// data family which the compiler generates (`crate::derived`), and the
+    /// reason for each one that has none. The instances that the Prelude's
+    /// source declares for built-in types are in `ctors`, `family_instances`
+    /// and `instances`.
+    pub requests: std::sync::Arc<derived::Requests>,
+}
+
+impl Default for Prelude {
+    fn default() -> Self {
+        Prelude {
+            types: Vec::new(),
+            ctors: Vec::new(),
+            family_instances: Vec::new(),
+            interfaces: Vec::new(),
+            instances: Vec::new(),
+            values: Vec::new(),
+            fixities: Vec::new(),
+            requests: derived::Requests::none(),
+        }
+    }
 }
 
 impl Prelude {
+    /// The library that `modules` make, each a name and its parsed source.
+    /// The error names the module that the library cannot hold.
+    pub fn from_modules<'a>(
+        modules: impl IntoIterator<Item = (&'a str, &'a Module)>,
+    ) -> Result<Self, String> {
+        let mut prelude = Prelude::default();
+        for (name, module) in modules {
+            add_module(&mut prelude, name, module).map_err(|e| format!("{name}.knot: {e}"))?;
+        }
+        Ok(prelude)
+    }
+
     pub fn interface(&self, name: &str) -> Option<&BuiltinInterface> {
         self.interfaces.iter().find(|i| i.name == name)
     }
@@ -102,11 +146,11 @@ impl Prelude {
 pub fn prelude() -> &'static Prelude {
     static PRELUDE: OnceLock<Prelude> = OnceLock::new();
     PRELUDE.get_or_init(|| {
-        let mut prelude = Prelude::default();
-        for (name, module) in library_modules() {
-            add_module(&mut prelude, name, module).unwrap_or_else(|e| panic!("{name}.knot: {e}"));
-        }
-        prelude
+        // The bundled library is part of the compiler: a library that does
+        // not load is a defect of this build, which no source position in a
+        // user's program describes.
+        Prelude::from_modules(library_modules().iter().map(|(name, module)| (*name, module)))
+            .unwrap_or_else(|e| panic!("the bundled library does not load: {e}"))
     })
 }
 
@@ -117,12 +161,152 @@ pub fn library_modules() -> &'static [(&'static str, Module)] {
         LIBRARY
             .iter()
             .map(|(name, source)| {
-                let module = knot_syntax::parse_library(source)
+                let mut module = knot_syntax::parse_library(source)
                     .unwrap_or_else(|e| panic!("{name}.knot: {}", e.render(source)));
+                qualify_family_constructors(&mut module);
                 (*name, module)
             })
             .collect()
     })
+}
+
+/// Renames each constructor that a library module's source declares for the
+/// derived data family to its name under the family's qualifier: `Int`
+/// becomes `Sensitivity.Int` (`crate::derived`). A constructor of the instance
+/// for a tuple takes the tuple's size as well: `Any` of the instance for
+/// `(a, b)` becomes `Sensitivity.Tuple2.Any`. No unqualified name then
+/// reaches the constructor.
+pub fn qualify_family_constructors(module: &mut Module) {
+    for decl in &mut module.decls {
+        if let Decl::DataInstance(instance) = &mut decl.node {
+            if instance.family == derived::FAMILY {
+                let tuple = match instance.args.as_slice() {
+                    [Type::Tuple(parts)] => Some(parts.len()),
+                    _ => None,
+                };
+                for (ctor, _) in &mut instance.variants {
+                    *ctor = match tuple {
+                        Some(size) => derived::tuple_name(size, ctor),
+                        None => derived::builtin_name(ctor),
+                    };
+                }
+            }
+        }
+    }
+}
+
+/// The canonical form of a type that the Prelude's source writes: every type
+/// name there is a Prelude type.
+fn prelude_type(ty: &Type) -> CType {
+    match ty {
+        Type::Named(name, args) if name == "Unit" && args.is_empty() => CType::Unit,
+        Type::Named(name, args) => CType::Named(
+            Ref::Builtin(name.clone()),
+            args.iter().map(prelude_type).collect(),
+        ),
+        Type::Var(v) => CType::Var(v.clone()),
+        Type::VarApp(v, args) => CType::VarApp(v.clone(), args.iter().map(prelude_type).collect()),
+        Type::Fn(a, b) => CType::Fn(Box::new(prelude_type(a)), Box::new(prelude_type(b))),
+        Type::Tuple(elems) => CType::Tuple(elems.iter().map(prelude_type).collect()),
+        Type::Unit => CType::Unit,
+    }
+}
+
+/// Finds the data types of the Prelude `module` that have an instance of the
+/// derived data family which the compiler generates, and sets
+/// `prelude.requests`. A Prelude that does not declare the family has none.
+fn derive_instances(prelude: &mut Prelude, module: &Module) {
+    let declares_family = module
+        .decls
+        .iter()
+        .any(|d| matches!(&d.node, Decl::DataFamily(name, _) if name == derived::FAMILY));
+    if !declares_family {
+        return;
+    }
+    // The heads of the instances that the source declares.
+    let written: Vec<Type> = prelude
+        .family_instances
+        .iter()
+        .filter(|(family, _)| family == derived::FAMILY)
+        .filter_map(|(_, head)| head.first().cloned())
+        .collect();
+    let canonical: Vec<(usize, Vec<(String, Vec<CType>)>)> = module
+        .decls
+        .iter()
+        .enumerate()
+        .filter_map(|(index, d)| match &d.node {
+            Decl::TypeDecl(_, _, variants, _, _) => Some((
+                index,
+                variants
+                    .iter()
+                    .map(|(ctor, fields)| (ctor.clone(), fields.iter().map(prelude_type).collect()))
+                    .collect(),
+            )),
+            _ => None,
+        })
+        .collect();
+    let types: Vec<derived::DataType> = canonical
+        .iter()
+        .map(|(index, variants)| {
+            let decl = &module.decls[*index];
+            let Decl::TypeDecl(name, params, _, _, fields) = &decl.node else {
+                unreachable!("collected from type declarations")
+            };
+            derived::DataType {
+                name,
+                params,
+                variants,
+                fields: fields.as_deref(),
+                span: decl.span,
+            }
+        })
+        .collect();
+    let scope = derived::Scope {
+        own: &|name| Ref::Builtin(name.to_string()),
+        foreign: &|r| {
+            let Ref::Builtin(name) = r else {
+                return Err(format!("`{r:?}` is not a Prelude type"));
+            };
+            if written.iter().any(|head| matches!(head, Type::Named(n, _) if n == name)) {
+                Ok(())
+            } else {
+                Err(format!("`{name}` has no {} instance", derived::FAMILY))
+            }
+        },
+        tuple: &|arity| {
+            written.iter().any(|head| match head {
+                Type::Tuple(elems) => elems.len() == arity,
+                Type::Unit => arity == 0,
+                Type::Named(n, args) => arity == 0 && n == "Unit" && args.is_empty(),
+                _ => false,
+            })
+        },
+        // The source declares the instance of every type that this
+        // analysis does not generate one for.
+        sensitive: &|_| Vec::new(),
+    };
+    let (eligible, underived) = derived::analyse(&types, &scope);
+    let sensitive = derived::sensitive_params(&types, &eligible, &scope);
+    let defaults = crate::resolve::decl::defaulted(&module.decls);
+    let types = types
+        .iter()
+        .zip(eligible.into_iter().zip(sensitive))
+        .filter(|(_, (eligible, _))| *eligible)
+        .map(|(ty, (_, sensitive))| {
+            derived::RequestType::new(
+                ty.name.to_string(),
+                ty.params.to_vec(),
+                ty.variants.to_vec(),
+                ty.fields.map(<[String]>::to_vec),
+                ty.span,
+                defaults.contains(ty.name),
+                sensitive,
+            )
+        })
+        .collect();
+    let module_name = ["Prelude".to_string()];
+    prelude.requests =
+        std::sync::Arc::new(derived::Requests::new(&module_name, true, types, underived));
 }
 
 /// How a builtin type's name (as `BuiltinInstance::target` and signatures
@@ -179,7 +363,9 @@ fn add_module(prelude: &mut Prelude, name: &str, module: &Module) -> Result<(), 
         .decls
         .iter()
         .filter_map(|d| match &d.node {
-            Decl::TypeDecl(n, ..) | Decl::TypeAlias(n, ..) => Some(n.clone()),
+            Decl::TypeDecl(n, ..) | Decl::TypeAlias(n, ..) | Decl::DataFamily(n, _) => {
+                Some(n.clone())
+            }
             _ => None,
         })
         .collect();
@@ -196,8 +382,49 @@ fn add_module(prelude: &mut Prelude, name: &str, module: &Module) -> Result<(), 
     };
     let exposed = |n: &str, with_ctors: bool| exposes(&module.exports, n, with_ctors);
 
-    for decl in &module.decls {
+    for (index, decl) in module.decls.iter().enumerate() {
         match &decl.node {
+            Decl::DataFamily(family, params) => {
+                if exposed(family, false) || exposed(family, true) {
+                    prelude.types.push(BuiltinType {
+                        module: home.clone(),
+                        name: family.clone(),
+                        params: params.clone(),
+                        family: true,
+                    });
+                }
+            }
+            Decl::DataInstance(instance) => {
+                // Only the Prelude's constructors are builtin names, so only
+                // the Prelude can hold a data instance.
+                if !home.is_empty() {
+                    return Err(format!(
+                        "data instance `{}`: a bundled library module other than the \
+                         Prelude cannot declare a data instance; declare it in the Prelude",
+                        instance.family
+                    ));
+                }
+                let result = Type::Named(instance.family.clone(), instance.args.clone());
+                prelude
+                    .family_instances
+                    .push((instance.family.clone(), instance.args.clone()));
+                for (ctor, fields) in &instance.variants {
+                    let ty = fields.iter().rev().fold(result.clone(), |acc, f| {
+                        Type::Fn(Box::new(f.clone()), Box::new(acc))
+                    });
+                    prelude.ctors.push(BuiltinCtor {
+                        name: ctor.clone(),
+                        type_name: instance.family.clone(),
+                        decl: index,
+                        arity: fields.len(),
+                        sig: TypeSignature {
+                            constraints: Vec::new(),
+                            ty,
+                        },
+                        fields: instance.fields.clone(),
+                    });
+                }
+            }
             Decl::TypeDecl(type_name, params, variants, deriving, record) => {
                 let result = fix(&Type::Named(
                     type_name.clone(),
@@ -208,6 +435,7 @@ fn add_module(prelude: &mut Prelude, name: &str, module: &Module) -> Result<(), 
                         module: home.clone(),
                         name: type_name.clone(),
                         params: params.clone(),
+                        family: false,
                     });
                 }
                 if home.is_empty() && exposed(type_name, true) {
@@ -218,6 +446,7 @@ fn add_module(prelude: &mut Prelude, name: &str, module: &Module) -> Result<(), 
                         prelude.ctors.push(BuiltinCtor {
                             name: ctor.clone(),
                             type_name: type_name.clone(),
+                            decl: index,
                             arity: fields.len(),
                             sig: TypeSignature {
                                 constraints: Vec::new(),
@@ -234,10 +463,7 @@ fn add_module(prelude: &mut Prelude, name: &str, module: &Module) -> Result<(), 
                         interface: interface.clone(),
                         context: params
                             .iter()
-                            .map(|p| Constraint {
-                                interface: interface.clone(),
-                                type_vars: vec![p.clone()],
-                            })
+                            .map(|p| Constraint::on_vars(interface, std::slice::from_ref(p)))
                             .collect(),
                         targets: vec![result.clone()],
                     });
@@ -301,11 +527,15 @@ fn add_module(prelude: &mut Prelude, name: &str, module: &Module) -> Result<(), 
             }
         }
     }
+    if home.is_empty() {
+        derive_instances(prelude, module);
+    }
     Ok(())
 }
 
-/// What a library module exports, or `None` if `module` isn't one.
-pub fn library_exports(module: &[String]) -> Option<ModuleInterface> {
+/// What a library module exports, or `None` if `module` isn't one. The table
+/// is built once, from the library that `prelude` built.
+pub fn library_exports(module: &[String]) -> Option<&'static ModuleInterface> {
     static EXPORTS: OnceLock<Vec<ModuleInterface>> = OnceLock::new();
     let index = LIBRARY.iter().position(|(name, _)| module == [*name])?;
     let exports = EXPORTS.get_or_init(|| {
@@ -330,6 +560,11 @@ pub fn library_exports(module: &[String]) -> Option<ModuleInterface> {
                         .collect(),
                     ..ModuleInterface::default()
                 };
+                // A family has no constructors of its own, and `F(..)` still
+                // names it.
+                for family in p.types.iter().filter(|t| t.module == home && t.family) {
+                    exports.constructors.entry(family.name.clone()).or_default();
+                }
                 if is_prelude {
                     for interface in &p.interfaces {
                         let methods = interface.methods.iter().map(|(m, _)| m.clone());
@@ -341,8 +576,15 @@ pub fn library_exports(module: &[String]) -> Option<ModuleInterface> {
                             .entry(ctor.type_name.clone())
                             .or_default()
                             .push(ctor.name.clone());
+                        // The record instances of one data family share its
+                        // name, so their fields add up.
                         if let Some(fields) = &ctor.fields {
-                            exports.fields.insert(ctor.type_name.clone(), fields.clone());
+                            let known = exports.fields.entry(ctor.type_name.clone()).or_default();
+                            for field in fields {
+                                if !known.contains(field) {
+                                    known.push(field.clone());
+                                }
+                            }
                         }
                     }
                 }
@@ -350,7 +592,7 @@ pub fn library_exports(module: &[String]) -> Option<ModuleInterface> {
             })
             .collect()
     });
-    Some(exports[index].clone())
+    Some(&exports[index])
 }
 
 pub fn is_builtin_type(name: &str) -> bool {
@@ -358,6 +600,33 @@ pub fn is_builtin_type(name: &str) -> bool {
         .types
         .iter()
         .any(|t| t.module.is_empty() && t.name == name)
+}
+
+/// Whether the Prelude type `name` has an instance of the derived data
+/// family (`crate::derived`), declared in the Prelude's source or generated.
+pub fn has_derived_instance(name: &str) -> bool {
+    derived_heads().any(|head| matches!(head, Type::Named(n, _) if n == name))
+        || prelude().requests.get(name).is_some()
+}
+
+/// Whether tuples of `arity` elements have an instance of the derived data
+/// family. Zero asks about `()`.
+pub fn has_derived_tuple_instance(arity: usize) -> bool {
+    derived_heads().any(|head| match head {
+        Type::Tuple(elems) => elems.len() == arity,
+        Type::Unit => arity == 0,
+        _ => false,
+    })
+}
+
+/// The head of each instance of the derived data family that the Prelude's
+/// source declares.
+fn derived_heads() -> impl Iterator<Item = &'static Type> + Clone {
+    prelude()
+        .family_instances
+        .iter()
+        .filter(|(family, _)| family == derived::FAMILY)
+        .filter_map(|(_, head)| head.first())
 }
 
 pub fn is_builtin_interface(name: &str) -> bool {
@@ -415,6 +684,52 @@ mod tests {
         assert!(is_builtin_value("=="));
         assert!(is_builtin_value("|>"));
         assert!(!is_builtin_value("+++"));
+    }
+
+    #[test]
+    fn a_library_module_declares_data_families_and_the_prelude_their_instances() {
+        let source = "module Prelude where\n\
+                      data Int\n\
+                      data Maybe a = Nothing | Just a\n\
+                      data family Request a\n\
+                      data instance Request Int = Exactly Int | Anything\n\
+                      data instance Request (Maybe a) = Inner { inner :: Request a }\n";
+        let module = knot_syntax::parse_library(source).unwrap();
+        let mut prelude = Prelude::default();
+        add_module(&mut prelude, "Prelude", &module).unwrap();
+        let family = prelude.types.iter().find(|t| t.name == "Request").unwrap();
+        assert!(family.family);
+        assert_eq!(family.params, ["a"]);
+        assert!(prelude.types.iter().all(|t| t.family == (t.name == "Request")));
+        let ctor = |name: &str| prelude.ctors.iter().find(|c| c.name == name).unwrap();
+        // Each instance is a group of alternatives of its own.
+        assert_eq!(ctor("Exactly").decl, ctor("Anything").decl);
+        assert_ne!(ctor("Exactly").decl, ctor("Inner").decl);
+        assert_ne!(ctor("Just").decl, ctor("Inner").decl);
+        assert_eq!(ctor("Inner").type_name, "Request");
+        assert_eq!(ctor("Inner").fields, Some(vec!["inner".to_string()]));
+        let int = Type::Named("Int".into(), vec![]);
+        assert_eq!(
+            ctor("Exactly").sig.ty,
+            Type::Fn(
+                Box::new(int.clone()),
+                Box::new(Type::Named("Request".into(), vec![int]))
+            )
+        );
+
+        // A sibling of the Prelude declares a family, but its constructors
+        // would not be builtin names, so it holds no instance.
+        let sibling = "module Requests where\ndata family Request a\n";
+        let module = knot_syntax::parse_library(sibling).unwrap();
+        let mut prelude = Prelude::default();
+        add_module(&mut prelude, "Requests", &module).unwrap();
+        assert_eq!(prelude.types[0].module, ["Requests"]);
+        assert!(prelude.types[0].family);
+        let sibling = "module Requests where\ndata family Request a\n\
+                       data instance Request Int = Exactly Int\n";
+        let module = knot_syntax::parse_library(sibling).unwrap();
+        let error = add_module(&mut Prelude::default(), "Requests", &module).unwrap_err();
+        assert!(error.contains("declare it in the Prelude"), "{error}");
     }
 
     #[test]

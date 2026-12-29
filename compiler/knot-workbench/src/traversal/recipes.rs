@@ -90,6 +90,7 @@ impl Recipe {
         for (i, step) in self.steps().into_iter().enumerate() {
             let projection = projections::Projection {
                 input: step.input.clone(),
+                name: None,
                 kind: ProjectionKind::Constructor {
                     name: step.constructor.clone(),
                     arity: step.before.len() + 1 + step.after.len(),
@@ -113,6 +114,12 @@ impl Recipe {
 pub(super) struct PendingRecipe {
     recipe: Arc<Recipe>,
     value: String,
+}
+impl PendingRecipe {
+    /// Return the call that the edited construction was reached through.
+    pub(super) fn via(&self) -> Option<&Arc<syntax::Caller>> {
+        self.recipe.root.via.as_ref()
+    }
 }
 impl Walker<'_> {
     pub(super) fn materialized_assignment(&self, site: &Site) -> bool {

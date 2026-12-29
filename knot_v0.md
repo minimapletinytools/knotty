@@ -23,10 +23,30 @@ cover reverse editing. The compiler loads the [bundled Prelude](compiler/knot-ca
   equal-arity tuples; identical types retain exact equality. Two records with the
   same field names relate through an instance that leaves out `fits`
   (`instance Constriction PointRequest Point`), which gets fieldwise `fits` and
-  `materialize` in the value type's field order.
+  `materialize` in the value type's field order. `materialize request current`
+  takes `Just` of the current value, or `Nothing` where there is none, and
+  returns a value that fits the request: the current value where it fits, and
+  otherwise the current value changed only where the request requires a change.
   User relation patterns support variables and
   nominal applications in both positions, with overlap and termination checks.
-  No functional dependencies, instance-directed inference or implicit conversions.
+  No functional dependencies, instance-directed inference or implicit conversions,
+  with one exception: a program cannot declare `Constriction (Sensitivity ...) t`
+  (`instance Constriction (Sensitivity Int) String` is an error), the compiler
+  declares exactly `Constriction (Sensitivity T) T`, and so the checker takes
+  the type of the value from the request in `fits (Sensitivity.Int Nothing) 6`
+  (language-spec-notes.md §10.7).
+- Data families are implemented as GHC's `TypeFamilies` defines them, for data
+  families only and in a subset: top-level `data family` and `data instance`,
+  with an instance head whose arguments are type variables or one type
+  constructor applied to distinct type variables. They are reserved for the
+  standard library and the compiler: a user program cannot declare a family or
+  an instance, which is a deliberate difference from GHC. A user program can
+  use a family's type and an instance's constructors, and can declare class
+  instances on a family application (`instance Eq (Request Int)`). There are no
+  type synonym families, associated families, closed families, `newtype`
+  instances, `deriving` on an instance, kind signatures or GADT-style
+  instances. No library module declares a family yet, and of the library
+  modules only the Prelude can hold a data instance. See the language spec §5.8.
 - Custom tuple and unit instances are rejected, including through aliases.
   Their automatic structural `Eq`, `Ord`, `Show` and `Default` cannot be
   overridden. Records have no automatic instances: derive them or write them.
@@ -60,20 +80,56 @@ cover reverse editing. The compiler loads the [bundled Prelude](compiler/knot-ca
   source projections, retains pins and branch
   decisions, and validates the edited program before publishing a revision-safe patch.
 - At a [creation or replacement boundary](compiler/knot-workbench/candidate-constructions.md),
-  the request's `Constriction.materialize` supplies a candidate. The engine checks
+  the request's `Constriction.materialize` supplies a candidate from the request and
+  `Just` of the current value. The engine checks
   `fits` and constructs the source edit. List growth preserves existing element
   expressions. Shared-input solving
-  supports ordered request batches and named value locks within shared budgets.
+  supports ordered request batches within shared budgets. A request for exactly the current
+  value of a binding keeps that value. The engine
+  solves requests that converge on one source value in passes, for any number of requests.
   General partial-pin repair remains deferred.
 - Generated callback companions support unary
-  and multiargument callbacks, with a `Maybe` request and an `Eq` requirement for
-  each ordinary input. Author-written companions may choose other constraints.
+  and multiargument callbacks. The companion of a callback returns a `Sensitivity` request for
+  each argument, with every part that the body does not project open, and the type of each
+  argument needs a `Sensitivity` instance. A body that has a whole value to ask for calls
+  `exactly` for that value. A companion
+  whose contract names `Maybe a` returns a `Maybe` request and requires
+  `Eq` for each ordinary input. Author-written companions may choose other constraints.
   Prelude `map` preserves length and `growMap` opts into growth from the element type's `Default`. Editing
   already-supplied callback arguments and callbacks that themselves accept functions are deferred.
 - The design specifies `Maybe T` as the default sensitivity for primitives and
-  `ListConstriction` for lists. The bundled Prelude still declares `Sensitivity`
-  as opaque. Automatic derivation and `ToSensitivity` / `FromSensitivity` dispatch
-  remain pending. The source editor supports explicit one-step request adapters.
+  `ListConstriction` for lists. `Sensitivity` is a data family of the bundled
+  Prelude: the Prelude declares its instances for the built-in types, and the
+  compiler generates one, with its `Constriction` and its `Sensitive` instance, for each data type
+  (language-spec-notes.md §5.8). The engine splits a `Sensitivity` request that
+  reaches a written-out value into the requests for its parts, and makes `Sensitivity` requests
+  for pins and computed values. It splits a `Maybe` request of a program the same way.
+  For a type with no `Sensitivity` instance it requests a value with the value itself, which requires `Eq`;
+  each first-order scalar function of the Prelude has one unravel, which takes and returns
+  `Sensitivity` requests, and the engine converts a `Maybe` request at the call. The Prelude's
+  classes `ToSensitivity s t` and `FromSensitivity s t` declare the conversions of a request type,
+  and the Prelude has the instances for `ListConstriction (Sensitivity a)` and `List a`, for the
+  tuple `(Sensitivity a, Sensitivity b)` and `(a, b)` and the same for a triple (the request for a
+  tuple is `Sensitivity.Tuple2.Tuple2 x y` or `Sensitivity.Tuple2.Any`, which every pair fits). The
+  class `Sensitive a` has the methods `exactly` and `anything`, which build the request for one
+  value and the request that every value fits. Every type with a `Sensitivity` instance has a
+  `Sensitive` instance: the Prelude declares it for the built-in types, and the compiler generates
+  it for each data type. No module declares one. The Prelude converts `Maybe T` to `Sensitivity T`
+  for each such type with one instance, `Sensitive a => ToSensitivity (Maybe a) a`. It declares
+  `FromSensitivity (Maybe T) T` for the built-in types and for its data types `Bool`, `Ordering`,
+  `Maybe a`, `Either e a` and `Ratio a`, and a module declares that instance for its own type as
+  it declares any instance (language-spec-notes.md §10.7). The `Constriction` instance of a tuple
+  takes the `Constriction` and the `Sensitive` instance of each element in its context.
+  `materialize` of the request `Any` of a tuple returns the current value, and the tuple of the
+  defaults where there is none.
+  `materialize` of a `Sensitivity` request keeps each part of the current value that the request
+  leaves open. Where there is no current value, as for a new list element, it starts from the
+  `default` of the value's type if the type has a `Default` instance: each part that the request
+  leaves open is the part of that `default`. A value of a type with no `Default` instance, or of
+  another constructor than that of `default`, takes the `default` of the type of each open part. A
+  first-order call whose unravels do not take the type of its request converts the request once
+  through one of these instances, so a `Sensitivity (List a)` request reaches the list unravels,
+  which take `ListConstriction s`. A call with a callback converts no request.
 - The [drawing app](README.md#run-locally) implements `@whip` sliders
   for top-level `Int` bindings. A slider can appear drawing-wide or on selection
   of a referenced output node. The app handles placement and Undo.

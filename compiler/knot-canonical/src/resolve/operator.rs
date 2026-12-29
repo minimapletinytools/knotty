@@ -35,7 +35,7 @@ pub fn resolve_chain(
     rest: &[(Spanned<Name>, Spanned<Expr>)],
     errors: &mut Vec<CanonError>,
 ) -> Spanned<CExpr> {
-    let first = resolve_expr(env, first, errors);
+    let first = Operand::resolve(env, first, errors);
     let mut operators = Vec::new();
     let mut operands = Vec::new();
     for (op, operand) in rest {
@@ -49,7 +49,7 @@ pub fn resolve_chain(
             reference,
             span: op.span,
         });
-        operands.push(resolve_expr(env, operand, errors));
+        operands.push(Operand::resolve(env, operand, errors));
     }
     let mut chain = Chain {
         operators,
@@ -57,7 +57,7 @@ pub fn resolve_chain(
         next: 0,
         conflict: None,
     };
-    let grouped = chain.group(None, first);
+    let grouped = chain.group(None, first).expr;
     errors.extend(chain.conflict);
     grouped
 }
@@ -104,10 +104,27 @@ pub fn resolve_section(
     CExpr::Section(side, reference, Arc::new(resolve_expr(env, operand, errors)))
 }
 
+/// An operand of a chain.
+struct Operand {
+    expr: Spanned<CExpr>,
+    /// The source of the operand with its parentheses. The span of a grouped
+    /// chain, as in `(a + b)`, leaves them out.
+    outer: Span,
+}
+
+impl Operand {
+    fn resolve(env: &mut Env, operand: &Spanned<Expr>, errors: &mut Vec<CanonError>) -> Operand {
+        Operand {
+            expr: resolve_expr(env, operand, errors),
+            outer: operand.span,
+        }
+    }
+}
+
 struct Chain {
     operators: Vec<Operator>,
     /// `operands[i]` is the right operand of `operators[i]`; taken once used.
-    operands: Vec<Option<Spanned<CExpr>>>,
+    operands: Vec<Option<Operand>>,
     next: usize,
     /// The first grouping conflict, reported once per chain.
     conflict: Option<CanonError>,
@@ -116,7 +133,7 @@ struct Chain {
 impl Chain {
     /// Extends `left` with every following operator that binds tighter than
     /// `outer` (the operator `left` is the right operand of, if any).
-    fn group(&mut self, outer: Option<usize>, mut left: Spanned<CExpr>) -> Spanned<CExpr> {
+    fn group(&mut self, outer: Option<usize>, mut left: Operand) -> Operand {
         while self.next < self.operators.len() {
             let op = self.next;
             if let Some(outer) = outer {
@@ -142,15 +159,18 @@ impl Chain {
             self.next += 1;
             let operand = self.operands[op].take().expect("each operand is used once");
             let right = self.group(Some(op), operand);
-            let span = Span::new(left.span.start, right.span.end);
-            left = Spanned::new(
-                span,
-                CExpr::BinOp(
-                    self.operators[op].reference.clone(),
-                    Arc::new(left),
-                    Arc::new(right),
+            let span = Span::new(left.outer.start, right.outer.end);
+            left = Operand {
+                expr: Spanned::new(
+                    span,
+                    CExpr::BinOp(
+                        self.operators[op].reference.clone(),
+                        Arc::new(left.expr),
+                        Arc::new(right.expr),
+                    ),
                 ),
-            );
+                outer: span,
+            };
         }
         left
     }
@@ -168,6 +188,34 @@ mod tests {
         crate::canonicalize_decls(&decls)
             .map(|ds| ds.into_iter().map(|d| d.node).collect())
             .map_err(|es| es.into_iter().map(|e| e.kind).collect())
+    }
+
+    /// The source of each operator node in the binding `it`, outer nodes first.
+    fn sources(src: &str) -> Vec<&str> {
+        fn walk<'a>(e: &knot_syntax::span::Spanned<CExpr>, src: &'a str, out: &mut Vec<&'a str>) {
+            if let CExpr::BinOp(_, l, r) = &e.node {
+                out.push(&src[e.span.start as usize..e.span.end as usize]);
+                walk(l, src, out);
+                walk(r, src, out);
+            }
+        }
+        let mut out = Vec::new();
+        for decl in canon(src).unwrap_or_else(|e| panic!("{src}: {e:?}")) {
+            if let CDecl::Fn(f) = decl {
+                walk(&f.body, src, &mut out);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn an_operator_node_spans_the_parentheses_of_its_operands() {
+        assert_eq!(sources("it = 1 + (2 + 3)\n"), ["1 + (2 + 3)", "2 + 3"]);
+        assert_eq!(
+            sources("it = ((1 + 2) + 3) * 4\n"),
+            ["((1 + 2) + 3) * 4", "(1 + 2) + 3", "1 + 2"]
+        );
+        assert_eq!(sources("it = (1 + 2)\n"), ["1 + 2"]);
     }
 
     /// The body of the binding `it`, printed fully parenthesized.

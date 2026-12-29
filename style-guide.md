@@ -45,7 +45,7 @@ does.
 
 ## What a rule takes
 
-- A rule with one input takes the plain value: `🧶not :: Bool -> Maybe Bool -> ...`.
+- A rule with one input takes the plain value: `🧶not :: Bool -> Sensitivity Bool -> ...`.
   It never takes a feed. With one input there is nowhere else to send a
   request, so a pin tells it nothing.
 - A rule with several inputs takes a tuple of plain values, or a tuple of
@@ -76,18 +76,20 @@ constructors are what to do next.
 These are two different things, and the names keep them apart.
 
 - A **constriction** is a type that describes which values are acceptable. It
-  has an instance of the `Constriction` class. Name these types
-  `...Constriction`: `ListConstriction`, `NodeConstriction`,
-  `RectConstriction`, `FieldConstriction`.
+  has an instance of the `Constriction` class. Name a type that describes the
+  parts of a value `...Constriction`: `ListConstriction`. The request type that
+  the compiler generates for a type `T` is `Sensitivity T`. The type
+  `MaybeRequest s` adds "no request" to a request type `s`, and its name
+  follows `Maybe`.
 - A **request** is a role, not a type: a constriction value travelling
   backwards through the program as a demand. Use "request" for values:
-  parameter names (`request`), constructors (`RequestRect`, `NoRequest`) and
+  parameter names (`request`), constructors (`JustRequest`, `NoRequest`) and
   helpers (`splitListRequest`).
 - A **pin** is the same kind of value in a different role: a limit that stays
   on an input and says what it may become (`pinned`, `pinAllows`).
 
 So a `Maybe Float` can be a request in one place and a pin in another. That is
-why the type is never named after the role.
+why no request type except `MaybeRequest` is named after the role.
 
 A module that holds a library's constriction types is named `Constrictions`.
 
@@ -138,7 +140,7 @@ name directly, so `@cleat (e)` marks the expression `(e)`.
 | `@lasher`, `@lasher("name")` | A function | A request that names it may have it lashed on right after a cleat, or written as a call to make a new value. Unnamed, its name is the function's |
 | `@belay` | A definition | Its source is read-only: nothing inside it is edited, and an edit that would land there is a snag |
 | `@splice` | A definition | A use of it may be replaced by the printed request when unravelling through it snags |
-| `@cleat`, `@cleat("name")` | An expression or definition | The only place a lash goes: right after it. On a definition, every use of it is a cleat |
+| `@cleat`, `@cleat("name")` | An expression or definition | The only place a lash goes: right after it. On a definition, every use of it is a cleat. A cleat with a name is only used by a request that asks for that name |
 
 Whip controls are named for what the control is (`IntSlider`, `ScaleHandle`),
 and their anchors for where it appears (`OnNode`, `OnNodes`).

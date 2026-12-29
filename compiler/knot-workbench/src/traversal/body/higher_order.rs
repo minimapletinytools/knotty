@@ -1,11 +1,12 @@
 //! Nested companions remain ordinary closures. Their local helpers capture the
 //! enclosing original input; type identities retain every generated signature.
 use super::*;
-use crate::traversal::higher_order::{PreparedCall, SourceCall};
+use crate::traversal::higher_order::{Prepared, PreparedCall, SourceCall};
 
 impl Compiler<'_, '_> {
     pub(super) fn higher_order(
         &mut self,
+        site: &Site,
         call: call_frame::CheckedCall,
         request: &Ty,
         forward: &str,
@@ -27,17 +28,7 @@ impl Compiler<'_, '_> {
             }
         }
         let rules = call.rules.clone();
-        let PreparedCall {
-            call,
-            policies,
-            companions: constructors,
-            forward_only,
-            generated,
-            selected,
-            input,
-            rule_type,
-            plain,
-        } = self.walker.prepare_companions(
+        let prepared = self.walker.prepare_companions(
             SourceCall {
                 name: call.name,
                 args: call.args,
@@ -50,6 +41,31 @@ impl Compiler<'_, '_> {
             },
             &self.metadata(),
         )?;
+        let prepared = match prepared {
+            Prepared::Call(prepared) => prepared,
+            // Generate the node again for the type that an unravel takes.
+            Prepared::Converted(converted) => {
+                let converter =
+                    self.converter(converted.conversion, request, &converted.request, forward);
+                let conversion = format!("{converter} request");
+                return self.asked_again(site, &converted.request, &conversion, forward);
+            }
+            Prepared::Optional => {
+                let asked = optional(request.clone());
+                return self.asked_again(site, &asked, "Just (Just request)", forward);
+            }
+        };
+        let PreparedCall {
+            call,
+            policies,
+            companions: constructors,
+            forward_only,
+            generated,
+            selected,
+            input,
+            rule_type,
+            plain,
+        } = prepared;
         let mut selected_rule = rules[selected].clone();
         selected_rule.ty = Some(rule_type);
         self.walker.pin_source_dependencies(selected_rule)?;
@@ -102,6 +118,7 @@ impl Compiler<'_, '_> {
             args,
             input,
             forward,
+            None,
         )?;
         Ok(format!("let\n{}in\n{}", indent(&bindings), indent(&body)))
     }

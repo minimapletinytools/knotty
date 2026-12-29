@@ -71,6 +71,10 @@ pub fn scheme_key(reference: &Ref) -> Option<SchemeKey> {
 #[derive(Debug, Default, Clone)]
 pub struct SchemeEnv {
     schemes: HashMap<SchemeKey, Scheme>,
+    /// The environment that this one extends: the Prelude's, under the
+    /// environment of a check. `get` reads a key that `schemes` lacks from
+    /// there, so a check copies no scheme of the Prelude.
+    base: Option<&'static SchemeEnv>,
 }
 
 impl SchemeEnv {
@@ -78,12 +82,20 @@ impl SchemeEnv {
         SchemeEnv::default()
     }
 
+    /// Returns an environment with no scheme of its own that extends `base`.
+    pub fn over(base: &'static SchemeEnv) -> Self {
+        SchemeEnv {
+            schemes: HashMap::new(),
+            base: Some(base),
+        }
+    }
+
     pub fn insert(&mut self, key: SchemeKey, scheme: Scheme) {
         self.schemes.insert(key, scheme);
     }
 
     pub fn get(&self, key: &SchemeKey) -> Option<&Scheme> {
-        self.schemes.get(key)
+        self.schemes.get(key).or_else(|| self.base?.get(key))
     }
 }
 
@@ -251,10 +263,13 @@ impl Solver<'_> {
                     expected,
                 } => match scheme_key(reference).and_then(|k| self.env.get(&k).cloned()) {
                     Some(scheme) => self.instantiate_into(*span, &scheme, *expected),
-                    None => self.error(
-                        *span,
-                        TypeErrorKind::UnboundValue(crate::print::ref_name(reference)),
-                    ),
+                    None => match self.request_scheme(reference) {
+                        Some(scheme) => self.instantiate_into(*span, &scheme, *expected),
+                        None => self.error(
+                            *span,
+                            TypeErrorKind::UnboundValue(crate::print::ref_name(reference)),
+                        ),
+                    },
                 },
                 Constraint::LookupLocal {
                     span,
@@ -389,11 +404,12 @@ impl Solver<'_> {
 
     /// Reports `field` of the record `info` if it is not in scope.
     fn check_field_scope(&mut self, span: Span, info: &RecordInfo, field: &str) {
-        let (Some(hidden), Ref::Imported { module, name }) = (info.hidden.get(field), &info.ty)
+        // The constructor names the module that declares the record.
+        let (Some(hidden), Ref::Imported { module, .. }) = (info.hidden.get(field), &info.ctor)
         else {
             return;
         };
-        let (module, type_name, field) = (module.clone(), name.clone(), field.to_string());
+        let (module, type_name, field) = (module.clone(), info.type_name(), field.to_string());
         let kind = match hidden {
             Hidden::NotExported => TypeErrorKind::FieldNotExported { module, type_name, field },
             Hidden::NotImported => TypeErrorKind::FieldNotImported { module, type_name, field },
@@ -490,26 +506,163 @@ impl Solver<'_> {
         }
     }
 
-    /// Reduces every pending obligation, reporting the ones that fail.
-    fn reduce_pending(&mut self) -> Vec<Reduced> {
-        let pending = std::mem::take(&mut self.pending);
-        let mut out = Vec::new();
-        for p in pending {
-            match reduce(self.sub, self.table, &self.given, &p.interface, p.ty) {
-                Ok(residuals) => {
-                    out.extend(residuals.into_iter().map(|(interface, residual)| Reduced {
-                        span: p.span,
-                        interface,
-                        residual,
-                    }))
-                }
-                Err(e) => {
-                    let kind = reduce_error_kind(self.sub, e);
-                    self.error(p.span, kind);
-                }
+    /// The scheme of `reference` if it is a constructor of a generated
+    /// instance of the derived data family (`crate::request`). No
+    /// declaration gives such a constructor a scheme: the first use in a
+    /// module makes it from the data type's declaration.
+    fn request_scheme(&mut self, reference: &Ref) -> Option<Scheme> {
+        let found = self.table.requests.of_ctor(reference)?;
+        let scheme = found.scheme(self.sub, reference)?;
+        self.env.insert(scheme_key(reference)?, scheme.clone());
+        Some(scheme)
+    }
+
+    /// The two types that `improve_pending` unifies for the obligation of
+    /// `interface` on `ty`, if it is a relation `Constriction (Sensitivity x)
+    /// y` whose second type is known well enough: `(x, y)`.
+    ///
+    /// The instances that can match such a relation are these (spec §10.7):
+    ///
+    /// - `Constriction (Sensitivity T) T`, which the compiler and the Prelude
+    ///   declare for each instance of the family and no module can
+    ///   (`derived::owns_instance`). It needs `x ~ y`. No instance of the
+    ///   family is for a type that holds an application of the family
+    ///   in a field, so `y` then mentions the family only in a parameter
+    ///   that no field uses.
+    /// - `Eq t => Constriction t t` of the Prelude, with `t` the whole
+    ///   `Sensitivity x`: `y` is then `Sensitivity x`.
+    /// - An instance of a module whose first type is a variable `s`. The
+    ///   overlap check refuses the ones that a module can write today
+    ///   against `Constriction t t`. One that it accepted would hold `s`
+    ///   under a constructor in its second type, so `y` would hold
+    ///   `Sensitivity x`.
+    ///
+    /// `Constriction (Maybe t) t`, `Constriction (List t) t`,
+    /// `Constriction (ListConstriction s) (List t)` and
+    /// `Constriction (MaybeRequest s) a` have another constructor at
+    /// the head of the first type and never match.
+    ///
+    /// So `x ~ y` follows where `y` does not mention the family. Where it
+    /// does, nothing is concluded and reduction decides. Where `y` is a
+    /// variable of an enclosing scope, the scope may still give it a type
+    /// that mentions the family, and the obligation waits for that scope
+    /// (`level` is the level of the group being closed). A variable that
+    /// the group itself leaves open is taken to be `x`: a binding without a
+    /// signature gets the type that the first instance gives it.
+    fn improvable(
+        &mut self,
+        interface: &str,
+        ty: TypeVarId,
+        level: Option<u32>,
+    ) -> Option<(TypeVarId, TypeVarId)> {
+        let Some(Structure::Predicate(args)) = self.sub.head_normal(ty) else { return None };
+        let [first, second] = args.as_slice() else { return None };
+        let Some(Structure::App(head, inner) | Structure::Ctor(head, inner)) =
+            self.sub.head_normal(*first)
+        else {
+            return None;
+        };
+        let [requested] = inner.as_slice() else { return None };
+        if !knot_canonical::derived::improves(interface, &head) {
+            return None;
+        }
+        let second = self.sub.find(*second);
+        if self.sub.is_unbound(second) {
+            if level.is_some_and(|level| !self.is_inner(second, level)) {
+                return None;
+            }
+        } else if self.mentions_family(interface, second) {
+            return None;
+        }
+        Some((*requested, second))
+    }
+
+    /// True if the type `ty`, as far as it is known, holds an application of
+    /// the family whose requests `interface` relates to their values.
+    fn mentions_family(&mut self, interface: &str, ty: TypeVarId) -> bool {
+        let Some(structure) = self.sub.head_normal(ty) else { return false };
+        if let Structure::App(head, _) | Structure::Ctor(head, _) = &structure {
+            if knot_canonical::derived::improves(interface, head) {
+                return true;
             }
         }
-        out
+        structure_children(&structure)
+            .into_iter()
+            .any(|child| self.mentions_family(interface, child))
+    }
+
+    /// Learns the second type of a pending relation from its first where
+    /// `improvable` allows it: `Constriction (Sensitivity x) y` gives
+    /// `x ~ y`. This is the one place where a constraint refines a type
+    /// (spec §10.7). Nothing follows from the second type alone:
+    /// `Constriction s Int` has many instances. An obligation whose two
+    /// types do not unify is reported as that mismatch and dropped. Returns
+    /// whether any type changed.
+    fn improve_pending(&mut self, level: Option<u32>) -> bool {
+        let mut changed = false;
+        let pending = std::mem::take(&mut self.pending);
+        let mut kept = Vec::with_capacity(pending.len());
+        for p in pending {
+            let Some((requested, value)) = self.improvable(&p.interface, p.ty, level) else {
+                kept.push(p);
+                continue;
+            };
+            if crate::predicate::same(self.sub, requested, value) {
+                kept.push(p);
+                continue;
+            }
+            let errors = self.errors.len();
+            self.unify_or_report(p.span, requested, value);
+            if self.errors.len() == errors {
+                changed = true;
+                kept.push(p);
+            }
+        }
+        // An obligation that unification added goes after the ones kept.
+        kept.append(&mut self.pending);
+        self.pending = kept;
+        changed
+    }
+
+    /// Reduces every pending obligation, reporting the ones that fail.
+    /// `improve_pending` runs first and again on what reduction leaves, until
+    /// it changes no type: the context of an instance may hold a relation
+    /// that it applies to. Each round binds a variable or stops, and
+    /// reduction ends by the Paterson conditions.
+    fn reduce_pending(&mut self, level: Option<u32>) -> Vec<Reduced> {
+        loop {
+            self.improve_pending(level);
+            let pending = std::mem::take(&mut self.pending);
+            let mut out = Vec::new();
+            for p in pending {
+                match reduce(self.sub, self.table, &self.given, &p.interface, p.ty) {
+                    Ok(residuals) => {
+                        out.extend(residuals.into_iter().map(|(interface, residual)| Reduced {
+                            span: p.span,
+                            interface,
+                            residual,
+                        }))
+                    }
+                    Err(e) => {
+                        let kind = reduce_error_kind(self.sub, e);
+                        self.error(p.span, kind);
+                    }
+                }
+            }
+            self.pending = out
+                .iter()
+                .map(|r| PendingInstance {
+                    span: r.span,
+                    interface: r.interface.clone(),
+                    ty: Self::residual_ty(&r.residual),
+                })
+                .collect();
+            let changed = self.improve_pending(level);
+            if !changed && self.pending.len() == out.len() {
+                self.pending.clear();
+                return out;
+            }
+        }
     }
 
     fn residual_ty(r: &Residual) -> TypeVarId {
@@ -542,7 +695,7 @@ impl Solver<'_> {
             }
         }
 
-        let reduced = self.reduce_pending();
+        let reduced = self.reduce_pending(Some(level));
 
         // The variables this group could quantify over.
         let member_ftvs: Vec<Vec<TypeVarId>> = unsigned
@@ -681,8 +834,43 @@ impl Solver<'_> {
         self.sub.is_unbound(v) && self.sub.var_level(v).is_some_and(|l| l > level)
     }
 
+    /// The variable `v` of a residual relation that `improve_pending` has
+    /// brought to the form `Constriction (Sensitivity v) v`, with `v`
+    /// unsolved. Such a relation says nothing about `v` that a default could
+    /// contradict: every type that has the instance has it at that form.
+    fn improved_var(&mut self, interface: &str, ty: TypeVarId) -> Option<TypeVarId> {
+        let Some(Structure::Predicate(args)) = self.sub.head_normal(ty) else { return None };
+        let [first, second] = args.as_slice() else { return None };
+        let Some(Structure::App(head, inner) | Structure::Ctor(head, inner)) =
+            self.sub.head_normal(*first)
+        else {
+            return None;
+        };
+        let [inner] = inner.as_slice() else { return None };
+        let (inner, second) = (self.sub.find(*inner), self.sub.find(*second));
+        (knot_canonical::derived::improves(interface, &head)
+            && inner == second
+            && self.sub.is_unbound(inner))
+        .then_some(inner)
+    }
+
     /// Defaults each ambiguous variable if it can be, otherwise reports it.
     fn default_or_report(&mut self, ambiguous: Vec<Reduced>) {
+        // A relation of the improved form waits for the default of its
+        // variable, and is reduced again once the variable has one.
+        let mut waiting = Vec::new();
+        let mut rest = Vec::new();
+        for r in ambiguous {
+            let improved = match r.residual {
+                Residual::Relation(ty) => self.improved_var(&r.interface, ty),
+                _ => None,
+            };
+            match improved {
+                Some(v) => waiting.push((v, r)),
+                None => rest.push(r),
+            }
+        }
+        let ambiguous = rest;
         let blocked: HashSet<_> = ambiguous
             .iter()
             .filter(|r| matches!(r.residual, Residual::Relation(_)))
@@ -722,7 +910,7 @@ impl Solver<'_> {
                     })
                     .collect();
                 self.pending.extend(leftover);
-                let reduced = self.reduce_pending();
+                let reduced = self.reduce_pending(None);
                 self.default_or_report(reduced);
                 continue;
             }
@@ -744,11 +932,34 @@ impl Solver<'_> {
                 },
             );
         }
+        for (v, r) in waiting {
+            let ty = Self::residual_ty(&r.residual);
+            if self.sub.is_unbound(v) {
+                let ty = Printer::new().ty(self.sub, ty);
+                self.error(
+                    r.span,
+                    TypeErrorKind::AmbiguousConstraint {
+                        interface: r.interface,
+                        ty,
+                    },
+                );
+            } else {
+                self.pending.push(PendingInstance {
+                    span: r.span,
+                    interface: r.interface,
+                    ty,
+                });
+                let reduced = self.reduce_pending(None);
+                self.default_or_report(reduced);
+            }
+        }
     }
 
     fn pick_default(&mut self, interfaces: &[String]) -> Option<&'static str> {
         // Haskell's rule: at least one numeric class, and every class a
-        // standard one.
+        // standard one. The class that builds a request of the derived data
+        // family counts as standard: the request for a number literal is the
+        // request for the type that the literal defaults to.
         const NUMERIC: &[&str] = &[
             "Num",
             "Real",
@@ -762,7 +973,11 @@ impl Solver<'_> {
         if !interfaces.iter().any(|i| NUMERIC.contains(&i.as_str()))
             || !interfaces
                 .iter()
-                .all(|i| NUMERIC.contains(&i.as_str()) || STANDARD.contains(&i.as_str()))
+                .all(|i| {
+                    NUMERIC.contains(&i.as_str())
+                        || STANDARD.contains(&i.as_str())
+                        || knot_canonical::derived::is_sensitive(i)
+                })
         {
             return None;
         }
@@ -779,7 +994,7 @@ impl Solver<'_> {
     /// The end of the module: every obligation still pending is owned by
     /// nothing further out, so it is defaulted or reported.
     fn close_module(&mut self) {
-        let reduced = self.reduce_pending();
+        let reduced = self.reduce_pending(None);
         let mut ambiguous = Vec::new();
         for r in reduced {
             match r.residual {

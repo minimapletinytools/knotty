@@ -1,12 +1,14 @@
-//! Joint callback solving. Pins and demand flags are internal; the public
-//! companion returns one ordinary Maybe request for each curried argument.
+//! The companion of a callback of several arguments. Its helpers take one
+//! input that holds the arguments, their pins and, for a companion that
+//! answers `Value`, which arguments a request reached. The companion returns
+//! one request for each argument: `Sensitivity a` or `Maybe a` (`Answer`).
 use super::*;
 
 pub(super) struct Inputs {
     pub types: Vec<Ty>,
     pub symbols: Vec<String>,
 }
-fn tuple_field(value: &str, arity: usize, index: usize) -> String {
+pub(super) fn tuple_field(value: &str, arity: usize, index: usize) -> String {
     let names = (0..arity)
         .map(|i| format!("twinePart{i}"))
         .collect::<Vec<_>>();
@@ -18,10 +20,19 @@ impl Walker<'_> {
         callback: &Site,
         output_request: &Ty,
         ambient: &str,
+        answer: Answer,
     ) -> Result<GeneratedBody, EditError> {
         let forward = callback.ty.as_ref().unwrap().clone();
         let (types, _) = callback_shape(&forward)?;
         let count = types.len();
+        if answer == Answer::Request && !matches!(count, 2 | 3) {
+            return unsupported(
+                "a companion returns Sensitivity requests for a callback of at most three arguments",
+            );
+        }
+        if answer == Answer::Request {
+            self.takes_requests(&types)?;
+        }
         let mut prefix = format!("twineBody{}x{}", self.visits, self.scopes.len());
         while self
             .snapshot
@@ -79,6 +90,7 @@ impl Walker<'_> {
         };
         let mut compiler = Compiler {
             walker: self,
+            answer,
             input,
             ambient: ambient.into(),
             prefix,
@@ -90,6 +102,9 @@ impl Walker<'_> {
                 symbols,
             }),
             dependencies: BTreeMap::new(),
+            landings: Vec::new(),
+            closing: false,
+            grows: false,
         };
         let root = compiler.emit(application, output_request)?;
         // The solve stays in Maybe; the factory lifts it into a rule's answer.
@@ -126,19 +141,74 @@ impl Walker<'_> {
             .collect::<Vec<_>>()
             .join(" && ");
         let feed_types = Ty::Tuple(types.iter().map(Ty::feed).collect()).source();
-        let request_types = Ty::Tuple(types.iter().cloned().map(optional).collect()).source();
+        let original = format!(
+            "let original = ({}, {}, {})\n      input = {}\n",
+            group(&values),
+            group(&pins),
+            group(&vec!["False".into(); count]),
+            records::feed("original", "Nothing")
+        );
+        let (request_types, solve) = match answer {
+            Answer::Value => (
+                Ty::Tuple(types.iter().cloned().map(optional).collect()),
+                format!(
+                    "  {original}  in do\n    (candidate, guard) <- {} input original request\n{}    if guard candidate && fits request (actual {}) && {checks}\n    then Just {} else Nothing\n",
+                    root.unravel,
+                    indent(&indent(&bindings)),
+                    candidates.join(" "),
+                    group(&requests)
+                ),
+            ),
+            Answer::Request => {
+                let requested = compiler.walker.sensitivity_requests();
+                // `takes_requests` refused each type that has no open request.
+                let open = types
+                    .iter()
+                    .map(|ty| (requested.open)(ty))
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or_else(|| EditError::Internal("open request of a callback input".into()))?;
+                let combine = compiler.combined()?;
+                let tuple = Ty::Tuple(types.clone());
+                let candidate = compiler.materialize_requests(&tuple, "wanted", &group(&values))?;
+                // The request for the tuple of the arguments holds the
+                // request for each, or is `Any`, which names none.
+                let parts = knot_canonical::derived::tuple_parts_name(count);
+                let unnamed = knot_canonical::derived::tuple_name(
+                    count,
+                    knot_canonical::derived::WILDCARD,
+                );
+                (
+                    Ty::Tuple(types.iter().map(constructor_rules::sensitivity_of).collect()),
+                    format!(
+                        "  {original}  in do\n    (asked, guard) <- {} input {} request\n    wanted <- {combine} {} asked\n    {} <- {candidate}\n    let {} = case wanted of\n          {parts} {} -> {}\n          _ -> {}\n    if guard ({}, {}, {}) && fits request (actual {}) && {checks}\n    then Just {} else Nothing\n",
+                        root.unravel,
+                        Compiler::nothing_asked(&unnamed),
+                        group(&values),
+                        group(&candidates),
+                        group(&requests),
+                        requests.join(" "),
+                        group(&requests),
+                        group(&open),
+                        group(&candidates),
+                        group(&pins),
+                        group(&vec!["False".into(); count]),
+                        candidates.join(" "),
+                        group(&requests)
+                    ),
+                )
+            }
+        };
+        let request_types = request_types.source();
         compiler.declarations.push_str(&format!(
             "{outer} :: ({}) -> {feed_types} -> {} -> Unravelled {request_types}\n{outer} actual feeds request = orSnag ({factory} actual feeds request)\n",
             forward.source(),
             output_request.source(),
         ));
         compiler.declarations.push_str(&format!(
-            "{factory} :: ({}) -> {} -> {} -> Maybe {}\n{factory} actual {} request =\n  let original = ({}, {}, {})\n      input = {}\n  in do\n    (candidate, guard) <- {} input original request\n{}    if guard candidate && fits request (actual {}) && {checks}\n    then Just {} else Nothing\n",
-            forward.source(), Ty::Tuple(types.iter().map(Ty::feed).collect()).source(),
-            output_request.source(), Ty::Tuple(types.into_iter().map(optional).collect()).source(),
-            group(&feeds), group(&values), group(&pins), group(&vec!["False".into(); count]),
-            records::feed("original", "Nothing"),
-            root.unravel, indent(&indent(&bindings)), candidates.join(" "), group(&requests)
+            "{factory} :: ({}) -> {feed_types} -> {} -> Maybe {request_types}\n{factory} actual {} request =\n{solve}",
+            forward.source(),
+            output_request.source(),
+            group(&feeds),
         ));
         compiler.walker.probes.declarations = ambient.into();
         compiler.walker.probes.check(&compiler.declarations)?;
@@ -149,12 +219,30 @@ impl Walker<'_> {
     }
 }
 impl Compiler<'_, '_> {
+    /// The expression for the value of the input that the forward helpers
+    /// of a node take. A companion of a callback of several arguments that
+    /// answers `Value` passes the candidate so far.
     pub(super) fn current_value(&self) -> &'static str {
-        if self.multi.is_some() {
+        if self.multi.is_some() && self.answer == Answer::Value {
             "current"
         } else {
             "input.value"
         }
+    }
+
+    /// The expression for the input of the forward helpers that holds
+    /// `value`, an expression for a value of the type that `requested`
+    /// gives. For a callback of several arguments it is the tuple of
+    /// `value`, the pins and the flags of `input`.
+    pub(super) fn candidate_of(&self, value: &str) -> String {
+        if self.multi.is_none() {
+            return value.into();
+        }
+        format!(
+            "({value}, {}, {})",
+            tuple_field("input.value", 3, 1),
+            tuple_field("input.value", 3, 2)
+        )
     }
 
     pub(super) fn bind_multi_roots(&self, source: &str) -> String {

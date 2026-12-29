@@ -56,7 +56,7 @@ described at the top of `tests/unravel_corpus.rs`. Also `tests/splice.rs` and
 - **A lash goes only right after a cleat**: `@cleat (e)`, `@cleat("name")`,
   a use of a definition marked `@cleat`, or `e |> cleat` from the Prelude.
   The request carries the lasher names it is willing to use, in order, and
-  optionally cleat names (`SourceEditor::with_lashing`). When the unravel
+  optionally patterns for cleat names (`SourceEditor::with_lashing`). When the unravel
   reaches a matching cleat the lashers are tried before anything inside the
   cleat is unravelled. One is kept if the whole edit then succeeds without
   the request reaching that cleat again: the lasher took what was asked
@@ -101,12 +101,16 @@ described at the top of `tests/unravel_corpus.rs`. Also `tests/splice.rs` and
   it snags, and the cleat at `circle` is never reached. Write `|> cleat`
   after the setter (story `02-04`).
 - **A lasher that suits the cleat's type may still not be what was meant.**
-  `group` is not a cleat in the drawing library for this reason: `set_fill`
-  lashed onto a group answers a request for one child by changing them all.
+  `set_fill` lashed onto a group answers a request for one child by changing
+  them all. In the drawing library `group` is `@cleat("transform")` for this
+  reason: only a request that asks for that name uses it.
 - **`@cleat` with `@lasher` on one function is a checker warning**: each call
   a lash adds would itself be a cleat.
-- **A splice needs a request that materializes.** A partial request has
-  nothing to print, so the use has snagged, one level up. Not built: finding
+- **A splice needs a request that materializes.** A `Sensitivity` request
+  with an open part materializes where the type of the value, or the type of
+  every open part, has a `Default` instance (§2, "Materializing a request that leaves a part
+  open"). A request that does not materialize has nothing to print, so the
+  use has snagged, one level up. Not built: finding
   at check time that a `@splice` definition's type can never be printed.
 - **A lasher whose `default` already is the request is written as
   `|> paint default`**, with the word `default` left in the source.
@@ -122,7 +126,7 @@ described at the top of `tests/unravel_corpus.rs`. Also `tests/splice.rs` and
   followed by printing.
 - **A maker argument the request does not set stays `default`** in the source.
 - **Lashers whose arguments have no `Default` are skipped.** In the drawing
-  library that leaves out the enum setters and the transforms.
+  library that leaves out the enum setters.
 - **Belay is an unravel idea only.** Tangle shows and edits a belayed
   definition like any other.
 
@@ -228,8 +232,8 @@ it sent snags, and then the whole input is pinned.
   `Identity { node, activation, projection, ty }` in
   `compiler/knot-workbench/src/traversal/solver_pins.rs`: the checked source
   node, the call activation it was reached in, and a projection path. There
-  are four sources of pins: a value a pass decided (`Pins::assignments`), a
-  binding the application locked (`Pins::user`), an input pinned after a snag
+  are three sources of pins: a value a pass decided (`Pins::assignments`), an
+  input pinned after a snag
   (`Walker::snag_pins`), and read-only source, which is never editable.
 - A list literal has a source node of its own, and each element expression has
   one. A pin on the literal's node holds the whole list. A pin on an element's
@@ -264,14 +268,12 @@ and the second is fixed at 5. A tail of `AnyRemainder` says the spine is free.
 
 **What it needs.**
 
-- `Sensitivity` does not exist. `type Sensitivity a` is declared in
-  `compiler/knot-canonical/lib/Prelude.knot` with no constructors, and the
-  checker treats it as an ordinary built-in type name with one argument (tests
-  in `compiler/knot-canonical/src/resolve/ty.rs` and
-  `compiler/knot-checker/src/unify.rs`). No type is generated from it. The
-  classes `ToSensitivity` and `FromSensitivity` of unravel-design.md §5 are
-  not declared in the Prelude and the engine has no code for them. So the
-  generated type and the conversions of §5 have to be built first (§2 below).
+- `Sensitivity` exists as a type: a data family with an instance for each
+  built-in type and each data type, and a `Constriction` instance for each
+  (§2 below). The engine splits a request of it at a written-out value and
+  converts a request to or from it at a first-order call (§2, "Conversions
+  of requests"). The unravels on the way to a pin have to take `Sensitivity`
+  requests, or a request type with a declared conversion.
 - The engine's check changes. Today a request `s` sent to an input pinned at
   `p` must satisfy `fits s p`. With a description `d` in place of `p` the
   check is "one value can satisfy both `s` and `d`", which is the convergence
@@ -281,7 +283,8 @@ and the second is fixed at 5. A tail of `AnyRemainder` says the spine is free.
   unravelled into it and both checked at the end. unravel-design.md says why
   there is no general test: `fits` is an arbitrary predicate. The new check
   therefore needs a way to combine two requests of one type, written per
-  request type, as the drawing library's `merge` does for `Maybe`. That
+  request type. The drawing library's `merge` combines two requests that each
+  name one value or are open, and no others. That
   machinery would be new.
 
 **Open questions.**
@@ -419,8 +422,7 @@ The proposal is one more method on `Constriction`, with a default:
 ```knot
 class Constriction s t where
   fits :: s -> t -> Bool
-  materialize :: s -> Maybe t
-  materialize _ = Nothing
+  materialize :: s -> Maybe t -> Maybe t
   alreadyFits :: s -> t -> Bool
   alreadyFits = fits
 ```
@@ -436,7 +438,7 @@ class Constriction s t where
   element in place and fits; False for any arrangement that moves, deletes
   or inserts an element.
 - A request type that holds other requests passes the question to its parts:
-  a record, a tuple, `Maybe`, `FieldConstriction`, a list of requests. Each
+  a record, a tuple, `Maybe`, `MaybeRequest`, a list of requests. Each
   of those instances defines `alreadyFits` from the `alreadyFits` of its
   parts.
 
@@ -487,8 +489,9 @@ design has to handle:
   `fact base * 1` runs out of budget.
 - **A source value the request can never reach**, such as one in a branch
   that did not run, keeps the call unpinned for good.
-- **A body literal is one source value for every call.** The pin check has
-  to ignore which call reached it.
+- **A body literal is one source value for every call.** The pin of a literal
+  ignores which call reached it (see "Converging requests inside one
+  request"), so a check that opens bodies can use that pin.
 - **Cost.** A chain of 15 functions that each call the next twice went from
   121 ms to about 5 s without a memo for the pass.
 
@@ -522,13 +525,50 @@ How it is built:
   starts over.
 - An input is pinned when every source value under it is pinned. A literal
   that has not been pinned keeps its input unpinned.
+- A pin belongs to a place in the source (`Walker::source_identity`). A source
+  value that a pass changed is one place for every call if it reads no
+  parameter of a function around it, so all calls of `scale n = 3 * n` share
+  the pin of the `3`. `places.rs` finds the expressions that read no parameter.
+  Every other expression is a place for each call: an expression that reads a
+  parameter, a source value that a pass holds, and an expression on the way to
+  a changed value. A parameter is not a place: its request goes to the argument
+  of the call. Corpus cases 200 to 333 show this.
 - If the passes fail, they are tried once deciding values in the other order.
+- The requests for several outputs are branches of one edit. The engine settles
+  them one after the other, then in the reverse order, and then runs the passes,
+  where each pass starts from every request
+  ([shared-input-solving.md](compiler/knot-workbench/shared-input-solving.md)).
+- If both orders of the passes fail for several requests, they run again and hold
+  the source values under every request that already fits before a pass visits
+  any request (`Walker::kept_outputs`).
 - Branch guards from every pass are kept to the end.
 
 Open:
 
 - **A value neither branch asks for.** `base * 2 + base` asked for 36 needs
   `base = 12`; left first gives 13, right first gives 16.
+- **An unravel that must keep a value that it computes.** With `base = 2` and
+  `size = base * 2`, the request `(9, 4)` for `(size + base, size)` ends in
+  `ValidationFailed`. `base = 5` with `size = base * 0.8` fits it. The unravel of
+  `+` keeps `size` at 4 and requests 5 for `base`, and that edit makes `size` 10.
+  With a third term, `((size + base) + other, size)`, the passes find `other`.
+- **A hold covers more source than the value depends on.** `hold_values` holds
+  every field of a record where the program reads one field, and both branches of
+  an `if`. A request that keeps `r.x` then prevents a change of `r.y`. A narrower
+  hold finds some of these edits, and it changes or loses about 1 in 50 edits of
+  a random set that the passes accept.
+- **A hold does not follow a call.** `hold_values` holds no source value that
+  only the body of a function, a `case`, a `let` or a record update reads. With
+  `gap = 10`, `at b = P { x = gap, y = gap }`, `k = at True` and
+  `width = gap * 20`, the requests `width = 220` and `k = exactly (P 10 10)` end
+  in `ValidationFailed`, and `width = gap * 22` fits them. A hold that follows
+  the bodies of functions and `let` finds this edit. Of 2,667 random requests
+  for a tuple over programs with such expressions, it accepts 66 more, loses 10
+  and changes 13; with `case` and record update, 93 more, 25 lost, 23 changed.
+  A hold that follows them only in the last two orders is not measured.
+- **Only two orders of the requests.** With `base = 10`, `result = base + 5` and
+  `kept = base + 100`, the requests `result = 20`, `base = 11`, `kept = 110` fail
+  because `base` is not first in the order of the caller or in its reverse.
 - **Requests the passes drop.** Only pinned source values and branch guards
   carry from one pass to the next. A demand the first traversal placed on a value
   the request never mentioned is not carried. `(make shared).x` asked for 10
@@ -546,11 +586,93 @@ Open:
 - **Plain or feeds is decided by how the rule is written.** For several
   inputs, a tuple of `Feed` values means feeds and anything else means plain
   values.
-- **One pin for each call that reaches a source value.** The engine pins a
-  source value by its source node together with the call that reached it. A
-  literal in a function body that two calls reach is one node with two pins,
-  and pinning it in one call leaves it unpinned in the other. The design
-  wants one pin for each source value.
+- **A snag uses up queries.** Each snag in a pass runs the pass again, and all
+  orders of an edit share one budget of 512 queries. Of 5,000 random programs,
+  the engine loses 1 edit to this that it finds when a request that reaches a
+  pinned value ends the order. About 1 in 100 refused requests reports
+  `OutOfBudget` instead of the cause.
+- **A lasher that takes nothing can stay when the request goes through a field.**
+  `(shape x |> cleat).size + 5`, with `x` changed by another request, keeps
+  `|> outline default` although `outline` changes nothing.
+- **A held element holds its whole list.** When a request that names one value
+  fits an expression, the pass holds the source values that the expression
+  reads. For a name that a pattern takes from a list, a tuple or a record, the
+  pass holds every part of that value. In
+  `f n = let (a, b) = (3, n) in a * b`, a request that fits `a` also holds the
+  argument of the call. (Corpus cases 256, 257 and 323 to 325.)
+- **A snag pins an input for every call.** The engine keeps the pin of a snag
+  by the place where the input is written, and by the name that a pattern gives
+  it, also for an input that reads a parameter. The pin lasts for the rest of the order, so it also stands when a
+  later pass changes the values that caused the snag. A pin for each call finds
+  the edit of corpus case 355, but it loses more edits than it finds: on 1,200
+  random programs with recursive functions it found 1 edit and lost 12, 10 of
+  them with `OutOfBudget`.
+- **A recursion over a long list of read-only elements runs out of queries.**
+  In `go [k, k, ..] + 2` with `go (x : xs) = x + go xs` and `go` and `k`
+  read-only, the engine follows the recursion to its end before it asks the 2.
+  It finds the edit with 40 elements and reports `OutOfBudget` with 60. A `go`
+  that can be edited has the same limit.
+- **A pin on the way to a changed value.** A pass pins each expression on the
+  way whose request now fits, also when a part of the expression is not decided.
+  A later pass can change that part, and a request that then reaches the pin
+  is a snag. With `w = 3` and `h = w + 1` in the body of `f n = h * n`,
+  `(f 2, f 4)` asked for `(10, 40)` is refused. A pin on decided source values
+  alone leads to `w = 4`, `h = w + 6`, `f 1` and `f 4`. With `w` and `h` at the
+  top level, the pin keeps `h` at 5, and the engine finds `w = 4` and `f 8`.
+  (Corpus case 238.)
+- **Two literals in one expression of a shared body.** In `f n = (8 + 8) + n`,
+  one call changes the first 8 and another call changes the second. The engine
+  accepts the same program with `s = 8 + 8` at the top level, where the pin of
+  `s` holds for both calls. A pin of `8 + 8` for every call loses other edits:
+  the engine counts a call as pinned when its arguments are pinned, so a pinned
+  argument hides the literals in the body of the called function. (Corpus cases
+  328 to 330.)
+- **A top-level value that a recursion counts down by.** For
+  `y i = if i == 0 then 10 else y (i - one) + gap i`, the pass holds `one` for
+  every call, counts each deeper `y (i - one)` as pinned, and never reaches the
+  10. With the literal 1 in the body, the pass holds it for one call. (Corpus
+  case 322.)
+- **A literal in an instance method.** The checker records two expressions at
+  the span of a method body. `source_identity` then finds no single node, and
+  the engine ends the passes. (Corpus case 326.)
+- **An answer that no request leads to.** The engine takes each new value from
+  one request and tries two orders, so it misses a value that fits all the
+  requests together. (Corpus cases 208, 211, 288 and 298.)
+- **A lash at a cleat in a shared body.** A lash for one call takes the
+  requests that the other calls send through the same cleat. (Corpus case 300.)
+- **An accepted edit can be larger than needed.** The first value that a pass
+  gives a shared literal holds for every call, and later passes change other
+  values to fit it. `f n m = 7 * m + 5 * n` with `(f (f 7 7) 1 + 4, f 4 6 + 4)`
+  asked for `(503, 78)` needs only `9 * m`. The engine sets the 7 to 79 and
+  changes three more literals. (Corpus case 331.)
+- **The passes can reach the query budget.** A pin that holds for every call
+  lets an order go on where it would otherwise end in a conflict. An edit that
+  only the second order finds is then lost if the first order uses up the
+  budget of 512 queries.
+- **An order can reach a program that does not end.** For
+  `y i = if i == 0 then 4 else gap i + y (i - 1)`, one order can set the 3 of
+  `y 3` to -3. All evaluations of an edit share one allowance of steps and one
+  runtime session. The recursion uses up both, so the engine cannot try the
+  other order, also when that order finds an edit. (Corpus cases 332 and 333.)
+- **To consider: a runtime session and an allowance of steps for each order.**
+  The second order can then run after the first order reaches a program that
+  does not end. In 6,000 random recursions beside other uses of their step
+  function, the shared pin of a changed value lost 18 edits for this reason, of
+  2,683 that the engine accepted without it. The cost falls on an edit that uses
+  up the allowance and still fails: it can take about twice as long. This is an
+  estimate. Measure the time of such edits before the change is accepted. A
+  query budget for each order is a separate choice: 11 other edits end at the
+  budget of 512 queries, and all 11 succeed with 1,500.
+- **A record with a pinned field, as an input of an unravel.** An unravel that
+  takes the whole record cannot see a pin on one field, so the engine refuses
+  the call (`reject_partial_solver_pin`). The refusal applies to a top-level
+  record. A record literal in a function body has no such refusal in a later
+  pass: the engine keeps the mark for a partly pinned value by the call that
+  reached it, because the mark only refuses edits and the pins of the fields
+  hold without it. (Corpus cases 302 and 303.)
+- **Only two orders.** When only the middle one of three calls leads to a
+  value of the shared literal that all three can fit, neither order decides
+  the literal first. (Corpus case 208.)
 
 ### Requests that may be missed
 
@@ -587,20 +709,1338 @@ to a different constructor is replacement by the engine (§0).
 
 ## 2. Sensitivity
 
-`Sensitivity a` is a stub type in the Prelude and the checker. Nothing is
-generated from it.
+`Sensitivity a` is a data family of the Prelude
+([unravel-design.md](unravel-design.md) §5, language-spec-notes.md §5.8). The
+Prelude declares the instances for the built-in types, every ADT or record
+has an instance that the compiler generates, and every instance has a
+`Constriction` instance. The Prelude declares the two conversions between
+`Maybe T` and `Sensitivity T` for the built-in types and for its own data
+types, and a module declares them for its own data types ("The conversions between `Maybe T` and
+`Sensitivity T`" below). `corpus/sensitivity` holds the cases.
 
-- Generate recursive `Sensitivity` request types and validators for records,
-  tuples of any length and ADTs; use `ListConstriction` for lists. Specify the
-  generated constructor names, recursive derivation, opaque leaves and instance
-  coherence. Derivation fails for function or opaque fields.
-- Add `ToSensitivity` / `FromSensitivity` dispatch, tried only after direct
-  rule matching fails. A failed conversion is final: no second conversion, no
-  other rule.
-- Enforce the converted-request-implies-original law on actual candidates by
-  validating both requests.
+The engine splits a `Sensitivity` request that reaches a written-out value
+into the requests for the parts of the value (unravel-design.md §5,
+"Written-out values"):
+
+- `Walker::select_split_rule`
+  (`compiler/knot-workbench/src/traversal/whole_values.rs`) handles a
+  constructor application, a tuple and a list, in source and in the body of a
+  callback. It finds the constructor of the generated instance through
+  `Walker::find_declaration` and writes a field rule that sends the request of
+  each field to the argument of that field. The rule answers `Splice` for a
+  request that names another constructor. A request `Maybe T` that a program
+  sends goes through the same rule, which matches `sensitivityOf request`:
+  the instance `ToSensitivity (Maybe a) a` makes the same conversion.
+- `Walker::select_record_rule` (`traversal/records.rs`) handles any other
+  request that is a record with the field names of the value, one field for
+  one field. The engine calls it after `select_split_rule`, because
+  `Sensitivity P` of a record type `P` is itself a record with the field names
+  of `P`.
+- `Walker::default_product_rule` (`traversal/products.rs`) takes a tuple of
+  one request for each element, with no conversion.
+- `Walker::list_sensitivity` unwraps `Sensitivity.List` at a list literal or
+  a `:`, and `route_constructor` continues with the `ListConstriction` inside
+  it, also on the route that `with_list_routes` enables.
+- `Any` fits every value, so the check of `fits` at the site of the request
+  ends the unravel there with no edit.
+
+`compiler/knot-workbench/tests/sensitivity_requests.rs` holds the cases.
+
+Limits of the engine's use:
+
+- A pass holds the source values of an expression that fits its request for
+  three requests: one that names one whole value (`Site::whole`, below), a
+  `Just` of `Maybe`, and the `Sensitivity` request of `Int`, `Integer`,
+  `Float`, `String` or `()` that holds `Just value`
+  (`Walker::names_one_value` in `traversal/mod.rs`). The unravels of the
+  Prelude for arithmetic return the third for an input that keeps its value. If
+  a pass held the source values for every request that fits, the request
+  `(Nothing, Just 300)` could not change a value that the first element reads. A
+  pass holds nothing for another `Sensitivity` request of a data type, a list or
+  a tuple, also where only one value fits the request.
+- A held value stays the same for the rest of the pass, also where another
+  part of the request needs it to change. An edit can therefore fail although
+  the program has values that fit the whole request. With `a = -3` and
+  `b = 1`, the request for `(4, 8)` of `(a + b, const b a)` ends in
+  `ValidationFailed`, and `a = -4`, `b = 8` fit it. The result is the same
+  for the `Maybe` request and for the `Sensitivity` request.
+- A constructor that has a rule registered with
+  `SourceEditor::with_constructor_rules` uses only those rules: a
+  `Sensitivity` request that none of them takes is unsupported there.
+
+#### Requests for exactly one value
+
+The engine makes a request for exactly one value for a pinned input
+(`retain_argument_pins`), for a source value that a pass decided
+(`pin_solutions`) and for a computed value with one part changed
+(`lift_projection`, `computed_projection`). `Walker::exact_request` and `Walker::exact_type`
+(`traversal/whole_values.rs`) choose the request from the type of the value:
+
+| Type of the value | Request |
+| --- | --- |
+| a type with a `Sensitivity` instance, with or without an `Eq` instance | `exactly value` |
+| any other with an `Eq` instance: a tuple of four elements or more, `Map.Map k v`, a data type that holds one | `value`, through `Eq t => Constriction t t` |
+| any other: a function, a data type that holds one | none |
+
+In the last row a pinned input keeps the source that it reads
+(`pin_source_dependencies`). A changed part of a computed value of
+such a type is an unsupported edit, and the message names the type and the
+reason.
+
+`Site::whole` records that a request names one whole value. The parts of a
+`Maybe` request, which name whole values too, have it as well. A `Sensitivity`
+request that has it differs from any other `Sensitivity` request in three
+ways:
+
+| Expression | The request names one whole value | Any other request |
+| --- | --- | --- |
+| a list with more elements than the request | the engine writes `[]` over the rest of the list | the unravel of `:` snags |
+| a part of a computed value | the request for the computed value names the current value of every other part | the request for the computed value leaves every other part open |
+| an expression that fits its request during a pass | the pass holds its source values | the pass holds them for a scalar |
+
+- An unravel that takes `Maybe T` for a data type `T` of a program takes the
+  request of a whole expression as it is. It takes the engine's request for a
+  field, an element or a computed value after the conversion that the program
+  declares, `FromSensitivity (Maybe T) T`. Without the instance the edit is
+  unsupported, and the message names it. When only the second attempt of the
+  engine, one value at a time, reaches the unravel, the edit reports the error
+  of the first attempt instead.
+- No program can declare that conversion for a type with no `Sensitivity`
+  instance. The engine sends an unravel that takes `Maybe` of such a type
+  `Just` of the plain value (`Walker::names_plain_value`).
+- The engine converts a program's `Maybe` request to `Sensitivity` requests
+  where it splits the request: at a tuple, a list, a record or another
+  constructor, and at a part of a computed value. An unravel that takes
+  `Sensitivity T`, or any request, needs no conversion there. The engine
+  selects it before an unravel that takes `Maybe T`, also where the annotation
+  of the `Maybe` unravel comes first. With `g v w = v + w`, `a = 3`, `b = 4`,
+  an unravel on `Maybe Int` that changes `v`, and after it one on
+  `Sensitivity Int` that changes `w`, the request `Just 20` for `g a b` gives
+  `a = (16)`, and the request `Just (20, 1)` for `(g a b, 1)` gives `b = (17)`.
+- `exactly value` compares every field of a value, also a field that a
+  hand-written `Eq` instance ignores. A pin therefore evaluates such
+  a field, and the edit fails if the field is undefined or infinite. The edit
+  also fails if it changes the field: with a pin on `b = C 1 a`, no edit can
+  change `a`, although `==` of `C` ignores the second field.
+- A program that sends a plain value as a request replaces the whole
+  expression with it. The engine splits only its own plain values.
+- `compiler/knot-workbench/tests/whole_values.rs` holds the cases.
+
+The compiler generates the instance of a data type when a program first needs
+it, and no module's declarations hold one:
+
+- `compiler/knot-canonical/src/derived.rs` finds, for each module, the data
+  types that have an instance and the reason for each one that has none. It
+  writes the three declarations of one type when something asks for them: the
+  `data instance`, the `Constriction` instance and the `Sensitive` instance.
+- `compiler/knot-checker/src/request.rs` reads from those declarations what a
+  module's check needs at the first use: the scheme of a constructor, the
+  constructors that a `case` must cover, and the class instance. The instance
+  of a record type is a record. A record is a few names and types, so each
+  module's table of records holds the ones in scope from the start, and the
+  engine finds them there as it finds a declared record.
+- A checked program names the instances that it needs at run time. Lowering
+  checks the three declarations of each as a program of their own, a unit, and
+  adds it to the linked program. A module's checked program keeps its units,
+  so a module that is not checked again makes none of them again. The linker
+  hands lowering the units of the modules it has linked, so a query that was
+  checked before an edit of a body gets the unit of the module as it is now.
+- A unit numbers its nodes from a range above the nodes of its module. The
+  size of the range comes from the constructors and fields of the data type,
+  so a type of any size has a unit.
+- The engine looks a generated constructor or dictionary up through
+  `Walker::find_declaration` in `compiler/knot-workbench/src/traversal/mod.rs`,
+  which reads the unit after the programs of the modules.
+
+Order to build it in:
+
+1. Data families in the language, as a general mechanism. Built.
+2. The family in the Prelude, the instances for built-in types, and their
+   `Constriction` instances. Built.
+3. The generated instance for an ADT or record, and its `Constriction`
+   instance. Built.
+4. The engine splits a `Sensitivity` request at a written-out value. Built.
+5. The unravels of the Prelude's first-order functions take `Sensitivity`
+   requests. Built: see "The Prelude's unravels" below.
+6. The declared conversions of requests, and the engine's use of them at a
+   first-order call. Built: see "Conversions of requests" below.
+7. `exactly` and `anything`, and unravels that read no request with
+   `materialize`. Built: see "Reading and building a request for any type"
+   below.
+8. `materialize` takes the current value, keeps each part of it that the
+   request leaves open, and starts from `default` where there is no current
+   value. Built: see "Materializing a request that leaves a part
+   open" below.
+9. The rest of the port, under "Still to do" below.
+
+Limits of what is built:
+
+- What a program pays, measured with `knot-bench --quick` on 2026-12-26
+  (medians of three interleaved runs) against the build without the family:
+  loading, checking and linking `example-drawing`, whose library modules
+  declare 48 data types and which names no instance, take 6.4 ms and 1.4 ms
+  in both builds. Each instance that a program names adds about 0.08 ms to
+  linking: 1.5 ms with one, 1.7 ms with four, 3.7 ms with the 28 of `Types`.
+  With the family alone, the first edit of a program was 0 to 8% slower
+  than without it and a steady edit 0 to 5% (`small/lash`: 13% and 7%). A
+  build that has the family and generates no instance at all showed the
+  same figures, so they were not the cost of generating instances. A
+  sampling profile gave the cause: each check of a module copied the
+  Prelude's instance table three times and its scheme environment once, and
+  built the Prelude's constructor and kind tables again, so a check cost
+  more when the family made those tables larger. One check of the module of
+  `small/lash` took 148 µs without the family and 167 µs with it. A check
+  now reads the Prelude's tables in place (`InstanceTable::over`,
+  `SchemeEnv::over`) and that check takes 93 µs; a check of a module with
+  one binding went from 36 µs to 5 µs. Against the build without the
+  family, the first edit of a program is now 13% faster to 2% slower and a
+  steady edit 7% faster to 1% slower (`small/lash`: 6% and 1% faster).
+- A module that is checked again makes the instances of all its data types
+  again when a program needs them, also those of the types that did not
+  change.
+- An instance that a request to the engine is the first to need is lowered
+  again for each query that names it, from the unit that the module keeps.
+  `small/request` took 1.7 ms for the first request and 0.9 ms for a later
+  one while the engine replaced the whole expression. The engine now
+  unravels that request through four constructor applications to the
+  definition of `radius`, with 38 queries where the replacement took 9, and
+  `small/request` takes 3.2 ms for the first request and 1.7 ms for a later
+  one (`knot-bench --quick`, medians of three interleaved runs).
+- A generated instance has no `Eq` or `Show` instance, and no `alreadyFits`
+  (§0).
+- `Map`, a tuple of four or more, and every type with a field of one of them
+  have no instance.
+
+### A check of a pinned value only where the edit can change it (to investigate, not built)
+
+An unravel cannot choose a new value for a pinned input. After the
+edit the engine also checks that the value of the input fits the request for
+exactly the old value:
+
+| Value | Records the request | Checks it on the edited source |
+| --- | --- | --- |
+| a pinned argument | `retain_argument_pins` | `validate_obligations` |
+| a source value that a pass decided | `pin_solutions` | `validate_obligations` |
+
+The check is necessary because the engine can compute a pinned value from
+source that is not pinned. With `base = 2`, a pin on `size = base * 2`, and
+`out = size + base`, the request `out = 9` makes the unravel of `+` keep `size`
+at 4 and request 5 for `base`. The edit `base = 5` makes `size` 10, so the
+engine rejects the edit.
+
+The idea is to skip the check where the edit changes nothing that the pinned
+value depends on. This saves the evaluation of the value after the edit. An
+undefined or infinite field of a pinned value would then fail only an edit that
+reaches a dependency of the value. For a value that a pass decided, the engine
+must also stop evaluating the whole value when it makes the pin:
+`pin_solutions` checks that the value fits its own request before the engine
+knows what the rest of the edit changes.
+
+To find out:
+
+- Does the engine have a dependency relation that never misses a dependency?
+  The nearest are `pin_source_dependencies` (`traversal/source_pins.rs`) and
+  `Probes::dependency_globals` (`traversal/probe/dependencies.rs`). The engine
+  must check the value wherever the relation is unsure.
+- How much time does the check take? Measure this before building anything.
+
+The check has these limits, with or without the idea:
+
+- The request `exactly value` compares every field, so a value that changed
+  does not fit, and an unravel that computed with the old value stays right.
+  The one exception is the sign of zero: `0.0` and `-0.0` are equal.
+- The engine compares a value of a type with no `Sensitivity` instance with
+  `==` of the type, where `0.0` and `-0.0` are equal too. A hand-written `Eq`
+  instance that ignores a field lets that field change under the pin. If an
+  unravel computed with the old value of the field, the check of the output
+  rejects a wrong result.
+
+### The Prelude's unravels
+
+`Sensitivity` is the one request vocabulary (unravel-design.md §5). Each
+function of the Prelude has one unravel, and no unravel of the Prelude takes
+or returns a `Maybe` request. The section "Default unravelers" of
+`Prelude.knot` holds them,
+[default-unravelers.md](compiler/knot-workbench/default-unravelers.md) lists
+the request types of each, and
+`compiler/knot-workbench/tests/sensitivity_unravels.rs` and
+`default_unravelers.rs` hold the cases.
+
+| Unravels | Request that each takes | Requests that each returns |
+| --- | --- | --- |
+| `+`, `-`, `*`, `/`, `negate` at `Float`; `<>` at `String`; `not` | `Sensitivity` of the one type | `Sensitivity` of the same type for each input |
+| `+`, `-`, `*`, `negate` at `Int` and `Integer`, which share one unravel each | `Sensitivity a` | `Sensitivity a` for each input |
+| `fromIntegral`, `fromInteger`, `toInteger` | `Sensitivity` of the output type | `Sensitivity` of the input type |
+| `id` | any `s` | `s` |
+| `fst`, `snd`, `const` | any `s` | `s` for the value that the function returns, `Sensitivity b` for the other |
+| `++` and `<>` at `List`, `reverse`, `filter`, `map`, `concatMap`, `zipWith` | `ListConstriction s` for any `s` | `ListConstriction` of `s`, of `MaybeRequest s`, or of the request that the callback's unravel returns |
+| `take`, `drop` | `ListConstriction s` for any `s` | `Sensitivity Int` for the count, and the list request |
+| `🧶cons`, which no function lists | `ListConstriction (Sensitivity a)` | `Sensitivity a` for the head, `ListConstriction (Sensitivity a)` for the tail |
+
+- An unravel for one type matches the constructor of the request and builds
+  its answer with the same constructor: `negate` and `fromInteger` at
+  `Float`, and `not`.
+- An unravel for every type reads and builds through the conversions with
+  `Maybe a` ("Reading and building a request for any type" below).
+  `unravelUnary` and `unravelBinary` do so for every scalar unravel that
+  solves for an input, and `🧶fromIntegral` for every pair of types.
+- `🧶fst`, `🧶snd`, `🧶const`, `🧶take`, `🧶drop` and `🧶cons` return the
+  request that every value fits for an input that they leave alone. The
+  three for a value of any type `b` build it with `anything`, so their
+  signatures state `Sensitive b`. The unravel does not register for a type
+  that has no `Sensitivity` instance, such as a function type, and the message
+  names the `Sensitive` instance. The value fits that request, so the engine visits nothing
+  below it.
+- No unravel reads a request with `materialize`.
+- No unravel of the Prelude takes a `Maybe` request, so at a call of one of
+  these functions the engine converts a `Maybe` request once through
+  `ToSensitivity (Maybe a) a`, which costs two or three queries. The unravel
+  returns `Sensitivity` requests for the inputs. For an unravel of a module
+  that takes `Maybe T`, the engine converts the `Sensitivity T` request that
+  an unravel of the Prelude returns through `FromSensitivity (Maybe T) T`.
+- A program that needs the value that a request names for an input with no
+  pin calls `materialize request (Just current)`, as `DrawingUnravel.knot`
+  does for a new circle.
+
+What stays a `Maybe` in the Prelude:
+
+| Name | Use of `Maybe` | Decision that it waits for |
+| --- | --- | --- |
+| `Feed.pinned`, `elementPin` | the pinned value of an input | granular pins (§0, the P0 candidate) |
+| `instance Constriction (Maybe t) t` | the request type `Maybe t` itself | none: a program sends and takes `Maybe` requests in its own unravels (unravel-design.md §7) |
+
+Limits, which come from one fact: `Sensitivity a` has no constructor while
+`a` is a type variable.
+
+- An unravel builds a request for a value of a type `a` only where `a` has a
+  `Sensitive` instance, which every type with a `Sensitivity` instance has.
+  A signature that is generic in `a` states `Sensitive a`. `reverse` and `drop` serve lists
+  of every element type and ask nothing of some elements, so they answer
+  with `NoRequest` for those and cannot answer with `Sensitivity (List a)`.
+  The engine and the generic `🧶appendList` take the
+  `ListConstriction (MaybeRequest (Sensitivity a))` that they give. An
+  unravel that takes only `Sensitivity (List a)` does not: no instance
+  converts a `ListConstriction` of `MaybeRequest` requests. The engine
+  opens a `JustRequest` before it visits an element
+  (`Walker::run_maybe_request`), so the element's own unravel takes the `Sensitivity a` inside.
+- `🧶fromIntegral` has the contexts `FromSensitivity (Maybe b) b` and
+  `Sensitive a`. `Ratio a` has both instances, so a call of `fromIntegral` that returns a `Ratio Int` takes a request of
+  either type.
+- A signature of a library module dropped a context such as
+  `Constriction (Sensitivity a) a`, whose argument is not a type variable: the
+  definition took the dictionary and a call from another module passed none.
+  `constraint_args` in `compiler/knot-checker/src/sig.rs` now builds such an
+  argument. `🧶cons` has such a context.
+
+What one unravel for each function costs, measured on 2026-12-27 with
+`knot-bench --quick --no-ghc` against the build in which each scalar function
+had a second unravel for `Maybe` requests (five interleaved runs, medians,
+load average between 1.8 and 5.8):
+
+| Rows | Queries of a steady edit | Steady edit |
+| --- | --- | --- |
+| every `drawing/*` and `scale/*` row, `fair/literal` | the same | within the spread of the runs |
+| `fair/map-element` | 242 to 232 | within the spread of the runs |
+| `small/literal-float`, `small/text`, `small/snag-reroute` | 3 more (14 to 17, 14 to 17, 15 to 18) | 0.91 to 1.03 ms, 0.87 to 0.98 ms, 1.37 to 1.62 ms |
+| `small/converging` | 83 to 96 | 3.45 to 3.94 ms |
+| `small/map-element` | 44 to 43 | 2.37 to 2.36 ms |
+| the other `small/*` rows | the same | within the spread of the runs |
+
+- The rows with more queries send a `Maybe` request to a call of `+`, `*` or
+  `<>` at the top of a definition, and the engine converts the request there.
+  `small/converging` has four such calls over its passes.
+- The rows with fewer queries have a callback. The companion of a callback
+  returns `Sensitivity` requests, and the unravel of `+` in the body takes
+  them with no conversion.
+- The drawing rows reach the Prelude's scalar unravels through callbacks
+  only, so no drawing row makes a conversion that it did not make before.
+- The check of the libraries, which a process runs once, takes 10.56 ms where
+  it took 9.94 ms, and a new editor 15.65 ms where it took 14.74 ms. The
+  Prelude's ten instances for `Bool`, `Ordering`, `Maybe a`, `Either e a` and
+  `Ratio a` and the contexts of the generic unravels are in that difference.
+
+### The drawing library and the app
+
+The unravels of `knotty-drawings/DrawingUnravel.knot` take `Sensitivity Node`
+or `Sensitivity Container`, and return `Sensitivity` requests for their inputs.
+The app sends `Sensitivity Types.Container` for an edit of the drawing, and
+`Sensitivity Float` or `Sensitivity Int` for a whip.
+
+| Declared in `knotty-drawings` | Why the generated types do not replace it |
+| --- | --- |
+| `ShapeAdditions`, which wraps a `ListConstriction (Sensitivity Node)` | its `materialize` builds a shape with the default style, and only from finite coordinates and a positive size. `fits` is that of the list request |
+| `anyFill`, `openFill` and the same two for each record type | `anything` is `Any` for a record type, and a record update or a field access of `Any` stops with a run-time error |
+| `FromSensitivity (Maybe T) T` for `Color`, `Paint`, `FillRule`, `LineCap`, `LineJoin`, `TextAnchor`, `DominantBaseline`, `TransformOp`, `PathCommand`, `ViewBox` | the compiler generates no such instance. `merge` and `🧶hsl` read the value that a request names with it, and the engine calls it where an unravel of a drawing takes `Maybe T` |
+
+- `merge` returns `Nothing` for two requests that are not open where one of
+  them fixes only a part of the value. The combination of two `Sensitivity`
+  requests in the note below would accept such a pair.
+- The library registers no unravel for a constructor of `Types.knot`. The engine
+  splits a `Sensitivity Node` at a node that is written with its constructors.
+- An unravel of a drawing that takes `ListConstriction (Maybe T)`, such as one
+  for a function that returns the list of `set_transform`, fails with `no
+  compatible unravel annotation`: the engine converts the request of a value
+  and not the requests inside a `ListConstriction`. Such an unravel takes
+  `ListConstriction (Sensitivity T)`.
+- A drawing that declares its own `FromSensitivity (Maybe T) T` for a type in
+  the table is refused with `DuplicateInstance`.
+- `Node` has no `Eq` instance. A request `Maybe Node` of a program is
+  unsupported, and the message names the instance. The engine's own requests
+  for a node need none ("Requests for exactly one value" above).
+
+Measured with `knot-bench --quick --no-ghc` on 2026-12-28 against the build in
+which the library declared its own request types (medians of five interleaved
+runs, on a machine with a one-minute load average between 1.3 and 3.7):
+
+| Measure | Hand-written request types | `Sensitivity` |
+| --- | --- | --- |
+| `example-drawing`, link | 1.59 ms | 5.07 ms |
+| `makers-fair`, link | 1.43 ms | 4.75 ms |
+| `drawing/literal-float`, a steady edit | 8.01 ms, 78 queries | 7.93 ms, 70 queries |
+| `drawing/colour`, a steady edit | 6.40 ms, 82 queries | 6.08 ms, 74 queries |
+| `fair/map-element`, a steady edit | 14.53 ms, 217 queries | 11.99 ms, 203 queries |
+| `scale/mapped-drag@200`, a steady edit | 5.72 ms, 91 queries | 5.02 ms, 79 queries |
+
+- `Types.knot` has 27 generated units that the library names. The first link of
+  a load checks and lowers them, and a fresh load of a drawing takes about 3.4
+  to 4.5 ms longer. Most of that is type checking, whose result later links
+  reuse: a source edit that reuses the libraries takes about 0.5 ms longer.
+- The mapped rows are faster because `Probes::dependency_globals` walks no
+  library code. With that walk, the build with `Sensitivity` took 16.98 ms for
+  `fair/map-element`.
+
+### Reading and building a request for any type
+
+The class `Sensitive` of the Prelude builds a `Sensitivity` request for a
+value of any type:
+
+```knot
+class Sensitive a where
+  anything :: Sensitivity a
+  exactly :: a -> Sensitivity a
+```
+
+| Name | Type | Returns |
+| --- | --- | --- |
+| `exactly` | `Sensitive a => a -> Sensitivity a` | the request that only this value fits |
+| `anything` | `Sensitive a => Sensitivity a` | the request that every value fits |
+| `sensitivityOf` | `Sensitive a => Maybe a -> Sensitivity a` | `exactly` for a `Just`, `anything` for `Nothing` |
+| `sensitivityWanted` | `FromSensitivity (Maybe a) a => Sensitivity a -> Maybe (Maybe a)` | `fromSensitivity` at the request type `Maybe a` |
+
+Every type with a `Sensitivity` instance has a `Sensitive` instance:
+
+| Type | Who declares the instance | `anything` | `exactly` |
+| --- | --- | --- | --- |
+| `Int`, `Integer`, `Float`, `String`, `()` | `Prelude.knot` | `Sensitivity.Float Nothing` | `Sensitivity.Float (Just v)` |
+| `List a` | `Prelude.knot` | `Sensitivity.List AnyRemainder` | the request `exactly` of each element, then `ExactEnd` |
+| `(a, b)`, `(a, b, c)` | `Prelude.knot` | `Sensitivity.Tuple2.Any` | `Sensitivity.Tuple2.Tuple2 (exactly x) (exactly y)` |
+| a data type `T` of a module `M` or of the Prelude | the compiler | `Sensitivity.M.T.Any` | `Sensitivity.M.T.C (exactly x) (exactly y)` for the value `C x y` |
+
+- The generated instance is the third declaration of the unit of the type
+  (`compiler/knot-canonical/src/derived.rs`), so a program that calls neither
+  method makes no unit for them. The context of the instance holds `Sensitive
+  a` for each type parameter that a field mentions.
+- `RequestScope::sensitive_instance` (`compiler/knot-checker/src/request.rs`)
+  returns the instance to the checker, which reads the instance table first.
+- A module that declares an instance of `Sensitive` gets the error
+  `ReservedInstance` (case 63).
+- `exactly` or `anything` at a data type whose own declaration rules the
+  `Sensitivity` instance out is the error `NoDerivedInstance`, which gives the
+  reason down to the field that no instance can hold. At a function type, a
+  tuple of four elements or more, or `Map.Map` it is `NoInstance` (case 62).
+- A generic signature whose function calls `exactly` or `anything` at `a`
+  states `Sensitive a`. The context `ToSensitivity (Maybe a) a` does not give
+  it (case 83).
+- A number literal under `exactly` takes its default type: `pick_default`
+  (`compiler/knot-checker/src/solve.rs`) counts `Sensitive` as a standard
+  class (case 64). The `Constriction` instance of a tuple has `Sensitive` of
+  each element in its context, so without this rule `fits
+  Sensitivity.Tuple2.Any (1, 2)` would be ambiguous.
+- The laws are `fits (exactly v) v`, `fits (exactly v) w` is `False` for a `w`
+  that differs from `v`, and `fits anything v`. Case 84 checks them for each
+  kind of type.
+
+### The conversions between `Maybe T` and `Sensitivity T`
+
+One instance of the Prelude converts a `Maybe T` request for every type `T`
+with a `Sensitivity` instance:
+
+```knot
+instance Sensitive a => ToSensitivity (Maybe a) a where
+  toSensitivity wanted = Just (sensitivityOf wanted)
+```
+
+The other direction, `FromSensitivity (Maybe T) T`, has one instance for each
+type:
+
+| Type | Who declares the instance | Context |
+| --- | --- | --- |
+| `Int`, `Integer`, `Float`, `String`, `()`, `Bool`, `Ordering` | `Prelude.knot` | none |
+| `List a`, `Maybe a`, `Either e a`, `Ratio a`, `(a, b)`, `(a, b, c)` | `Prelude.knot` | the same class at each parameter |
+| a data type of a module | the module, where it wants the instance | what the module writes |
+
+| Request | `fromSensitivity` |
+| --- | --- |
+| a scalar request `Sensitivity.Float wanted` | `Just wanted` |
+| `Sensitivity.List AnyRemainder` | `Just Nothing` |
+| a list request of exact elements that ends with `ExactEnd` | `Just (Just values)` |
+| any other list request | `Nothing` |
+| `Sensitivity.Tuple2.Any` | `Just Nothing` |
+| a tuple request whose every part converts to `Just (Just x)` | `Just (Just v)`, with `v` the tuple of those values |
+| a tuple request whose every part converts to `Just Nothing` | `Just Nothing`: the request accepts every value, as `Any` does |
+| any other tuple request | `Nothing` |
+
+A module writes the instance of a data type with the constructors of the
+generated `Sensitivity` instance (cases 73 and 74):
+
+```knot
+instance FromSensitivity (Maybe Shape) Shape where
+  fromSensitivity request = case request of
+    Sensitivity.Main.Shape.Any -> Just Nothing
+    Sensitivity.Main.Shape.Circle x r -> case (sensitivityWanted x, sensitivityWanted r) of
+      (Just (Just a), Just (Just b)) -> Just (Just (Circle a b))
+      _ -> Nothing
+```
+
+`laws` in `corpus/sensitivity` cases 73 to 75 checks for a value of each kind
+of type that `fromSensitivity (exactly v) == Just (Just v)` and
+`fromSensitivity anything == Just Nothing`. A request that fixes one part and
+leaves another open converts to `Nothing`, which is a snag at a call.
+
+How the compiler treats the two classes:
+
+- The checker resolves an instance of either class from the instance table,
+  as it resolves an instance of any class with two parameters. A unit of a
+  data type holds no conversion (`compiler/knot-canonical/src/derived.rs`,
+  `compiler/knot-checker/src/request.rs`).
+- `build_instance_table` reports two instances that overlap as
+  `DuplicateInstance`:
+
+  | Instance that a module declares | Result |
+  | --- | --- |
+  | `ToSensitivity (Maybe Shape) Shape`, `ToSensitivity s Shape`, `ToSensitivity (Maybe Int) Int` | overlaps the Prelude's `ToSensitivity (Maybe a) a` (case 78) |
+  | `FromSensitivity (Maybe Int) Int`, `FromSensitivity (Maybe a) a` | overlaps the Prelude's instance for `Int` (case 78) |
+  | `ToSensitivity NodeConstriction Node`, `ToSensitivity (Maybe Dot) Shape` | accepted (case 79) |
+  | `FromSensitivity Radius Shape`, `FromSensitivity (Maybe Shape) Shape` | accepted (cases 50 and 73) |
+- `select_converted` tries the instances in the order of the table: the
+  Prelude's, then those of the imported modules, then the module's own, each
+  in the order of its declarations (case 79, and
+  `a_maybe_conversion_takes_its_turn_in_declaration_order`).
+
+The `Constriction` instance of a tuple takes the `Constriction` and the
+`Sensitive` instance of each element in its context:
+
+```knot
+instance (Constriction (Sensitivity a) a, Constriction (Sensitivity b) b, Sensitive a, Sensitive b)
+    => Constriction (Sensitivity (a, b)) (a, b)
+```
+
+`Sensitivity.Tuple2.Any` holds no request for an element. `materialize` of it
+returns the current value, and where there is none, it calls `materialize
+anything Nothing` for each element, which returns the default of the element's
+type (cases 71 and 77).
+
+Every type that can be an element has both instances, so a use at a known
+type finds them. A signature with a type variable states them:
+
+| The signature reads a request for | It states |
+| --- | --- |
+| `(a, Int)`, or a data type that holds `a` in a tuple, such as `data Segment a = Segment (a, a)` | `Constriction (Sensitivity a) a` and `Sensitive a` |
+| `List a`, `Maybe a`, or a data type that holds `a` in no tuple | `Constriction (Sensitivity a) a` |
+
+The first row also holds for the context of a `Constriction` instance that a
+module declares, and for a function that calls itself at a type with one more
+tuple around `a`.
+
+The generated `Constriction` instance of `Segment a` has `Sensitive a` in its
+context for the same reason (`sensitive_params` in
+`compiler/knot-canonical/src/derived.rs`, cases 76 and 83).
+
+Where the engine writes a request for a part of the type `T`:
+
+| Site | Request that the engine writes |
+| --- | --- |
+| an open request for a part: a sibling of a projected part, a part of a callback's input that the body does not project, the input of a body that answers no request (`Walker::sensitivity_requests`) | the constructor of the open request: `Sensitivity.M.T.Any`, `Sensitivity.Float Nothing`, `Sensitivity.List AnyRemainder`, `Sensitivity.Tuple2.Any` |
+| a list pattern `x : rest` on the input of a callback whose companion returns `Sensitivity a` (`request_setter`, `list_request`) | `Sensitivity.List (Prepend request AnyRemainder)` for `x`, and the open request of the element before the request for `rest` |
+| a request of a type other than `Sensitivity`, such as `Just v`, for the input of a callback or a part of it, in a companion that returns `Sensitivity a` (`requested_input`) | `toSensitivity request` where the two types have a `ToSensitivity` instance, and `exactly` of the value that `materialize` returns for the part otherwise |
+| two requests for one part of a callback's input | `exactly` of a value that fits both |
+| a request of another type than `Sensitivity` or `Maybe` for a projection of a computed value (`as_sensitivity`, from `lift_projection` and `computed_projection`) | `toSensitivity request` where the two types have a `ToSensitivity` instance; otherwise the request for exactly the whole value with the value that `materialize` returns at the part |
+| a pinned input, a decided source value, a `Maybe` request for a projection of a computed value (`exact_request`) | `exactly value`, or `value` for a type with no `Sensitivity` instance |
+| the type of the request that the companion of an inferred callback returns, as for `map`, `concatMap` and `zipWith` (`default_callback_requests`) | `Sensitivity a` |
+| a call whose unravel takes `Sensitivity T`, with a `Maybe T` request (`select_converted`) | `toSensitivity request` |
+| a call whose unravel takes `Maybe T`, with a `Sensitivity T` request (`select_converted`) | `fromSensitivity request`; for a data type with no `FromSensitivity (Maybe T) T` instance the edit is unsupported, and the message names the instance (`CallPlan::unselected`) |
+
+`projection_updates::converts` resolves the instance for a request type that a
+program declares: it checks a probe for the two types and calls the checker's
+`converts_to_sensitivity`
+(`compiler/knot-checker/src/annotation/unravel.rs`), which returns true if
+`ToSensitivity` resolves for the two closed types. The probe declares one
+value of the type of the pair and calls no conversion. It counts as one query
+of the edit, and the query cache holds it after the first edit.
+
+`compiler/knot-workbench/tests/sensitivity_maybe_conversions.rs` holds the
+engine's cases of the conversions, `tests/open_request_parts.rs` the cases of
+a callback, and `tests/sensitivity.rs` the cases of the unit.
+
+What a program pays, measured with `knot-bench --quick --no-ghc` on
+2026-12-28 against the build in which the Prelude and `Types.knot` declared a
+`ToSensitivity (Maybe T) T` instance for each type and no class `Sensitive`
+(medians of five interleaved runs, on a machine with a one-minute load
+average between 1.4 and 11.4):
+
+| Measure | An instance for each type | `Sensitive` |
+| --- | --- | --- |
+| The one check of the libraries in a process | 9.94 ms | 9.27 ms |
+| A new `SourceEditor` | 14.65 ms | 13.74 ms |
+| `example-drawing`, link | 1.61 ms | 1.43 ms |
+| `example-drawing+requests-1`, link | 1.61 ms | 1.56 ms |
+| `example-drawing+requests-4`, link | 1.83 ms | 1.83 ms |
+| `example-drawing+requests-all`, link | 4.42 ms | 4.93 ms |
+
+- `example-drawing+requests-all` names the 28 types of `Types`. Each unit has
+  a third declaration, which adds about 0.02 ms for each type.
+- `fair/map-element` makes 217 queries where it made 227: the engine checks no
+  probe for `ToSensitivity (Maybe part) part`. Every other edit makes the same
+  number of queries.
+- A steady edit of `small/converging`, `small/literal-float`,
+  `small/map-element`, `small/snag-reroute` or `small/text` takes 22 to 179
+  fewer steps: `exactly` builds the request itself, where it called
+  `toSensitivity` of a `Just`. `fair/map-element` and `scale/mapped-drag` take
+  52 more: `toSensitivity` of a `Maybe Float` calls `sensitivityOf`, where it
+  wrapped the request in one constructor.
+- The time of each edit is within the spread of the runs.
+
+The companion of every callback returns `Sensitivity a` and checks a
+candidate before it returns. Measured with `knot-bench --quick --no-ghc` on
+2026-12-27 (load
+average between 2.6 and 5.6) against the build in which the companion of a
+callback over a type with no conversion returned `Maybe a`, and a companion
+that returned `Sensitivity a` ran no check:
+
+| Edit | Queries | Steps | First edit | Steady edit |
+| --- | --- | --- | --- | --- |
+| `small/map-element` | 43 to 44 | 10745 to 11733 | 5.02 ms to 5.79 ms | 2.30 ms to 2.41 ms |
+| `scale/mapped-drag@50` | 96 to 94 | 29389 to 24538 | 14.6 ms to 15.1 ms | 6.01 ms to 6.02 ms |
+| `scale/mapped-drag@800` | 96 to 94 | 29389 to 24538 | 21.2 ms to 21.9 ms | 12.9 ms to 13.0 ms |
+| `fair/map-element` | 256 to 242 | 40337 to 39426 | 54.3 ms to 57.1 ms | 17.0 ms to 17.2 ms |
+
+- `small/map-element` maps over `Float`, whose companion returned
+  `Sensitivity Float` in both builds. The 988 more steps are the checks: the
+  call of `materialize`, the call of the callback for the candidate, and the
+  check of each node.
+- `scale/mapped-drag` and `fair/map-element` map over records of the drawing
+  library. The bodies of their callbacks have no whole value of the input to
+  ask for.
+
+Two faults of the checker stopped signatures with these contexts, and both
+are fixed:
+
+- `resolve` (`compiler/knot-checker/src/interface/instance.rs`) found one
+  given for the types of an obligation and looked for the class there. A
+  signature with `FromSensitivity s a` and `ToSensitivity s a`
+  has two givens for the same types, and a use of the second class found the
+  first and reported `NoInstance`. `resolve` now reads every given for the
+  types.
+- `improve_pending` (`compiler/knot-checker/src/solve.rs`) compared the two
+  types of `Constriction (Sensitivity x) y` by their printed text. An unsolved
+  variable and a variable of the signature both print as `a`, so
+  `fits anything value` in generic code never learned `x` and was ambiguous.
+  It now compares the types with `predicate::same`.
+
+What this costs, measured on 2026-12-27 against the build without it:
+
+- A `Sensitivity` request at `fromIntegral` selects its unravel directly: an
+  edit through `fromIntegral n` makes 15 queries for a request of either
+  vocabulary, where a `Sensitivity` request made 17 with the conversion.
+  Every other scalar function makes the queries it made, and gives the same
+  edit, for both vocabularies at `Int`, `Integer` and `Float`.
+- The Prelude has 48 unravels where it had 51: the eight copies for `Int` and
+  `Integer` are four, and `fromIntegral` has one more. Its source is 48 lines
+  longer, with the four functions above and their comments.
+- `knot-bench --quick --no-ghc`, seven interleaved runs of each build on a
+  machine that ran other work, so the figures are the smallest of the seven;
+  the medians moved by up to 15% between builds in both directions. The one
+  check of the libraries in a process takes 9.0 ms where it took 8.4 ms, and
+  a new `SourceEditor` 13.2 ms where it took 12.9 ms. Loading and checking
+  `example-drawing` take 6.3 ms in both builds, and linking it 1.50 ms where
+  it took 1.46 ms. The query and step counters of every edit are the same in
+  both builds. A steady edit takes 7.8 ms where it took 7.9 ms in
+  `drawing/colour`, 13.4 ms where it took 13.1 ms in `drawing/lash`, 0.86 ms
+  where it took 0.87 ms in `small/text`, 2.15 ms where it took 2.22 ms in
+  `small/lash`, and 1.78 ms in both in `small/request`. The first edit of
+  each is within 2% of the other build, except `small/text`, which is 5%
+  faster.
+
+`Constriction` has two methods. `fits request value` returns `True` if the
+value meets the request. `materialize request current` returns a value that
+fits the request, and takes the current value: `Just` of the value at the
+place that the caller writes to, or `Nothing` where that place has no value.
+
+| `current` | `materialize request current` |
+| --- | --- |
+| `Just value`, and `value` fits | `Just value` |
+| `Just value`, and `value` does not fit | `value` changed only where the request requires a change |
+| `Nothing` | a value built from the request, and from `default` where the instance uses it |
+
+What each instance returns for a current value that does not fit, and for no
+current value:
+
+| Instance | `Just value` that does not fit | `Nothing` |
+| --- | --- | --- |
+| the class default, which an instance that defines `fits` alone takes | `Nothing` | `Nothing` |
+| `Constriction t t` | `Just` of the request | `Just` of the request |
+| `Constriction (Maybe t) t` | `Just` of the value that the request holds | the request: `Nothing` for the request `Nothing` |
+| `Constriction (List t) t` | `Just` of the first alternative, `Nothing` for no alternative | the same |
+| a scalar `Sensitivity` request | `Just` of the value that the request holds | `Just` of that value, or `Just default` for a request that holds none |
+| `Sensitivity.Tuple2.Tuple2`, `Sensitivity.Tuple3.Tuple3`, and a tuple of requests | the tuple of `materialize` of each request with `Just` of the element | the tuple of `materialize` of each request with `Nothing` |
+| `Sensitivity.Tuple2.Any`, `Sensitivity.Tuple3.Any` | every tuple fits | the tuple of `materialize anything Nothing` for each element |
+| `Sensitivity.M.T.C r1 .. rn`, and the value has the constructor `C` | `C` of `materialize` of each field's request with `Just` of the field | does not apply |
+| `Sensitivity.M.T.C r1 .. rn`, and the value has another constructor or there is none | `C` of `materialize` of each field's request with `Just` of the field of `default`, where `M` gives `T` a `Default` instance with no context and `default` has the constructor `C`, and with `Nothing` otherwise | the same |
+| `Sensitivity.M.T.Any` | every value fits | `Just default` where `M` gives `T` a `Default` instance with no context, `Nothing` otherwise |
+| `ListConstriction`, and `Sensitivity.List` that holds one | each element that the list has goes to the request of its place as `Just`, each element past the end of the list is built with `Nothing`, `ExactEnd` drops the rest and `AnyRemainder` keeps it | `[]` for `AnyRemainder` and `ExactEnd`, each element of `Prepend` built with `Nothing` |
+| `MaybeRequest` | `materialize` of the request that `JustRequest` holds | the same; `Nothing` for `NoRequest` |
+| an instance between two records that defines no method (spec §10.7) | the record of `materialize` of each field's request with `Just` of the field | the record of `materialize` of each field's request with `Just` of the field of `default` where the `Constriction` instance resolves a `Default` instance of the value record, and with `Nothing` otherwise |
+
+Each result for a tuple, a constructor, a list or a record is `Nothing` where
+`materialize` returns `Nothing` for a part. A part that the request leaves
+open keeps its current value, also where its type has no `Default` instance.
+
+The class default returns `current` where the current value fits and
+`Nothing` otherwise, so it builds no value and returns none that does not fit.
+An instance whose `materialize` builds a whole value calls
+`fittingOr request current built`, which returns `current` where the current
+value fits and `built` otherwise.
+
+Code that calls `materialize`, checked on 2026-12-27:
+
+| Where | `current` that it passes | Why |
+| --- | --- | --- |
+| the policy of `Walker::candidate_policy` (`compiler/knot-workbench/src/traversal/candidates.rs`) | `Just` of the value that the input feeds. For a new element of a list, `Just default` where `Default` resolves for the element type and `Nothing` where it does not (`Walker::growth_policy`, `traversal/growth.rs`) | every caller writes over an expression of the program, which has a value; a new element of a list has none |
+| a generated companion that returns `Sensitivity a`, before it returns its request (`traversal/body/mod.rs`, `traversal/body/multi.rs`) | `Just` of the callback's input | the companion checks the value that the input takes for the request |
+| a generated companion that returns `Sensitivity a`, where two nodes of the body ask for the same part (`projection_updates::compile_request`) | `Just` of the part for the earlier request, then `Just` of that result for the later request | the part has a value |
+| `🧶concatMap` (`Prelude.knot`) | `Just` of the element | the unravel makes the candidate of an element that the list has |
+| `ListConstriction` (`Prelude.knot`) | `Just` of each element that the list has, `Nothing` for each element past its end | a new element has no current value. The engine uses this instance for a list only where no element type under the list has a `default` that the instance misses |
+| the generated instance of a data type (`compiler/knot-canonical/src/derived.rs`), the instance between two records and the instance of a tuple of requests (`compiler/knot-core/src/generate.rs`), and the `Sensitivity` instance of a tuple (`Prelude.knot`) | `Just` of each part of a current value of the same shape, `Nothing` for each part where there is no current value or it has another constructor. The instance of a data type and the instance between two records pass `Just` of each part of `default` in place of `Nothing` where the type has a `Default` instance and `default` has the constructor of the request | a new value is `default` with the request applied to it |
+
+The callers of `CANDIDATE_POLICY`:
+
+| Caller | The current value |
+| --- | --- |
+| `choose_candidate` (`traversal/candidates.rs`), from `splice_inner` and `materialize_recipe` | the value of the expression that the engine replaces: a literal, a constructor, a call whose unravel returns `Splice`, the empty end `[]` of a list that grows |
+| `lift_projection` (`traversal/projection_updates.rs`), for a request with no `Sensitivity` request to send | the projected part of the computed value |
+| `requested_input` and `projected_input` (`traversal/body/lenses.rs`), for a request that `toSensitivity` does not convert or in a companion that returns `Maybe a` | the part of the callback's input that the body projects, read from the input as the callback got it |
+| `computed_projection` (`traversal/body/lenses.rs`), for a request with no `Sensitivity` request to send | the projected part of the value that the body computes |
+| `returned_input` (`traversal/body/mod.rs`), in a companion that returns `Maybe a` | the callback's input |
+
+A list that grows reaches `choose_candidate` at its end `[]` with the request
+for the new elements. The engine chooses each new element as "The new elements
+of a list", below, says.
+
+No unravel reads the value that a request names with `materialize`:
+`materialize request Nothing` returns the default of a type for the request
+that every value fits. An unravel for one type reads that value with a
+pattern, and `unravelUnary` and `unravelBinary` read it with
+`sensitivityWanted`.
+
+The engine sends a request with an open part on to the expression that
+computes the value, and the constructor unravel at that expression splits the
+request, so each open part stays open. The engine calls `materialize` at the
+sites where it has no expression to send the request to and writes a value
+over a current one.
+
+What the engine does at each site with a request that the current value does
+not fit:
+
+| Site | Request | What the engine does |
+| --- | --- | --- |
+| a projection of a computed value, `(build shared).shape`, in source (`lift_projection`) or in a callback body (`computed_projection`) | a `Sensitivity` request that does not name one whole value, or one of a type other than `Maybe` with a `ToSensitivity` instance, and the type of the computed value has a `Sensitivity` instance | sends the computation the `Sensitivity` request that holds the request at the projected part and the open request of its type at every other part |
+| the same | any other, such as `Just value` | sends the computation the request for exactly its current value with the value that `materialize` returns at the projected part |
+| the input of a callback, or a part of it that the body projects, in a companion that returns `Sensitivity a` (`body::Answer::Request`) | a `Sensitivity` request, or one with a `ToSensitivity` instance for the type of the part, such as `Maybe Float` | the companion puts the converted request into the request for the input at that part (`requested_input`) |
+| the same | any other | the companion puts `exactly` of the value that `materialize` returns for the part into the request for the input at that part |
+
+| the input of a callback whose contract names `Maybe a` (`body::Answer::Value`) | any | the companion returns `Just` of the input with the value that `materialize` returns at that part |
+| an expression that the engine replaces with a value: a literal, a constructor of another variant, a call whose unravel returns `Splice` (`choose_candidate`) | any | writes the value that `materialize` returns |
+| `🧶concatMap` | the request that the callback's companion returns for an element | calls `materialize` for the candidate element, and compares the length of the callback's result for it with the current length |
+
+Each call of `materialize` in this table passes `Just` of the current value,
+or of `default` for a new element of a list (`Walker::candidate_policy`,
+above).
+
+The request that a body returns for its input when its companion returns
+`Sensitivity a`:
+
+| Body | Request for the input |
+| --- | --- |
+| `\x -> x` | the request for the result |
+| `\x -> x.shape` | `Sensitivity.M.Made.Made request open` for `Made { shape, n }`, with `open` the open request of the type of `n` |
+| `\(a, _) -> a` | `Sensitivity.Tuple2.Tuple2 request open` |
+| `\(x : _) -> x` | `Sensitivity.List (Prepend request AnyRemainder)` |
+| `\x -> (x.n, x.shape)` | `Sensitivity.M.Made.Made shapeRequest nRequest` |
+| `\x -> (build x).shape` | the request that the unravel of `build x` returns for `x` when it takes the request for `Made` above |
+
+Which request a generated companion returns for an argument of the type `a`:
+
+| Callback | Companion returns |
+| --- | --- |
+| the contract of a `CallbackBody` or of a rule's `Unraveller` names `Sensitivity a` or `Maybe a` for each argument | what the contract names |
+| the unravel leaves the request type open, as `🧶mapList`, `🧶concatMap`, `🧶zipWith` and `🧶growMap` do, and `a` has a `Sensitivity` instance | `Sensitivity a` (`default_callback_requests`) |
+| the unravel leaves the request type open, and `a` has no `Sensitivity` instance, as a tuple of four has none | none: the unravel does not apply to the call, an edit through the call is unsupported, and the message names the type and the reason that it has no instance |
+
+The engine gives no callback a companion that returns `Maybe a`. A program
+gets one with a contract that names `Maybe a`.
+
+A companion that returns `Sensitivity a` keeps one request for the input, and
+the helper of each node of the body puts the request of the node into it
+(`projection_updates::compile_request`):
+
+| Request so far at the part | Type of the part | The helper |
+| --- | --- | --- |
+| the open request | any | puts the request of the node there |
+| a request of an earlier node | any | calls `materialize` with the earlier request and `Just` of the part, then with the request of the node and `Just` of that result, and puts `exactly` of the second result there; it snags where that value does not fit both requests |
+| the request so far names another constructor than the one that the body matches, or `ExactEnd` where the body matches `x : rest` | any | snags |
+
+`\x -> (x.shape, x.shape)` with the requests `Circle 5 _ _` and `Circle _ _ 6`
+returns `exactly (Circle 5 2 6)` for the part.
+
+Before a companion that returns `Sensitivity a` returns its request, it
+calls `materialize` with the request and `Just` of the input. The result is
+the value that the input takes when the edit changes nothing else, and the
+companion checks it as a companion that returns `Maybe a` checks its
+candidate:
+
+| Check | The companion snags where |
+| --- | --- |
+| `materialize` | it returns `Nothing` |
+| each `if` and `case` of the body | the body takes another branch for the candidate than for the input |
+| each node of the body | the value of the node for the candidate does not fit the request of the node |
+| the callback | its result for the candidate does not fit the request for the result |
+| the pin of the input | the pinned value does not fit the request |
+
+`zipWith (\a b -> a + b) (map (\x -> if x > 0 then x else 100) vs) ws` with
+`vs = [4]`, `ws = [3]` and the request for the sum `-5`: `🧶plusFloat` asks
+the first input for `-8`, the companion of the callback of `map` snags
+because `-8` takes the other branch, the engine pins the first input, and
+`🧶plusFloat` asks `ws` for `-9`.
+
+The candidate is the input with the request applied and nothing else
+changed. In `map (\(a, b) -> if b > 0 then a else 100) [(shared, shared)]`
+the request for `a` changes `shared`, which `b` reads, and the candidate
+keeps the old `b`. The source walker holds the branches against the values
+that the edit ends with: for a call that takes a lambda with an `if` or a
+`case` as a callback, it keeps a guard that the call gives the same branch
+trace before and after the edit (`Walker::retain_callback_branches`), and
+the edit fails its validation where the guard breaks. The engine does not
+then pin the input and ask another one, as it does for a snag.
+
+- The companion of a callback of two or three arguments keeps one request
+  for the tuple of the arguments, `Sensitivity (a, b)`, and returns the
+  request that it holds for each argument, or the open request of the
+  argument where it holds `Any`.
+- A pattern `x : rest` of a list makes the companion return the list request
+  that holds the request at the selected part.
+- A call in a callback body converts its request once through a declared
+  conversion, as a call in source does, and a list expression in a body takes
+  a `Sensitivity (List a)` request. A call with a callback inside a callback
+  body converts no request.
+- `compiler/knot-workbench/tests/open_request_parts.rs` holds the cases.
+
+A call whose unravel takes another request type than the one that reaches
+it, in source or in a callback body:
+
+| The program | The call |
+| --- | --- |
+| declares the conversion between the two types, and the conversion returns `Just` | converts the request and runs the unravel |
+| declares the conversion, and the conversion returns `Nothing` | snags |
+| declares no conversion | the edit is unsupported, and the message names the instance |
+
+`(build shared).shape` with a request for a `Circle` of radius 6 with any
+centre sends `build shared` a `Sensitivity Made` request. An unravel of
+`build` that takes `Sensitivity Made` takes it. An unravel that takes `Maybe
+Made` needs `FromSensitivity (Maybe Made) Made`, and that conversion returns
+`Nothing` for a request with an open part.
+
+The engine calls `materialize` with a current value at these sites:
+
+| Site | A program that reaches it | Why the engine sends no request on |
+| --- | --- | --- |
+| `choose_candidate` (`traversal/candidates.rs`), from `splice_inner` (`traversal/mod.rs`) | `program = opaque shared`, where the unravel of `opaque` returns `Splice`, the value is `Circle 1 2 3` and the request is a `Circle` of radius 6 with any centre | the call is no constructor expression, and the engine writes a value over it: `Circle 1 2 6`. Over the value `Rect 1 2 3` the engine writes `Circle 0 0 6`. |
+| `🧶concatMap` (`Prelude.knot`) | `concatMap (\s -> [s]) shapes` with the same request for an element | the unravel needs the candidate element to compare the lengths |
+| a companion that returns `Sensitivity a`, before it returns | `map (\s -> s) shapes` with the same request for an element | the companion sends the request on, and runs its checks on the candidate |
+| a companion whose contract names `Maybe a` | `invoke (\s -> s) shape` with a contract `Unraveller a b (Maybe a) s` | the contract takes an exact value of the input |
+
+Still to do for these sites:
+
+- A general way to combine two `Sensitivity` requests for one part. The
+  companion combines them through an exact value, which needs the conversion
+  from `Maybe` and closes every open part of the result.
+
+### Materializing a request that leaves a part open
+
+A new value is `default` with the request applied to it. For a type `T` whose
+module gives it a `Default` instance with no context,
+`materialize request Nothing` returns what `materialize request (Just default)`
+returns. `materialize` fills an open part of any other value from the
+`default` of the part's own type, and returns `Nothing` where that type has no
+`Default` instance (unravel-design.md §5, "Materializing a request that leaves
+a part open").
+
+| Request | `materialize request Nothing` |
+| --- | --- |
+| `Sensitivity.Int Nothing`, and the same for `Integer`, `Float`, `String`, `()` | `Just default`: `0`, `0`, `0.0`, `""`, `()` |
+| `Sensitivity.List AnyRemainder` | `Just []` |
+| a list, a tuple | part by part |
+| `Sensitivity.M.T.Any`, and `M` gives `T` a `Default` instance with no context | `Just default` |
+| `Sensitivity.M.T.Any` otherwise | `Nothing` |
+| `Sensitivity.Tuple2.Any`, `Sensitivity.Tuple3.Any` | the tuple of `materialize anything Nothing` for each element |
+| `Sensitivity.M.T.C r1 .. rn`, `M` gives `T` a `Default` instance with no context, and `default` has the constructor `C` | `C` of `materialize` of each field's request with `Just` of the field of `default` |
+| `Sensitivity.M.T.C r1 .. rn` otherwise | `C` of `materialize` of each field's request with `Nothing` |
+
+The result for a constructor is `Nothing` where one field gives `Nothing`. A
+current value of another constructor than `C` gives the same result as no
+current value. The generated code matches on `default` directly and does not
+call `materialize` again for the same request, so it also ends where neither
+the current value nor `default` has the constructor `C`.
+
+- The five scalar instances of `Prelude.knot` call `materializeScalar`, which
+  returns the first of these that exists: the value that the request holds,
+  the current value, `default`.
+- The generator decides `Any` (`class_instance` in
+  `compiler/knot-canonical/src/derived.rs`, from `RequestType::default`). No
+  Knot expression asks whether an instance exists. `defaulted`
+  (`compiler/knot-canonical/src/resolve/decl.rs`) reads the declarations of
+  the module that declares `T`: an `instance Default (T a ..)` with no
+  context and type variables as arguments counts, and so does
+  `deriving (Default)` on a type with no parameters. An instance with a
+  context does not count, and neither does `deriving (Default)` on a type
+  with parameters, whose instance has the context of its fields. An instance
+  that another module declares for `T` does not count: that module does not
+  generate the instance of `T`.
+- Of the data types of the Prelude, `Bool` (`False`) and `Maybe a`
+  (`Nothing`) have such an instance. `Either`, `Ordering` and the others
+  have none.
+- `Requests` compares `default` with the rest of a type, and the unit of a
+  type belongs to the checked program of the module that declares it. An
+  edit that adds or removes the `Default` instance changes that module's
+  source, the module is checked again, and its new program makes the unit
+  again. The unit that matches on `default` has more nodes, and `unit_nodes`
+  (`compiler/knot-checker/src/request.rs`) gives it a larger range.
+- `Constriction (Maybe t) t`, `MaybeRequest` and `ListConstriction` take
+  no `default`: `materialize Nothing Nothing` at `Maybe t` is `Nothing`.
+- `corpus/sensitivity` cases 65 to 68 and 71, and
+  `compiler/knot-workbench/tests/materialize_default.rs` hold the cases: the
+  table above, the law that every materialized value fits its request, a
+  splice, the growth of a list, also by a tuple of open requests, and
+  that an open request reaches no unravel. Case 82 holds the values that
+  start from the `default` of their own type. Case 80 and
+  `compiler/knot-workbench/tests/open_request_parts.rs` hold the cases with a
+  current value, for each kind of instance.
+
+What this costs, measured on 2026-12-27 with `knot-bench --quick --no-ghc`
+against the build without it (seven interleaved runs, the smallest of each,
+as above): the one check of the libraries takes 9.0 ms and a new
+`SourceEditor` 13.1 ms, as before. Loading, checking and linking
+`example-drawing` take 6.3 ms and 1.5 ms in both builds. The query counters
+of every edit are the same; `small/request` takes 3376 steps where it took
+3365. A steady edit is within 3% of the other build in `drawing/colour`
+(7.8 ms), `drawing/lash` (13.0 ms), `small/text` (0.87 ms), `small/lash`
+(2.08 ms) and `small/request` (1.73 ms), and the first edit of each within
+5%.
+
+What changes for an edit:
+
+- A request for another constructor with an open field replaces the
+  expression where it was a snag: with `shape = Circle 1 2 3`, the request
+  for a `Rect` with 1, 2 and any third field gives
+  `shape = (Rect (1.0) (2.0) (0.0))`.
+- A request that is longer than a list adds an element whose request leaves
+  a part open, with the part of the `default` element there ("The new elements
+  of a list", below).
+- A request that the value of an expression already fits ends the unravel at
+  that expression as before, so the request that every value fits changes
+  nothing and reaches no unravel.
+
+### The new elements of a list
+
+Where a request is longer than a list, the engine chooses each new element
+with `Walker::growth_policy` (`compiler/knot-workbench/src/traversal/growth.rs`):
+
+| Element type | New element |
+| --- | --- |
+| `Default` resolves for it | `materialize request (Just default)`, or `materialize request Nothing` where the first gives no value that fits the request |
+| `Default` does not resolve for it | `materialize request Nothing` |
+
+- The engine resolves `Default` at the concrete element type, with the
+  instances of the Prelude, the entry module and every module that the entry
+  module imports, directly or through another module. The checker reads the
+  same instances for the entry module and refuses a program with two for one
+  type, so the engine never chooses between two.
+- The engine finds an instance in another module than the type, an instance
+  with a context (`Default a => Default (Box a)`), and the instance of a tuple.
+  The generated `materialize` finds none of the first two.
+- The request for a new element can have any type: `Sensitivity a`, `Maybe a`,
+  or one that a module declares. `Prepend Nothing ExactEnd` of the type
+  `ListConstriction (Maybe a)` adds `default` to an empty list.
+- The rule holds for a list below the value that the engine chooses where the
+  engine knows the parts of each request above the list:
+
+  | Request above the list | Part |
+  | --- | --- |
+  | `ListConstriction s`, `Sensitivity (List a)` | each element |
+  | `MaybeRequest s` | the value, where it holds a request |
+  | `Sensitivity` of a tuple, a tuple of requests | each element |
+  | `Sensitivity` of a data type | each field, where the current value has the constructor that the request names |
+
+- The rule does not hold in these places. The engine calls `materialize` there,
+  which finds the instances of the generated code only, and reports nothing
+  where another instance would give another value:
+  - a field of another constructor than the current one;
+  - a list under a request type that a module declares, also under a record of
+    requests;
+  - a part beyond the limit on the size of the types (`MAX_WORK`).
+- The engine reads the parts of the types nearest first, up to a total size of
+  200 for one edit. The size of a value type and its request type is the number
+  of type constructors in the two and of the parts. The first types that the
+  edit reaches get at most half of the 200, the next ones half of what is left,
+  and so on. The engine reads two types once for each edit, so every use of them
+  in the edit has the same result.
+
+  | Types, read first in the edit | The engine reads |
+  | --- | --- |
+  | linked record types `data R0 = R0 Float R1` | the first 20 |
+  | lists nested up to 7 deep | every level |
+  | lists nested 14 deep | the first 3 levels |
+
+  The checker takes about 0.03 ms for a unit of this size. An edit with the
+  function took at most 4 ms longer than one with `materialize` alone, for every
+  type measured: lists nested 14 deep, 60 linked record types of 11 fields, and
+  types that contain themselves at a larger type.
+- The engine makes no function for a type that reaches no list, and none in a
+  companion where no node asks for a list with an open element: every request is
+  a `Maybe`, or the value of its node reaches no list (`Compiler::grows`). For
+  other edits the engine does not know whether a list grows before it evaluates
+  the request, and makes the function.
+- The rule holds at each place where the engine calls `materialize` over a
+  current value: a splice, a projected part, and the candidate that a
+  generated companion checks.
+- `🧶growMap` runs the companion of its callback on `default` for a new element
+  and returns the companion's request. The engine applies the request to the
+  same `default`.
+- `🧶growMap` returns the companion's request for an element that the list has as
+  well, with its open parts. An unravel below it that takes only `Maybe Dot`
+  gets no whole value, whether the list grows or not:
+
+  | Program | Result of an edit of `d.x` |
+  | --- | --- |
+  | `growMap (\d -> d.x) (map make ns)`, `growMap (\d -> d.x) [make k]`, where the unravel of `make` takes `Maybe Dot` | a snag where the program declares `FromSensitivity (Maybe Dot) Dot` and the conversion returns `Nothing` for an open part; an unsupported edit that names the missing instance where it declares none |
+  | `growMap (\d -> d.x) (f ds)`, where the unravel of `f` takes `ListConstriction (Maybe Dot)` | an unsupported edit: no unravel of the call takes the request |
+
+  An unravel that takes `Sensitivity Dot` takes these requests.
+- `materialize request (Just default)` evaluates `default` as far as its
+  constructor where a `Sensitivity` request names a constructor, also where the
+  request gives every field. A `default` that is an error or loops then fails
+  the edit with a runtime error. The engine evaluates a field of `default` only
+  where the request leaves a part of that field open. A request `Just value` of
+  the type `Maybe a` evaluates no part of `default`.
+- `compiler/knot-workbench/tests/list_growth.rs` holds the cases.
+
+#### A shorter request for a list inside an element
+
+`growMap` snags where a request leaves out elements of a list inside an existing
+element, such as `Prepend ExactEnd ExactEnd` for `growMap (\l -> l) [[1.0,
+2.0]]`, and so does `map`. The cause is `unravelListCons`, the unravel of `head :
+tail`: it returns `Snag` for `ExactEnd`. `🧶growMap` returned whole values before
+it returned the companion's request, and the engine wrote those over the literal.
+
+`Splice` in place of that `Snag` makes a literal shorten at any depth, and also
+changes edits that the engine solves today by a snag and another input:
+
+| Program | With `Snag` | With `Splice` |
+| --- | --- | --- |
+| `upto xs n = take n xs`, whose companion asks `n` once `xs` is pinned; one element of `upto [1.0 + 1, 2.0, 3.0] n` | `n = (1)` | the literal loses its other elements |
+| `(upto ys n, ys)`, one element of the first and any three of the second | `n = (1)` | fails validation: the second use of `ys` changes |
+| a `@splice` function `two q = [q, q + 1]`, one element of its result | replaces the call | rewrites the body of `two` |
+
+In a random batch of programs with such companions and `@splice` functions,
+134 of 921 solved programs gave another edit and 41 failed.
+
+Two faults stand in the way as well:
+
+- `[]` in place of a literal with no type annotation fails with `Check("edit
+  changes inferred type")`.
+- A cons with its tail in parentheses, `1.0 : (2.0 : [])`, fails with
+  `EditDomainViolation`. `Just [1.0]` of the type `Maybe (List Float)` fails the
+  same way there without the `Splice`.
+
+A `[]` that the engine cannot write would have to be a snag, so that another
+input can solve the request.
+
+### Conversions of requests
+
+The Prelude declares `ToSensitivity s t` and `FromSensitivity s t`
+(unravel-design.md §5, "Conversions"), in the section "Conversions of
+requests" of `Prelude.knot`, with these instances, each in both classes:
+
+| Request type `s` | Value type `t` |
+| --- | --- |
+| `ListConstriction (Sensitivity a)` | `List a` |
+| `(Sensitivity a, Sensitivity b)` | `(a, b)` |
+| `(Sensitivity a, Sensitivity b, Sensitivity c)` | `(a, b, c)` |
+| `Maybe t` | `Int`, `Integer`, `Float`, `String`, `()`, `List a`, `(a, b)`, `(a, b, c)` (the section above) |
+
+A module declares instances for its own request types. `corpus/sensitivity`
+cases 49 to 55, 69 and 70 hold the classes and instances, and
+`compiler/knot-workbench/tests/sensitivity_conversions.rs` holds the engine's
+cases.
+
+A tuple has two request types that hold the same requests. A program writes
+`Sensitivity.Tuple2.Tuple2 x y` of the type `Sensitivity (a, b)`, or the tuple
+`(x, y)` of the type `(Sensitivity a, Sensitivity b)`. The compiler resolves
+`Constriction (sA, sB) (a, b)` for every tuple of request types of the arity
+of the value, element by element
+(`resolve_relation`, `knot-checker/src/interface/instance.rs`), so the tuple
+of requests needed no new `Constriction` instance. The same values fit both
+requests, and `materialize` returns the same value for both.
+
+The `Sensitivity` request for a tuple has a second constructor,
+`Sensitivity.Tuple2.Any` (`Sensitivity.Tuple3.Any` for a triple), as the
+request that the compiler generates for a data type has. A constructor of a
+tuple's request has the tuple's size before its name; a generated name has a
+module, a type and a constructor after `Sensitivity`, so a type of a module
+named `Tuple2` shares no name with it (`corpus/sensitivity` case 72). What
+each function does with `Any` and with the request that holds an open request
+for each element, which accept the same tuples (case 71):
+
+| | `Sensitivity.Tuple2.Any` | `Sensitivity.Tuple2.Tuple2` of two open requests |
+| --- | --- | --- |
+| `fits` | `True` for every pair | `True` for every pair |
+| `materialize` with `Nothing` | The pair of the defaults of the elements, where each has one | The same |
+| `materialize` with `Just` of a current pair | `Just` the current pair | `Just` the current pair |
+| `fromSensitivity` to the tuple of requests | `Nothing`, a snag at the call | `Just` the tuple of the two open requests |
+| `fromSensitivity` to `Maybe (a, b)` | `Just Nothing` | `Just Nothing` |
+| The engine, at any expression | Ends the unravel with no edit: the value fits | Ends the unravel with no edit: the value fits |
+
+`toSensitivity` returns a `Sensitivity.Tuple2.Tuple2` for every tuple of
+requests and never `Any`. The engine writes `Any` as the open request of a
+tuple part that it sends no request to (`Walker::sensitivity_requests`), and
+builds `Tuple2` where a callback body projects an element.
+
+What takes each request:
+
+| Where the request arrives | `Sensitivity (a, b)` | `(Sensitivity a, Sensitivity b)` | another tuple of requests, such as `(Maybe a, Maybe b)` |
+| --- | --- | --- | --- |
+| A tuple literal | The engine sends each element its request. | The engine sends each element its request. | The engine sends each element its request. |
+| A call whose unravel takes `Sensitivity (a, b)` | The unravel takes it. | The engine converts it through `ToSensitivity`. | No unravel takes it, and no instance converts it. |
+| A call whose unravel takes `(Sensitivity a, Sensitivity b)` | The engine converts it through `FromSensitivity`. | The unravel takes it. | No unravel takes it. |
+| A call whose unravel takes `s` for every `s` (`id`, and `fst`, `snd` and `const` for the element that they return) | The unravel takes it. | The unravel takes it. | The unravel takes it. |
+
+The same holds for a triple. The request for a field of the type `(a, b)` in
+a generated `Sensitivity` instance is a `Sensitivity (a, b)`, and the request
+for an element of a `Sensitivity (List (a, b))` likewise. The tuple of
+requests arrives where a program sends it for an output, where an unravel
+returns it, and as the element of a `ListConstriction (Sensitivity a,
+Sensitivity b)`. The Prelude's unravels with a tuple among their types are
+`🧶fst`, `🧶snd` and `🧶const`. `🧶fst` returns `(s, Sensitivity b)` for its pair
+and `🧶snd` returns `(Sensitivity a, s)`: a tuple literal takes each. `zip`, `unzip`, `zip3`,
+`splitAt`, `span`, `break`, `lookup`, `curry` and `uncurry` have no unravel.
+
+- **Selection.** `Walker::call` (`traversal/mod.rs`) first selects an unravel
+  that takes the type of the request (`CallPlan::try_select`). When none does,
+  `CallPlan::convert` (`traversal/call_frame.rs`) asks the checker's
+  `select_converted` (`compiler/knot-checker/src/annotation/unravel.rs`). A
+  request of the type `Sensitivity t` goes through the `FromSensitivity`
+  instances whose second argument matches `t`; any other request goes through
+  the `ToSensitivity` instances whose first argument matches its type. The
+  first instance whose converted type an unravel takes is used, and the
+  unravels are tried in annotation order for each instance. The checker reads
+  the instance table and solves variables of the unravels only: type inference
+  is unchanged and makes no conversion.
+- **Order of the instances.** `InstanceTable::relations_in_order`
+  (`knot-checker/src/interface/instance.rs`) lists the Prelude's instances
+  first, then those of the imported modules, module by module, then the
+  module's own, each in the order of its declarations. The order decides only
+  where a call has unravels for two request types that both convert from the
+  request and none for the request itself. The Prelude's `Maybe T` instance
+  then comes before every instance that a module declares for `T`. The
+  `Maybe T` instance that a module declares for its data type `T` takes its
+  turn among the module's instances, in the order of the declarations.
+- **A call with a callback** converts its request the same way.
+  `Walker::infer_companions` (`traversal/higher_order.rs`) calls the
+  checker's `select_converted_with_companions` when no unravel takes the
+  request with the companions of the callbacks, and `higher_order_call`
+  converts the request and runs the call again with the converted request.
+  `map (\n -> n * 2) xs` with a `Sensitivity (List Int)` request converts it
+  to a `ListConstriction (Sensitivity Int)` and runs `🧶mapList`. The same
+  holds for `concatMap`, `zipWith`, `filter` and `growMap`
+  (`tests/sensitivity_conversions.rs`).
+- **The conversion** is one query: `Walker::convert_request`
+  (`traversal/conversions.rs`) calls `Prelude.fromSensitivity` or
+  `Prelude.toSensitivity` at the result type that the checker chose. The
+  engine makes one conversion at a call, and no chain of them.
+- **Both requests are obligations.** `walk_expansion` records the request, and
+  `convert_request` records the converted request for the same value. The
+  candidate is validated against both, so an instance that widens a request
+  fails validation.
+- **A conversion that answers `Nothing` is a snag** at the call, so a pin, a
+  `@splice` definition or a lash may still answer the request. The constant
+  `conversions::UNANSWERED` holds this choice; `Unanswered::Fail` makes it a
+  failure of the edit.
+- `RequestAdapter` and `SourceEditor::with_request_adapters` are removed. A
+  declared conversion does what they did.
+
+Limits:
+
+- A call with a callback inside a callback body converts no request
+  (`body/higher_order.rs`). A call with no callback inside a callback body
+  converts its request (`body/mod.rs`).
+- A constructor with a rule registered through
+  `SourceEditor::with_constructor_rules` converts no request.
+- An instance is passed over when the matched argument does not fix every
+  type variable of its other argument.
+- No instance converts `ListConstriction (MaybeRequest (Sensitivity a))`,
+  which `reverse`, `drop` and `filter` answer with.
+- No instance converts a tuple with an element that is not a `Sensitivity`
+  request. A module cannot declare one: the compiler refuses a tuple as an
+  argument of an instance head (`corpus/sensitivity` case 70), and the
+  Prelude's instances are the only ones for tuples.
+
+What the conversions cost, measured on 2026-12-27 against the build without
+them:
+
+- A request that an unravel takes directly makes the same queries as before:
+  every counter of `knot-bench --quick --no-ghc` is the same in both builds.
+- A converted call makes three more queries than a call whose unravel takes
+  the request: the conversion, and the checks of the converted request. A
+  steady edit through `lift r`, whose unravel takes `Maybe Float`, takes
+  1.14 ms for a `Maybe Float` request and 1.24 ms for a `Sensitivity Float`
+  request (17 queries where the other makes 14). `xs ++ [a + 1]` takes
+  2.04 ms for a `ListConstriction (Sensitivity Float)` request and 2.24 ms
+  for a `Sensitivity (List Float)` request (37 queries where the other makes
+  34; the wrapper unravel that the conversion replaces made 36).
+- Each edit links its queries 0.03 to 0.07 ms slower (`query_link`), whether
+  or not it converts a request: the Prelude declares two more classes and
+  twelve more instances. Medians of three interleaved runs: a steady edit
+  takes 0.83 ms where it took 0.78 ms in `small/text`, 1.23 ms where it took
+  1.16 ms in `small/list-growth`, 2.05 ms where it took 2.00 ms in
+  `small/lash` and 1.64 ms where it took 1.62 ms in `small/request`.
+  `drawing/colour` (7.5 ms) and `drawing/lash` (12.5 ms) are within 1% of the
+  other build. A build with the two list instances alone showed about half
+  of the rise in `query_link`.
+- Loading and checking `example-drawing` take 6.0 ms where they took 6.1 ms,
+  and linking it 1.4 ms in both builds, the one check of the libraries 8.0 ms where it took 8.1 ms,
+  and a new `SourceEditor` 11.6 ms where it took 11.7 ms.
+
+Still to do:
+
+- `Feed.pinned` is a `Maybe a` ("The Prelude's unravels" above).
+- Granular pins (§0, the P0 candidate).
+- Decide what `reverse` and `drop` do, from the limits above.
 - The name is not settled. unravel-design.md has a TODO to rename it; "tension"
   and "taut" are held in reserve for this in the style guide.
+
+### To consider: `anything` and `exactly` for every request type (not built)
+
+`Sensitive a` gives `anything` and `exactly` for `Sensitivity a` alone. An
+unravel that takes any request type `s`, such as `🧶reverse`, `🧶drop` and
+`🧶filter`, has no request of the type `s` for an element that the request
+does not mention. These three return requests of the type `MaybeRequest s`, which adds
+`NoRequest` to `s`, and the engine unwraps it
+(`compiler/knot-workbench/src/traversal/maybe_requests.rs`). With an
+`anything` for every request type, these three unravels can return requests of
+the type `s` itself. `MaybeRequest` stays: an unravel can use it with a request
+type that has no `anything`.
+
+Two designs to consider. They can be combined.
+
+**Move both methods to `Constriction`:**
+
+```knot
+class Constriction s t where
+  fits :: s -> t -> Bool
+  materialize :: s -> Maybe t -> Maybe t
+  anything :: s
+  exactly :: t -> s
+```
+
+- The type of `anything` does not mention `t`, so a use does not determine the
+  instance. GHC accepts such a method with `AllowAmbiguousTypes`, and a use
+  names the types with `TypeApplications`: `anything @s @t`. Knot has neither.
+  `@` in a Knot expression starts an annotation, as in `(@cleat x)`, so a type
+  argument needs its own syntax or a parsing rule. The body of a generic
+  function also has to name the type variables of its signature, which GHC
+  allows with `ScopedTypeVariables`.
+- Without type arguments, a method can take a value of the type `t` to
+  determine the instance: `open :: t -> s`.
+- Some request types lack one of the two requests:
+
+  | Request type | `anything` | `exactly v` |
+  | --- | --- | --- |
+  | `Sensitivity a` | yes | yes |
+  | `Maybe a` | `Nothing` | `Just v` |
+  | `ListConstriction s` | `AnyRemainder` | where `s` has it |
+  | a plain value | none | `v` |
+  | "at least `n`" | none | none |
+
+  The methods then need a default, or a result in `Maybe`.
+
+**Split `Sensitive` into two classes, `Open` and `Exactly`:**
+
+```knot
+class Open s where
+  anything :: s
+class Exactly s t where
+  exactly :: t -> s
+```
+
+- A request type has an instance of each class that it can support, and a
+  signature states the one that it uses.
+- `Open` has one parameter, so `anything` is not ambiguous.
+- A program's own request type needs an `Open` instance before a list of such
+  requests can pass through `🧶reverse`, `🧶drop` or `🧶filter`.
+- `instance Open (Sensitivity a)` crashed the compiler in a prototype. Find the
+  cause first: the argument of the class is an application of a data family.
+
+A prototype of a class `Open s a` with the method `open :: a -> s` replaced
+`MaybeRequest` in these three unravels. It gave the same edits as `main`
+for 1000 random list programs with four request types, where the program's own
+request type declared an instance. It removed about 75 lines from the engine.
+Three designs without such a method lost or changed edits:
+
+| Design | Result |
+| --- | --- |
+| the three unravels take `Sensitivity` requests only | a conversion turns "at least `n`" into "exactly `n`" |
+| the three unravels return `exactly` of the current value for an element that the request does not mention | the unravel keeps these elements at their values, and the engine changes another source value |
+| `MaybeRequest` becomes a type that the engine does not know | 543 of 895 edits differ and 164 are lost |
+
+### NOTE: a combination of two `Sensitivity` requests that keeps open parts open (not built)
+
+The companion of a callback combines the requests of the nodes of the body
+that are the same part of the input through a value
+(`Compiler::requested_input` and `Compiler::combined` in
+`compiler/knot-workbench/src/traversal/body/lenses.rs`). It collects every
+request for the part in the order of the nodes. When it has the request of
+every node, it starts at the current value of the part and calls
+`materialize request (Just value)` with each request in turn. Where the
+final value fits every collected request, the request for the part is
+`exactly` of that value. The companion snags where a `materialize` returns
+`Nothing` and where the final value does not fit one of the requests. A part
+with the request of one node keeps that request as it is.
+
+`exactly` closes every part of the value, so the request for the part names a
+value for an element that every node left open.
+
+A function that combines two `Sensitivity` requests for one type would
+replace the combination through a value and keep such an element open:
+
+| The two requests | The combined request |
+| --- | --- |
+| `Any` and a request `r` | `r` |
+| the same constructor | that constructor with the requests of each field combined |
+| two different constructors | none: the companion snags |
+| two scalar requests | the request, where both hold the same value or one is open; none where the values differ |
+| two list requests | the list request with the requests of each element combined |
+
+It needs a method of the `Sensitivity` instance of every type, which the
+compiler would generate with the instance. It is not built.
 
 ## 3. Callbacks
 
@@ -629,10 +2069,28 @@ can reach `x`, possibly through `f`'s own rule. Open questions:
   changing the `80`, which is a request on the callback, not on any element
   (`04-01-one-element`). It is not a splice: nothing is replaced per element,
   and the change applies to every element, so the other elements' requests
-  must still fit. Until then literals inside a callback stay fixed.
+  must still fit. Until then literals inside a callback stay fixed. The
+  generated unravel returns requests for the inputs of the callback, so it also
+  needs a way to return an edit of the body.
 - Generated bodies for a partial application need a concrete source body
   today ("generated callback partial application needs a concrete source
   body").
+
+### Requests that converge inside a callback body (not built)
+
+The unravel that the engine generates for a callback walks the body once. It
+does not solve in passes, and a `Snag` or a `Splice` from an unravel in the
+body makes the generated unravel return `Snag`. The same expression can
+therefore succeed in source and fail in a callback:
+
+| Program | Request | Result |
+| --- | --- | --- |
+| `(a + b, a)` with `a = 1` and `b = 2` | `(10, 3)` | `a = 3`, `b = 7` |
+| `map (\(a, b) -> (a + b, a)) [(1, 2)]` | `(10, 3)` for the element | fails; `(3, 7)` fits |
+
+To build: the generated unravel solves requests that converge on one input in
+the same passes as source. A `Splice` in the body stays a `Snag`, because every
+element shares the body and no single place can hold the new value.
 
 ### Function-valued inputs and results
 
@@ -841,9 +2299,10 @@ Conversions between the two types:
 
 `Sensitivity (List T)` becomes `ListConstriction (Sensitivity T)`, so the
 application can ask for moves and deletions. An unravel written for
-`SimpleListConstriction` receives its request through the conversion above,
-declared as a `FromSensitivity` instance. Both conversions narrow or keep the
-request, so they obey the conversion law.
+`SimpleListConstriction` calls the conversion above itself: the engine
+converts a request only through a declared `FromSensitivity` or
+`ToSensitivity` instance (§2, "Conversions of requests"). Both conversions
+narrow or keep the request.
 
 What each place does with an arrangement:
 

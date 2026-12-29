@@ -15,12 +15,18 @@
 //! `parse_decls` directly, as `knot-syntax`'s own corpus harness does, should
 //! run `knot_syntax::validate::validate_module` itself first).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
-use knot_syntax::ast::decl::{Decl, FnDef, InstanceDecl, InterfaceDecl, Module};
+use knot_syntax::ast::decl::{
+    Decl, ExposedItem, Exports, FnDef, ImportNames, InstanceDecl, InterfaceDecl, Module,
+};
+use knot_syntax::ast::ty::Type;
 use knot_syntax::span::{Span, Spanned};
 
-use crate::ast::{CAnnotation, CDecl, CFnDef, CInstanceDecl, CInterfaceDecl, CModule};
+use crate::ast::{
+    CAnnotation, CDataInstance, CDecl, CFnDef, CInstanceDecl, CInterfaceDecl, CModule,
+};
 use crate::env::{Env, ModuleRegistry};
 use crate::error::{CanonError, CanonErrorKind};
 use crate::prelude;
@@ -35,7 +41,11 @@ pub fn resolve_module(
     module: &Module,
     registry: Option<&dyn ModuleRegistry>,
 ) -> (CModule, Vec<CanonError>) {
-    resolve_module_in(module, Env::for_module(&module.imports, registry), registry)
+    let mut env = Env::for_module(&module.imports, registry);
+    env.set_module(&module.name);
+    let (cmodule, mut errors) = resolve_module_in(module, env, registry, Derive::Analyse);
+    check_reserved_qualifiers(module, &mut errors);
+    (cmodule, errors)
 }
 
 /// A library module (`prelude::LIBRARY`). The Prelude's own top-level names
@@ -44,16 +54,96 @@ pub fn resolve_module(
 pub fn resolve_library_module(module: &Module, is_prelude: bool) -> (CModule, Vec<CanonError>) {
     let mut env = Env::for_module(&module.imports, None);
     env.set_own_names_builtin(is_prelude);
-    resolve_module_in(module, env, None)
+    env.set_module(&module.name);
+    // The built-in environment holds the Prelude's requests; of the library
+    // modules, only the Prelude has any.
+    let derive = if is_prelude {
+        Derive::Prelude
+    } else {
+        Derive::Nothing
+    };
+    resolve_module_in(module, env, None, derive)
+}
+
+/// Which data types of a module have an instance of the derived data family
+/// (`crate::derived`).
+enum Derive {
+    /// Each data type of the module that can have one.
+    Analyse,
+    /// The ones the built-in environment holds for the Prelude.
+    Prelude,
+    Nothing,
+}
+
+/// Reports a module name, an imported module or an import alias that the
+/// qualifier of the derived data family reserves.
+fn check_reserved_qualifiers(module: &Module, errors: &mut Vec<CanonError>) {
+    let reserved = |name: &[String], span: Span, errors: &mut Vec<CanonError>| {
+        if crate::derived::is_reserved_module(name) {
+            errors.push(CanonError::new(
+                CanonErrorKind::ReservedQualifier(name.join(".")),
+                span,
+            ));
+        }
+    };
+    // No list names the constructors of an instance of the family: a module
+    // exports them with the type they are requests for, and an import brings
+    // them in with that type.
+    let listed = |items: &[ExposedItem], list: &str, span: Span, errors: &mut Vec<CanonError>| {
+        let names_family = items.iter().any(|item| match item {
+            ExposedItem::TypeWithVariants(name) | ExposedItem::TypeWithItems(name, _) => {
+                name == crate::derived::FAMILY
+            }
+            ExposedItem::Value(_) | ExposedItem::TypeOnly(_) => false,
+        });
+        if names_family {
+            errors.push(CanonError::new(
+                CanonErrorKind::Custom(format!(
+                    "{list} list cannot name the constructors of a {family} instance: a                      module exports them with the type they are requests for, and they are                      in scope under the qualifier `{family}` where that type is imported",
+                    family = crate::derived::FAMILY
+                )),
+                span,
+            ));
+        }
+    };
+    reserved(&module.name, Span::new(0, 0), errors);
+    if let Exports::Some(items) = &module.exports {
+        listed(items, "an export", Span::new(0, 0), errors);
+    }
+    for import in &module.imports {
+        reserved(&import.module, import.span, errors);
+        if let Some(alias) = &import.alias {
+            let alias: Vec<String> = alias.split('.').map(str::to_string).collect();
+            reserved(&alias, import.span, errors);
+        }
+        match &import.names {
+            ImportNames::Only(items) => listed(items, "an import", import.span, errors),
+            ImportNames::Hiding(items) => listed(items, "a `hiding`", import.span, errors),
+            ImportNames::All => {}
+        }
+    }
 }
 
 fn resolve_module_in(
     module: &Module,
     mut env: Env,
     registry: Option<&dyn ModuleRegistry>,
+    derive: Derive,
 ) -> (CModule, Vec<CanonError>) {
     let mut errors = Vec::new();
     collect_top_level(&mut env, &module.decls);
+    check_duplicate_constructors(&module.decls, &mut errors);
+    let requests = match derive {
+        Derive::Analyse => derive_instances(&mut env, &module.decls, |decls, errors| {
+            crate::resolve::alias::expand_module_aliases(decls, &module.imports, registry, errors)
+        }),
+        Derive::Prelude => {
+            let requests = prelude::prelude().requests.clone();
+            env.set_requests(requests.clone());
+            requests
+        }
+        Derive::Nothing => crate::derived::Requests::none(),
+    };
     let mut decls: Vec<Spanned<CDecl>> = module
         .decls
         .iter()
@@ -65,12 +155,16 @@ fn resolve_module_in(
         registry,
         &mut errors,
     );
+    if matches!(derive, Derive::Analyse) {
+        check_reserved_instances(&decls, &mut errors);
+    }
     (
         CModule {
             name: module.name.clone(),
             exports: module.exports.clone(),
             imports: module.imports.clone(),
             decls,
+            requests,
         },
         errors,
     )
@@ -78,16 +172,211 @@ fn resolve_module_in(
 
 /// A bare declaration list with no module header/imports (`parse_decls`'s
 /// world) — qualified references are trusted at face value; see `env.rs`.
-pub fn resolve_decls(decls: &[Spanned<Decl>]) -> (Vec<Spanned<CDecl>>, Vec<CanonError>) {
+/// The module's name is `Main`.
+/// The second result holds the data types of the list that have an instance
+/// of the derived data family.
+pub fn resolve_decls_with_requests(
+    decls: &[Spanned<Decl>],
+) -> (Vec<Spanned<CDecl>>, Arc<crate::derived::Requests>, Vec<CanonError>) {
     let mut env = Env::for_decls();
     let mut errors = Vec::new();
     collect_top_level(&mut env, decls);
+    check_duplicate_constructors(decls, &mut errors);
+    let requests = derive_instances(&mut env, decls, |decls, errors| expand_aliases(decls, errors));
     let mut cdecls: Vec<Spanned<CDecl>> = decls
         .iter()
         .filter_map(|d| resolve_decl(&mut env, d, &mut errors))
         .collect();
     expand_aliases(&mut cdecls, &mut errors);
+    check_reserved_instances(&cdecls, &mut errors);
+    (cdecls, requests, errors)
+}
+
+#[cfg(test)]
+pub fn resolve_decls(decls: &[Spanned<Decl>]) -> (Vec<Spanned<CDecl>>, Vec<CanonError>) {
+    let (cdecls, _, errors) = resolve_decls_with_requests(decls);
     (cdecls, errors)
+}
+
+/// Reports each instance of `decls` that only the compiler declares
+/// (`derived::owns_instance`), whether or not it overlaps a generated one.
+fn check_reserved_instances(decls: &[Spanned<CDecl>], errors: &mut Vec<CanonError>) {
+    for decl in decls {
+        let CDecl::Instance(instance) = &decl.node else { continue };
+        if crate::derived::owns_instance(&instance.interface, &instance.targets) {
+            errors.push(CanonError::new(
+                CanonErrorKind::ReservedInstance(crate::derived::reserved_instance(
+                    &instance.interface,
+                )),
+                decl.span,
+            ));
+        }
+    }
+}
+
+/// Finds the data types that `decls` declares and that have an instance of
+/// the derived data family (`crate::derived`), and gives them to `env`, so
+/// that the bodies of `decls` can name the constructors of their instances.
+///
+/// The field types decide which types have an instance, so this resolves the
+/// `data` and `type` declarations ahead of the rest and expands their aliases
+/// with `expand`. It reports nothing: the pass over every declaration reports
+/// each error of these declarations.
+fn derive_instances(
+    env: &mut Env,
+    decls: &[Spanned<Decl>],
+    expand: impl FnOnce(&mut Vec<Spanned<CDecl>>, &mut Vec<CanonError>),
+) -> Arc<crate::derived::Requests> {
+    use crate::derived::Requests;
+    let mut ignored = Vec::new();
+    let mut types: Vec<Spanned<CDecl>> = decls
+        .iter()
+        .filter(|d| matches!(d.node, Decl::TypeDecl(..) | Decl::TypeAlias(..)))
+        .filter_map(|d| resolve_decl(env, d, &mut ignored))
+        .collect();
+    if !types.iter().any(|d| matches!(d.node, CDecl::TypeDecl(..))) {
+        return Requests::none();
+    }
+    expand(&mut types, &mut ignored);
+    let requests = requests_of(types, &defaulted(decls), env.module(), env.registry());
+    env.set_requests(requests.clone());
+    requests
+}
+
+/// The names of the data types that `decls`, the declarations of one module,
+/// give a `Default` instance with no context: the type of an
+/// `instance Default (T a ..)` whose arguments are type variables, and a
+/// type with no parameters that derives `Default`. An instance with a
+/// context does not count, and neither does one for a type that `decls` does
+/// not declare.
+pub fn defaulted(decls: &[Spanned<Decl>]) -> std::collections::HashSet<String> {
+    let declared = |name: &str| {
+        decls
+            .iter()
+            .any(|d| matches!(&d.node, Decl::TypeDecl(n, ..) if n == name))
+    };
+    decls
+        .iter()
+        .filter_map(|d| match &d.node {
+            Decl::TypeDecl(name, params, _, deriving, _)
+                if params.is_empty() && deriving.iter().any(|c| c == crate::derived::DEFAULT) =>
+            {
+                Some(name.clone())
+            }
+            Decl::Instance(instance)
+                if instance.interface == crate::derived::DEFAULT
+                    && instance.constraints.is_empty() =>
+            {
+                match instance.targets.as_slice() {
+                    [Type::Named(name, args)]
+                        if declared(name) && args.iter().all(|a| matches!(a, Type::Var(_))) =>
+                    {
+                        Some(name.clone())
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// The data types among `types`, resolved declarations of the module `module`
+/// with their aliases expanded, that have an instance of the derived data
+/// family. `defaults` names the ones that the module gives a `Default`
+/// instance with no context (`defaulted`). `registry` says which types of
+/// other modules have one.
+pub fn requests_of(
+    mut types: Vec<Spanned<CDecl>>,
+    defaults: &std::collections::HashSet<String>,
+    module: &[String],
+    registry: Option<&dyn ModuleRegistry>,
+) -> Arc<crate::derived::Requests> {
+    use crate::ast::Ref;
+    use crate::derived::{self, DataType, RequestType, Requests, Scope};
+    types.retain(|d| matches!(d.node, CDecl::TypeDecl(..)));
+    if types.is_empty() {
+        return Requests::none();
+    }
+    let sources: Vec<DataType> = types
+        .iter()
+        .filter_map(|d| match &d.node {
+            CDecl::TypeDecl(name, params, variants, _, fields) => Some(DataType {
+                name,
+                params,
+                variants,
+                fields: fields.as_deref(),
+                span: d.span,
+            }),
+            _ => None,
+        })
+        .collect();
+    let no_instance = |name: String, reason: Option<String>| {
+        let because = reason.map(|r| format!(": {r}")).unwrap_or_default();
+        format!("`{name}` has no {} instance{because}", derived::FAMILY)
+    };
+    let (eligible, underived, sensitive) = {
+        let sensitive = |r: &Ref| match r {
+            Ref::Builtin(name) => prelude::prelude()
+                .requests
+                .get(name)
+                .map(RequestType::sensitive_positions)
+                .unwrap_or_default(),
+            Ref::Imported { module, name } => registry
+                .and_then(|r| r.requests(module))
+                .and_then(|requests| requests.get(name).map(RequestType::sensitive_positions))
+                .unwrap_or_default(),
+            Ref::TopLevel(_) | Ref::Local(_) | Ref::Unresolved(_) => Vec::new(),
+        };
+        let foreign = |r: &Ref| match r {
+            Ref::Builtin(name) => {
+                if prelude::has_derived_instance(name) {
+                    Ok(())
+                } else {
+                    let reason = prelude::prelude().requests.reason(name).map(str::to_string);
+                    Err(no_instance(name.clone(), reason))
+                }
+            }
+            Ref::Imported { module, name } => {
+                // Whether a type has an instance does not depend on what its
+                // module exports: a type reached through an exported alias
+                // has one too. What a module exports decides only which
+                // constructors of the instance another module can name.
+                if registry.is_some_and(|r| r.derived(module, name)) {
+                    Ok(())
+                } else {
+                    let reason = registry.and_then(|r| r.underived(module, name));
+                    Err(no_instance(format!("{}.{name}", module.join(".")), reason))
+                }
+            }
+            Ref::TopLevel(name) | Ref::Local(name) | Ref::Unresolved(name) => {
+                Err(no_instance(name.clone(), None))
+            }
+        };
+        let scope = Scope {
+            own: &|name| Ref::TopLevel(name.to_string()),
+            foreign: &foreign,
+            tuple: &prelude::has_derived_tuple_instance,
+            sensitive: &sensitive,
+        };
+        let (eligible, underived) = derived::analyse(&sources, &scope);
+        let sensitive = derived::sensitive_params(&sources, &eligible, &scope);
+        (eligible, underived, sensitive)
+    };
+    drop(sources);
+    let types = types
+        .into_iter()
+        .zip(eligible.into_iter().zip(sensitive))
+        .filter(|(_, (eligible, _))| *eligible)
+        .map(|(decl, (_, sensitive))| match decl.node {
+            CDecl::TypeDecl(name, params, variants, _, fields) => {
+                let default = defaults.contains(&name);
+                RequestType::new(name, params, variants, fields, decl.span, default, sensitive)
+            }
+            _ => unreachable!("only data declarations are kept"),
+        })
+        .collect();
+    Arc::new(Requests::new(module, false, types, underived))
 }
 
 fn collect_top_level(env: &mut Env, decls: &[Spanned<Decl>]) {
@@ -99,6 +388,20 @@ fn collect_top_level(env: &mut Env, decls: &[Spanned<Decl>]) {
                 env.declare_top_level_type(name);
                 for (ctor_name, arg_types) in variants {
                     env.declare_ctor(ctor_name, arg_types.len(), name, fields.clone());
+                }
+            }
+            Decl::DataFamily(name, _) => env.declare_top_level_type(name),
+            // The constructors of a data instance belong to this module, even
+            // when another module declares the family.
+            Decl::DataInstance(instance) => {
+                let family = instance.family.rsplit('.').next().unwrap_or(&instance.family);
+                for (ctor_name, arg_types) in &instance.variants {
+                    env.declare_ctor(
+                        ctor_name,
+                        arg_types.len(),
+                        family,
+                        instance.fields.clone(),
+                    );
                 }
             }
             // An instance declaration introduces no new top-level name of its
@@ -140,15 +443,7 @@ fn resolve_decl(
             CDecl::TypeAlias(name.clone(), params.clone(), cty)
         }
         Decl::TypeDecl(name, params, variants, deriving, fields) => {
-            let mut seen = HashSet::new();
-            for field in fields.iter().flatten() {
-                if !seen.insert(field) {
-                    errors.push(CanonError::new(
-                        CanonErrorKind::DuplicateField(field.clone()),
-                        span,
-                    ));
-                }
-            }
+            check_duplicate_fields(fields.as_deref(), span, errors);
             let mut used = HashSet::new();
             for (_, arg_types) in variants {
                 for t in arg_types {
@@ -186,6 +481,53 @@ fn resolve_decl(
                 fields.clone(),
             )
         }
+        Decl::DataFamily(name, params) => CDecl::DataFamily(name.clone(), params.clone()),
+        Decl::DataInstance(instance) => {
+            check_duplicate_fields(instance.fields.as_deref(), span, errors);
+            let mut bound = HashSet::new();
+            for arg in &instance.args {
+                ty::collect_type_vars(arg, &mut bound);
+            }
+            let mut used = HashSet::new();
+            for (_, arg_types) in &instance.variants {
+                for t in arg_types {
+                    ty::collect_type_vars(t, &mut used);
+                }
+            }
+            let bound: Vec<String> = bound.into_iter().collect();
+            let decl_name = format!("data instance {}", instance.family);
+            check_unbound_type_vars(&used, &bound, &decl_name, span, errors);
+            let family = match env.resolve_type(&instance.family) {
+                Ok(r) => r,
+                Err(kind) => crate::resolve::unresolved_to_ref(
+                    kind,
+                    &instance.family,
+                    crate::resolve::NameKind::Type,
+                    span,
+                    errors,
+                ),
+            };
+            CDecl::DataInstance(CDataInstance {
+                family,
+                args: instance
+                    .args
+                    .iter()
+                    .map(|t| ty::resolve_type(env, t, span, errors))
+                    .collect(),
+                variants: instance
+                    .variants
+                    .iter()
+                    .map(|(vname, arg_types)| {
+                        let ctys = arg_types
+                            .iter()
+                            .map(|t| ty::resolve_type(env, t, span, errors))
+                            .collect();
+                        (vname.clone(), ctys)
+                    })
+                    .collect(),
+                fields: instance.fields.clone(),
+            })
+        }
         Decl::Instance(inst) => CDecl::Instance(resolve_instance(env, inst, span, errors)),
         Decl::Fixity(_) => return None,
         Decl::Primitive(name, sig) => CDecl::Primitive(
@@ -198,6 +540,74 @@ fn resolve_decl(
         Decl::Interface(i) => CDecl::Interface(resolve_interface(env, i, span, errors)),
     };
     Some(Spanned::new(span, node))
+}
+
+/// Reports each field name a record declaration lists more than once.
+/// Reports each constructor that a module declares more than once, at the
+/// later declaration. A `data` declaration and a data instance share the one
+/// namespace of constructors.
+fn check_duplicate_constructors(decls: &[Spanned<Decl>], errors: &mut Vec<CanonError>) {
+    let mut seen: HashMap<&str, String> = HashMap::new();
+    for decl in decls {
+        let (described, variants) = match &decl.node {
+            Decl::TypeDecl(name, _, variants, _, _) => (format!("data {name}"), variants),
+            Decl::DataInstance(instance) => {
+                let head: Vec<_> = instance.args.iter().map(type_atom_text).collect();
+                let described = format!("data instance {} {}", instance.family, head.join(" "));
+                (described, &instance.variants)
+            }
+            _ => continue,
+        };
+        for (ctor, _) in variants {
+            match seen.get(ctor.as_str()) {
+                Some(first) => errors.push(CanonError::new(
+                    CanonErrorKind::DuplicateConstructor {
+                        name: ctor.clone(),
+                        first: first.clone(),
+                        second: described.clone(),
+                    },
+                    decl.span,
+                )),
+                None => {
+                    seen.insert(ctor, described.clone());
+                }
+            }
+        }
+    }
+}
+
+/// A type as an argument in source text: `Int`, `a`, `(Maybe a)`, `(a, b)`.
+fn type_atom_text(ty: &Type) -> String {
+    fn text(ty: &Type, atom: bool) -> String {
+        let wrap = |s: String| if atom { format!("({s})") } else { s };
+        match ty {
+            Type::Var(v) => v.clone(),
+            Type::Unit => "()".to_string(),
+            Type::Named(n, args) | Type::VarApp(n, args) if args.is_empty() => n.clone(),
+            Type::Named(n, args) | Type::VarApp(n, args) => {
+                let args: Vec<_> = args.iter().map(|a| text(a, true)).collect();
+                wrap(format!("{n} {}", args.join(" ")))
+            }
+            Type::Tuple(ts) => {
+                let ts: Vec<_> = ts.iter().map(|t| text(t, false)).collect();
+                format!("({})", ts.join(", "))
+            }
+            Type::Fn(a, b) => wrap(format!("{} -> {}", text(a, true), text(b, false))),
+        }
+    }
+    text(ty, true)
+}
+
+fn check_duplicate_fields(fields: Option<&[String]>, span: Span, errors: &mut Vec<CanonError>) {
+    let mut seen = HashSet::new();
+    for field in fields.into_iter().flatten() {
+        if !seen.insert(field) {
+            errors.push(CanonError::new(
+                CanonErrorKind::DuplicateField(field.clone()),
+                span,
+            ));
+        }
+    }
 }
 
 fn check_unbound_type_vars(
@@ -299,7 +709,7 @@ fn resolve_instance(
     let constraints = inst
         .constraints
         .iter()
-        .map(|c| ty::resolve_constraint(c, span, errors))
+        .map(|c| ty::resolve_instance_constraint(env, c, span, errors))
         .collect();
     let targets = inst
         .targets

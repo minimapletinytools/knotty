@@ -80,42 +80,13 @@ impl Walker<'_> {
             .map(|p| p.expression.clone())
             .collect()
     }
-    pub(super) fn run_decomposition(
-        &mut self,
-        site: &Site,
-        request: &TypedValue,
-        fields: &Ty,
-        expression: &str,
-    ) -> Result<Option<TypedValue>, EditError> {
-        let current = self.source_value(site)?;
-        // Policy code is closed over module globals. Pass actual lazy values to
-        // one checked specialization instead of rebuilding declarations per call.
-        let function = format!(
-            "\\current request -> (\n{}\n) {} request",
-            indent(expression),
-            records::feed(
-                "current",
-                if self.is_pinned(site, 0) {
-                    "Just current"
-                } else {
-                    "Nothing"
-                },
-            ),
-        );
-        self.probes.declarations.clear();
-        let proposal = self.probes.call_typed(
-            &function,
-            &[current, request.clone()],
-            &Ty::Named("Maybe".into(), vec![fields.clone()]),
-        )?;
-        self.probes.maybe_payload(&proposal, fields)
-    }
 }
 
 impl Walker<'_> {
-    /// Select the rule for a tuple construction: a registered product rule or
-    /// one generated from the tuple's checked shape. Returns the field sites,
-    /// the rule and the type of its input requests.
+    /// Select the rule for a tuple construction: a registered product rule,
+    /// the rule of `select_split_rule`, or, for a tuple of requests, the rule
+    /// that sends each request to the element at its place. Returns the field
+    /// sites, the rule and the type of its input requests.
     pub(super) fn default_product_rule(
         &mut self,
         site: &Site,
@@ -128,11 +99,13 @@ impl Walker<'_> {
         let (CExpr::Tuple(expressions), Ty::Tuple(types)) = (&site.expr.node, value) else {
             return unsupported("product source and checked shape disagree");
         };
-        let children = expressions
+        let mut children = expressions
             .iter()
             .zip(types)
-            .map(|(e, t)| Site {
+            .enumerate()
+            .map(|(i, (e, t))| Site {
                 ty: Some(t.clone()),
+                whole: site.whole.element(i),
                 ..site.child(e)
             })
             .collect::<Vec<_>>();
@@ -142,28 +115,17 @@ impl Walker<'_> {
                 return Ok((children, rule, input));
             }
         }
-        let exact = request == &Ty::Named("Maybe".into(), vec![value.clone()]);
-        if !exact && !matches!(request, Ty::Tuple(parts) if parts.len() == types.len()) {
+        if let Some((rule, input)) = self.select_split_rule(site, None, &mut children, request)? {
+            return Ok((children, rule, input));
+        }
+        if !matches!(request, Ty::Tuple(parts) if parts.len() == types.len()) {
             return unsupported("product request needs a matching shape or an explicit rule");
         }
         let names = (0..children.len())
             .map(|i| format!("field{i}"))
             .collect::<Vec<_>>();
         let pattern = group(&names);
-        let expression = if exact {
-            let requested = names
-                .iter()
-                .map(|name| format!("Just {name}"))
-                .collect::<Vec<_>>();
-            let skipped = vec!["Nothing".into(); children.len()];
-            format!(
-                "\\_ request -> case request of\n  Nothing -> Unravel ({})\n  Just {pattern} -> Unravel ({})",
-                group(&skipped),
-                group(&requested)
-            )
-        } else {
-            format!("\\_ request -> case request of\n  {pattern} -> Unravel {pattern}")
-        };
+        let expression = format!("\\_ request -> case request of\n  {pattern} -> Unravel {pattern}");
         let (expression, input) = self
             .select_field_rule(site, &children, request, &[expression])?
             .ok_or_else(|| {

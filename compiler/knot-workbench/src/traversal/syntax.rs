@@ -12,8 +12,23 @@ pub(super) struct Caller {
     pub request: TypedValue,
     pub ty: Ty,
 }
-/// A rule argument, by where it is written.
-pub(super) type Input = (Vec<String>, u32, u32);
+/// The key of an input of an unravel: the place where the input is written,
+/// and the name that a pattern gives it if it is a part of the value there. In
+/// `case (a, b) of (x, y) -> x + y`, both inputs of `+` are written `(a, b)`,
+/// and their names tell them apart.
+///
+/// The key has no position in the value. In
+/// `go l = case l of { [] -> 0; x : xs -> x + go xs }`, `x` has one key for
+/// all elements of a list literal, so one snag pins them all and the number
+/// of attempts does not grow with the list.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct Input {
+    pub module: Vec<String>,
+    pub start: u32,
+    pub end: u32,
+    /// `None` for an input that is the whole value.
+    pub part: Option<String>,
+}
 #[derive(Clone)]
 pub(super) struct Site {
     /// The innermost bodied call this expression was reached through.
@@ -36,6 +51,9 @@ pub(super) struct Site {
     pub locked: bool,
     /// The entire captured value is fixed, independently of its internal syntax.
     pub fixed: bool,
+    /// Whether the request that the walker sends to this expression names one
+    /// whole value. The code that sends a request to a site sets it.
+    pub whole: Whole,
     pub ty: Option<Ty>,
 }
 impl Site {
@@ -60,6 +78,7 @@ impl Site {
             expr: Arc::new(expr.clone()),
             ty: None,
             fixed: false,
+            whole: self.whole,
             module: self.module.clone(),
             scope: self.scope,
             locked: self.locked,

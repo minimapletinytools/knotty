@@ -4,6 +4,7 @@
 mod creation;
 pub use creation::{CreateCircleRequest, CreateShapeRequest};
 mod graph;
+mod group_move;
 pub use graph::GraphEdit;
 mod geometry;
 mod preview;
@@ -86,34 +87,6 @@ pub fn new_engine() -> Result<SourceEditor, EditError> {
             constructor: knot_core::prelude(":"),
             expression: "Prelude.unravelListCons".into(),
         },
-        ConstructorRule {
-            constructor: knot_core::GlobalName {
-                module: vec!["Types".into()],
-                name: "ShapeNode".into(),
-            },
-            expression: "DrawingUnravel.unravelShapeNode".into(),
-        },
-        ConstructorRule {
-            constructor: knot_core::GlobalName {
-                module: vec!["Types".into()],
-                name: "CircleShape".into(),
-            },
-            expression: "DrawingUnravel.unravelCircleShape".into(),
-        },
-        ConstructorRule {
-            constructor: knot_core::GlobalName {
-                module: vec!["Types".into()],
-                name: "RectShape".into(),
-            },
-            expression: "DrawingUnravel.unravelRectShape".into(),
-        },
-        ConstructorRule {
-            constructor: knot_core::GlobalName {
-                module: vec!["Types".into()],
-                name: "EllipseShape".into(),
-            },
-            expression: "DrawingUnravel.unravelEllipseShape".into(),
-        },
     ]))
 }
 
@@ -122,7 +95,7 @@ pub fn new_engine() -> Result<SourceEditor, EditError> {
 pub(crate) fn lashing(lashers: &[&str]) -> Lashing {
     Lashing {
         lashers: lashers.iter().map(|name| name.to_string()).collect(),
-        cleats: None,
+        ..Lashing::default()
     }
 }
 /// The shape functions a new shape may be written with.

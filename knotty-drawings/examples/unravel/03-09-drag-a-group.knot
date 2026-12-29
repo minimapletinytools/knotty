@@ -1,0 +1,58 @@
+-- story: Drag a window of a building
+-- group: 3. Moving and resizing
+-- status: works
+-- try: Click a window and drag it: its own entry in windows changes. Drag the door sideways and
+--   door changes; drag it up and ground changes, since the door stands on it. Drag the sun: its
+--   numbers are typed into its group, so the group gets an add_transform. Drag it again and the
+--   Translate changes. Double-click a group to select a shape inside it.
+-- check: move 3 20 10
+-- source: Opening { x = (125.0), y = (55.0), width = 40, height = 50 }
+-- check: move 5 10 0
+-- source: door = Opening { x = (140.0), y = 0, width = 40, height = 70 }
+-- check: move 0 -5 5
+-- source: ] |> add_transform (Types.Translate (-5.0) (5.0))
+module Story where
+
+import KnottyDrawings
+import Types
+
+data Opening = Opening { x :: Float, y :: Float, width :: Float, height :: Float } deriving (Eq, Default)
+
+windows :: List Opening
+windows =
+    [ Opening { x = 45, y = 45, width = 40, height = 50 }
+    , Opening { x = 105, y = 45, width = 40, height = 50 }
+    , Opening { x = 165, y = 45, width = 40, height = 50 }
+    ]
+
+door :: Opening
+door = Opening { x = 130, y = 0, width = 40, height = 70 }
+
+ground :: Float
+ground = 190
+
+draw_window :: Opening -> Node
+draw_window w = group
+    [ rect w.x w.y w.width w.height |> set_fill (rgb 70 90 110)
+    , rect (w.x + 3) (w.y + 3) (w.width / 2 - 4.5) (w.height - 6) |> set_fill (rgb 170 210 230)
+    , rect (w.x + w.width / 2 + 1.5) (w.y + 3) (w.width / 2 - 4.5) (w.height - 6) |> set_fill (rgb 170 210 230)
+    , rect (w.x - 4) (w.y + w.height) (w.width + 8) 5 |> set_fill (rgb 230 225 215)
+    ]
+
+draw_door :: Opening -> Node
+draw_door d = group
+    [ rect d.x (ground - d.height) d.width d.height |> set_fill (rgb 120 60 40)
+    , circle (d.x + d.width - 8) (ground - d.height / 2) 2.5 |> set_fill (rgb 240 200 90)
+    ]
+
+sun :: Node
+sun = group
+    [ circle 285 40 24 |> set_fill (rgb 250 225 150)
+    , circle 285 40 16 |> set_fill (rgb 245 190 70)
+    ]
+
+program = svg 320 200
+    ( [sun, rect 30 30 200 160 |> set_fill (rgb 200 120 90)]
+        <> map draw_window windows
+        <> [draw_door door, rect 0 190 320 10 |> set_fill (rgb 120 150 90)]
+    )

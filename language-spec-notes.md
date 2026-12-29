@@ -28,6 +28,7 @@ Knot is a subset of Haskell, tailored specifically to visual node graphs, with a
 
 ### 2.2 From Haskell
 * **Type Declarations**: `data` for ADTs and records, `type` for aliases, `class` and `instance` (§5, §10).
+* **Data Families**: `data family` and `data instance`, GHC's `TypeFamilies` restricted to data families and to a subset of instance heads. The standard library and the compiler declare them; user programs use them (§5.8).
 * **Module & Import System**: `module M (exports) where`, and `import` with `qualified`, `as`, import lists and `hiding` (§14).
 * **`.` and `$` Operators**: Backward composition (`.`), low-precedence application (`$`) and the flipped bind (`=<<`).
 * **Operator Sections**: `(+ 2)` and `(2 +)` (§7.6).
@@ -47,6 +48,7 @@ Knot is a subset of Haskell, tailored specifically to visual node graphs, with a
 * **No `where` clauses**: All local scope bindings must use `let...in`. (`where` still opens the body of a module, class or instance.)
 * **No Guards**: Use `if ... then ... else` inside an arm (§8.2).
 * **No multi-clause function definitions**: Unlike Haskell's `f 0 = ...` / `f n = ...` style, a function name may be bound by only one equation; branch on argument patterns using `case`.
+* **No user-declared data families**: A user module cannot write `data family` or `data instance`; they are reserved for the standard library and the compiler. There are no type synonym families at all (§5.8).
 * **No Map Literals**: Maps are constructed using `Map.fromList`.
 * **Basically anything else that's in Haskell that's not listed in 2.2**
 
@@ -110,7 +112,8 @@ bracket starts an annotation (§15).
 Reserved words: `module`, `import`, `data`, `type`, `let`, `in`,
 `if`, `then`, `else`, `case`, `of`, `do`, `deriving`, `class`, `where`,
 `instance`, `infixl`, `infixr`, `infix`. `qualified`, `as` and `hiding` are
-special only in an import, as in Haskell. `True` and `False` are ordinary constructors.
+special only in an import, as in Haskell. `family` is special only after `data`.
+`True` and `False` are ordinary constructors.
 
 ### 4.3 Layout / Indentation Rule
 
@@ -157,6 +160,10 @@ Matches Haskell's `data` declarations, with optional `deriving` (§10.6):
 data Shape = Circle Float | Rectangle Float Float deriving (Eq, Ord, Show)
 data Maybe a = Just a | Nothing
 ```
+
+Matches Haskell: a module declares each constructor once. A constructor that
+two declarations of one module declare, `data` declarations or data instances
+(§5.8), is an error at the second.
 
 ### 5.4 Records
 
@@ -232,6 +239,251 @@ Text operations live in [String.knot](compiler/knot-canonical/lib/String.knot),
 following `Data.Text` names/behavior with the character substitution above.
 `lines`, `words`, `unlines`, `unwords`, and `show` are in the Prelude.
 A separate raw-byte type is future work.
+
+### 5.8 Data Families
+
+Matches Haskell's data families (GHC's `TypeFamilies`), in the subset below, and
+reserved for the standard library and the compiler. A data family is a type
+constructor with no constructors of its own. Each data instance gives the
+family its constructors at one head:
+
+```knot
+data family Request a
+
+data instance Request Int = Exactly Int | Anything
+data instance Request (Maybe a) = Present (Request a) | Absent
+data instance Request (Tree a)
+  = Anywhere
+  | At (Request (Tree a)) (Request a) (Request (Tree a))
+data instance Request Size = SizeRequest { w :: Request Float, h :: Request Float }
+```
+
+Data families exist so that the compiler can generate one request type for each
+data type: the Prelude's `Sensitivity` family, at the end of this section.
+
+**Who may declare one.** Unlike GHC, a user module cannot declare a data family
+or a data instance: both are an error that says data families are reserved for
+the standard library. The bundled library modules declare them, and so does a
+module that the compiler generates. A generated instance may name a user type in
+its head. A user module uses what those modules declare: it writes `Request T`
+in a signature, builds and matches values with an instance's constructors, and
+declares class instances on `Request T` (§10.2).
+
+**The family.** `data family F a b` takes one or more type variables. Every
+parameter has kind `Type` and `F a b` has kind `Type`, which is what GHC infers
+with no kind signature.
+
+**The head.** A data instance has one argument for each parameter of the
+family. Each argument is a type variable, or one type constructor applied to
+type variables: `Int`, `Maybe a`, `Tree a`, `(a, b)`, `()`. No type variable
+occurs twice in a head. An alias in a head expands first (§5.2). GHC also
+accepts nested heads (`F (Maybe Int)`) and repeated variables (`F a a`); Knot
+rejects both.
+
+**The constructors.** They follow `=` as in a `data` declaration (§5.3), and a
+single constructor may name its fields (§5.4). A field uses only the type
+variables of the head, and may mention the family, at the same head or another.
+The constructors are ordinary constructors: they build and match values, a
+`case` on `Request Int` is exhaustive when it covers the constructors of that
+instance (§8.3), and at run time they are data constructors like any other. No
+type is passed at run time.
+
+**Namespaces.** Matches Haskell: constructors and types are in different
+namespaces, so `data instance Request Int = Int (Maybe Int)` declares a
+constructor `Int`. `Int (Just 6)` builds a `Request Int`, and so does the
+qualified `Requests.Int (Just 6)`. A module, a module below it and a family
+may share one name too: `Request`, `Request.Shapes` and `data family Request a`.
+
+**The type.** `F` is an injective type constructor, as in GHC: `F a` and
+`F Int` unify with `a` as `Int`, and `F Int` and `F Float` are different types.
+`F a` is a type for any `a`, so a record may have a field `pinned :: Request a`.
+A function whose argument is `Request a` for a type variable `a` cannot match a
+constructor of any instance: that is a type mismatch, as it is in GHC.
+
+**Overlap.** Two instances of one family overlap if some type matches both
+heads: `Request Int` twice, `Request (Maybe a)` and `Request (Maybe b)`, or
+`Request a` and anything else. An overlap is an error that names both
+instances, as in GHC: in one module, with an instance of the Prelude, or
+across the modules a module imports. A module that declares neither instance
+reports the overlap at the import that brings in the second one.
+
+**Modules.** Matches Haskell: an instance may be in another module than its
+family and than the type in its head, so orphan instances are allowed. The type
+`Request Int` needs only the family in scope. The constructors of an instance
+are in scope where the instance's module is imported. Export and import lists
+name them under the family's name, as they name the constructors and fields of
+a type (§14.1): `Request(..)`, `Request(Exactly)`, `Request(SizeRequest, w)`.
+Knot has no re-exports, so, unlike GHC, such an item in the export list of a
+module that only declares instances exports those constructors and fields and
+not the family; an importer gets the family from the module that declares it.
+In that module `Request(..)` names the family, which has no constructors of
+its own, as in GHC.
+
+**Class instances.** A class instance on a family application is chosen by the
+family's arguments, so `instance Eq (Request Int)` and
+`instance Eq (Request Float)` are two instances. GHC accepts this form with
+`FlexibleInstances`. For a one-parameter class, the family's arguments are
+those of a data instance head: `Show (Request (Maybe a))`, and neither
+`Show (Request (Maybe Int))` nor `Show (Request (a, a))`. An instance on any
+other type has the same limits (§10.2); GHC accepts both forms. A family
+application may also be the first or second type of a two-parameter instance,
+`instance Constriction (Request Int) Int`, where it follows the pattern rules of
+§10.7 and a variable may repeat. Two instances of one class overlap if some
+types match both, and an overlap is an error. The context of an instance may
+constrain a family application (§10.2), so an instance for `Request (Maybe a)`
+can require `Eq a` or `Eq (Request a)`.
+
+**The `Sensitivity` family.** The Prelude declares `data family Sensitivity a`,
+the default request type of a value of type `a`
+([unravel-design.md](unravel-design.md) §5). Knot has no counterpart of this in
+GHC: the compiler declares the instances, and it resolves a qualifier of its
+own for their names.
+
+- *Built-in types.* The Prelude declares one instance for each of `Int`,
+  `Integer`, `Float`, `String`, `()`, `List a`, `(a, b)` and `(a, b, c)`. Each
+  of the first six has one constructor: `Sensitivity.Int (Maybe Int)`,
+  `Sensitivity.Integer`, `Sensitivity.Float` and `Sensitivity.String` likewise,
+  `Sensitivity.Unit (Maybe ())` and
+  `Sensitivity.List (ListConstriction (Sensitivity a))`. The instance for a
+  tuple has two, as a generated instance has:
+  `Sensitivity.Tuple2.Tuple2 (Sensitivity a) (Sensitivity b)` holds one request
+  for each element, and every pair fits `Sensitivity.Tuple2.Any`;
+  `Sensitivity.Tuple3.Tuple3` and `Sensitivity.Tuple3.Any` likewise.
+- *Data types.* For every `data` declaration `T` of a module `M`, the Prelude
+  included, the compiler generates
+  `data instance Sensitivity (T a b)`. The instance has one constructor for each
+  constructor of `T`, with each field type `t` replaced by `Sensitivity t`, and
+  one more constructor `Any` with no fields. A record keeps its field names. An
+  alias in a field expands first. The generated declarations belong to `M`:
+  they see what `M` sees and are exported as `M` exports the type, and no
+  source text holds them. An implementation may generate the instance of a
+  type when a program first needs it: a program cannot tell.
+- *Types with no instance.* The compiler generates no instance for a type
+  with no constructors, for a type with a constructor named `Any`, or for a
+  type with a field whose type has no instance: a function type, a type
+  variable applied to types (`f a`), a tuple of four or more, an opaque type
+  such as `IO a` or `Map k v`, or a data type that itself has none. Types that
+  refer to one another have instances together or not at all. Whether a type
+  of another module has an instance does not depend on what that module
+  exports: a field may have a type that its module keeps to itself and that an
+  exported alias reaches. `Sensitivity T` is still a type for a `T` with no
+  instance.
+- *The qualifier.* `Sensitivity.Int` names the constructor of a built-in
+  instance, `Sensitivity.Tuple2.C` and `Sensitivity.Tuple3.C` name the
+  constructor `C` of the instance for a tuple of that size, and
+  `Sensitivity.M.T.C` names the constructor `C` of the instance
+  generated for the type `T` that module `M` declares; declarations with no
+  module header are those of `Main` (§14.1). These are the only names the constructors have: without
+  the qualifier, `Int` is not a constructor and `Any` is not in scope, so no
+  generated name shadows or clashes with a name of the program. The compiler
+  resolves the qualifier itself, which a Haskell compiler would do by an import
+  of a module `Sensitivity.M.T`. `M` is the full name of the module, whatever
+  alias an import gives it, and `Sensitivity.M.T.C` is in scope where an import
+  brings in `T` from `M` (qualified or not), in `M` itself, and everywhere for
+  the Prelude's types (`Sensitivity.Prelude.Maybe.Just`). A module that has
+  `T` only through an alias of another module, or only as the type of a value,
+  does not import `T` from `M` and cannot name the constructors. A name under the
+  qualifier of a type with no instance is an error that follows the fields
+  down to the one that no instance can hold.
+- *Reserved names.* No module has the name `Sensitivity` or a name that starts
+  with `Sensitivity.`, and no import has `Sensitivity` as its alias or as the
+  start of it. Both are errors.
+- *Fields.* Knot has no qualified field name. A field of a generated record
+  instance has the name of the field of `T`, and the type of the record says
+  which is meant, as for any two records that share a field name (§5.4):
+  `Sensitivity.M.Point.Point { x = ... }`, `request.x`, `request { x = ... }`
+  and the pattern `Sensitivity.M.Point.Point { x, y }`. A generated record
+  instance has the constructor `Any` as well, which §5.4 does not allow a
+  program to write: a field access or an update on `Any` fails at run time as
+  an incomplete `case` does (GHC behaves the same for a field that a
+  constructor lacks).
+- *Exports and imports.* No export, import or `hiding` list names a
+  constructor of a `Sensitivity` instance: an item `Sensitivity(..)` or
+  `Sensitivity(C)` in one is an error. A module exports `Sensitivity.M.T.C` where it exports the
+  constructor `C` of `T`, and `Sensitivity.M.T.Any` where it exports `T`. An
+  import that brings in `T` brings in what the module exports of its instance,
+  and a field of the instance where it brings in the field of `T`.
+- *Class instances.* Every instance of the family has an instance
+  `Constriction (Sensitivity T) T` and an instance `Sensitive T` (§10.7). The
+  compiler generates both for a generated instance, the Prelude declares both
+  for the built-in types, and an instance of either form in a module is the
+  error `ReservedInstance`. The context of a generated `Sensitive (T a b)`
+  holds `Sensitive a` for each type parameter `a` that a field mentions. The
+  context of the generated `Constriction` instance holds `Constriction
+  (Sensitivity a) a` for each such parameter, and `Sensitive a` for each one
+  that a field holds in a tuple. The compiler generates no conversion of
+  requests: a module declares `FromSensitivity (Maybe T) T` (§10.7) for its
+  type itself where it wants it. For the `Constriction` instance of a built-in type it is that of
+  the wrapped request. For a generated instance, `fits` holds when the request
+  is `Any`, or when it has the constructor of the value and each field request
+  fits its field. `materialize request current` (§10.7) returns, for a
+  generated instance:
+
+  | Request | `current` | Result |
+  | --- | --- | --- |
+  | `Any` | `Just value` | `Just value` |
+  | `Any` | `Nothing` | `Just default` where the module that declares `T` gives `T` a `Default` instance with no context, by an `instance` declaration or by `deriving (Default)` on a type with no parameters; `Nothing` for every other type, also where another module declares the `Default` instance |
+  | a constructor | `Just` of a value built with that constructor | the constructor applied to `materialize` of each field request with `Just` of the field |
+  | a constructor | `Just` of a value built with another constructor, or `Nothing`, where `T` has a `Default` instance of the kind that `Any` uses and `default` is built with the constructor of the request | the constructor applied to `materialize` of each field request with `Just` of the field of `default` |
+  | a constructor | `Just` of a value built with another constructor, or `Nothing`, in every other case | the constructor applied to `materialize` of each field request with `Nothing` |
+
+  `materialize request Nothing` for a type with such a `Default` instance
+  therefore returns the same value as `materialize request (Just default)`:
+
+  ```knot
+  data Dot = Dot { x :: Float, y :: Float, color :: Color }
+  instance Default Dot where
+    default = Dot { x = 0, y = 0, color = red }
+  ```
+
+  The request for a `Dot` with `x` 50, `y` 60 and any colour gives
+  `Dot 50 60 red` where there is no current value, whatever `default` of
+  `Color` is.
+
+  The source editor does not depend on this rule for a new element of a list:
+  it resolves `Default` for the element type with the instances of every
+  module that the program loads, and writes the value of `materialize request
+  (Just default)` where that value fits the request.
+
+  The result for a constructor is `Nothing` if `materialize` returns
+  `Nothing` for a field. A built-in scalar request that holds a value
+  returns `Just` of that value. One that holds none returns the current
+  value, and the default of its type (§10.4) where there is no current
+  value. `materialize request Nothing` therefore returns the same value for
+  the request for exactly the default and for the request that every value
+  fits, and code that needs the value a request names reads it with
+  `fromSensitivity`. The instance of a type with parameters has the context
+  `Constriction (Sensitivity a) a` for each parameter `a` that a field
+  mentions, and no constraint of another class.
+  A generated instance derives no other class: `Sensitivity T` has no
+  `Eq` or `Show` instance unless a module declares one. A module cannot
+  declare a `Constriction` instance whose first type is a `Sensitivity`
+  application, and the checker learns the type of the value from the type
+  of the request (§10.7, "Requests of the `Sensitivity` family").
+  The generated `fits` matches the request and then the value with `case`, so
+  it evaluates the value as far as its constructor, as any `case` on the type
+  does (§8), also for a type with one constructor and no fields:
+  `fits Sensitivity.M.U.U undefined` fails as `case undefined of U -> True`
+  does, and `fits Sensitivity.M.U.Any undefined` is `True`.
+- *Patterns.* A record pattern on a request covers the record constructor and
+  not `Any`: a `case` on `Sensitivity Point` is exhaustive with an arm for
+  `Sensitivity.M.Point.Point { x }` and an arm for `Sensitivity.M.Point.Any`
+  (§8.3).
+
+**Not part of the subset.** Each of these is an error where it is written:
+
+- `newtype instance`.
+- A `deriving` clause on a data instance. Write the class instance.
+- An associated family in a class, and an associated instance in an instance.
+- Type synonym families: `type family`, `type instance`, closed families.
+- Kind signatures, on the family or on an instance.
+- GADT-style instances (`data instance F Int where ...`).
+- A data instance with no constructors.
+
+Of the bundled library modules, only the Prelude can hold a data instance; the
+others can declare a family. This limits the compiler's own library and no
+program: a build of the compiler whose library breaks it stops when it starts,
+with a message that names the module and the instance.
 
 ## 6. Type Inference & Checking
 
@@ -381,8 +633,40 @@ distinct type variables:
 specialized/nested/repeated arguments, bare variables, function heads, or context
 variables absent from the head.
 
+Each argument of a constraint in an instance context is a type variable, or a
+type constructor or data family applied to such arguments. A tuple or `()` is
+an argument only directly under a data family, as in a data instance head
+(`Eq (Request (a, b))`), and `Show (a, b) => ...` is an error:
+`Eq a => ...`, `Show (Maybe a) => Show (Box a b)`,
+`Constriction (Sensitivity a) a => Constriction (Sensitivity (Tree a)) (Tree a)`.
+This is what GHC accepts with `FlexibleContexts`, which GHC2021 includes. Each
+constraint obeys the first two Paterson conditions of GHC: no type variable
+occurs more often in the constraint than in the head, and the constraint has
+fewer constructors and variables, counting repetitions, than the head. Knot
+has no `UndecidableInstances` to lift them.
+
+The context of a signature takes the same constraints, as in GHC with
+`FlexibleContexts`: `accepts :: Constriction (Sensitivity a) a => Sensitivity a
+-> List a -> List Bool`, `shown :: Show (Maybe a) => a -> String`. An argument
+there is any type, a tuple included, and the Paterson conditions do not apply,
+since a signature context is given and not searched for. The kind of each
+argument is checked. A constraint whose variables the type does not mention is
+ambiguous, and one that no instance can meet is an error where the function is
+used, as in GHC. The caller passes the dictionary of the whole constraint. A
+class declaration is the one context that still names type variables only:
+`class Show (Maybe a) => C a` is an error, where GHC accepts it. Only the
+Prelude declares classes, and no method signature of the Prelude has a
+compound constraint.
+Unverified against GHC: the GHC User's Guide gives a third condition, that the
+constraint mentions no type function, and does not say whether a data family
+application counts as one; Knot accepts it, since a data family application
+cannot expand.
+
 No custom tuple/unit instances. Use a nominal type for custom behavior; a
 record (§5.4) is one.
+
+The head of an instance on a data family application names the family's
+arguments instead: `Eq (Request Int)`, `Show (Request (Maybe a))` (§5.8).
 
 For those classes, at most one instance per `(class, nominal constructor)`
 across the reachable module graph, including builtins. Orphans are allowed; overlaps are errors.
@@ -437,16 +721,41 @@ apply: deriving `Ord` still needs `Eq`.
 ### 10.7 Two-Parameter Relations
 
 Matches Haskell's multi-parameter classes, without functional dependencies or
-instance-directed type inference. The closed Prelude includes:
+instance-directed type inference, with the one exception at the end of this
+section. The closed Prelude includes:
 
 ```knot
 class Constriction s t where
   fits :: s -> t -> Bool
+  materialize :: s -> Maybe t -> Maybe t
 ```
+
+`fits request value` returns `True` if `value` meets `request`.
+`materialize request current` returns a value that fits `request`, or
+`Nothing` where the instance builds none. A caller passes `Just` of the value
+at the place that it writes to, and `Nothing` where that place has no value:
+a new element of a list, or a field of a constructor that the current value
+was not built with.
+
+| `current` | Result |
+| --- | --- |
+| `Just value`, and `value` fits | `Just value` |
+| `Just value`, and `value` does not fit | `value` changed only where the request requires a change |
+| `Nothing` | a value built from the request, and from `default` where the instance uses it |
+
+`materialize` has a default, which builds no value: it returns `current`
+where the current value fits and `Nothing` otherwise. An instance that
+defines `fits` alone therefore checks values and changes none. An instance
+whose `materialize` builds a whole value from the request calls
+`fittingOr request current built`, which returns `current` where the current
+value fits and `built` otherwise.
 
 Builtins: `Eq t => Constriction t t` (exact), `Constriction (Maybe t) t`
 (optional exact), and `Constriction (List t) t` (alternatives); the latter two also
-require `Eq t`. Authors can add relations such as
+require `Eq t`. Exact requests compare with `==`, so the value that
+`materialize (Just nan) Nothing` gives does not fit the request it came from, since
+`nan == nan` is `False`; `Sensitivity.Float (Just nan)` wraps that request and
+behaves the same. Authors can add relations such as
 `Constriction s t => Constriction (ListConstriction s) (List t)`.
 
 The compiler also supplies fieldwise `Constriction` for equal-arity tuples,
@@ -464,19 +773,246 @@ instance Constriction PointRequest Point
 ```
 
 Fields validate in the value type's declaration order, short-circuiting. A field
-missing from either side is an error; omitted fields are not wildcards.
+missing from either side is an error; omitted fields are not wildcards. The
+compiler writes the `materialize` of such an instance as well, unless the
+instance defines one. The generated `materialize` returns the record of
+`materialize` of each field's request, and `Nothing` where `materialize`
+returns `Nothing` for a field. The current value that it passes for a field
+is:
+
+| Current record | `Default` instance of the value record | Current value of the field |
+| --- | --- | --- |
+| `Just record` | any | `Just` of the field of `record` |
+| `Nothing` | the module of the `Constriction` instance sees one, and the context of the `Constriction` instance is enough for it | `Just` of the field of `default` |
+| `Nothing` | none | `Nothing` |
+
+The compiler adds no constraint to the instance for `Default`. The compiler
+writes the same `materialize` for a tuple of requests, with `Nothing` for each
+element where there is no current tuple. `default` of a tuple is the tuple of
+the `default` of each element, so a tuple needs no `Default` instance there.
 
 Instance patterns may use variables and nominal applications in both positions.
 The complete pair selects the instance; any potentially overlapping pair is
 rejected, including across imports. Contexts must decrease in size and cannot
-introduce variables or repeat them more often than the head. Custom structural
+introduce variables or repeat them more often than the head; an argument of a
+context constraint may be a type constructor applied to the head's variables
+(§10.2). Custom structural
 and higher-kinded relation patterns remain unsupported.
 
-Signature contexts use bare variables (`Constriction s t => ...`). Both types must
+Signature contexts name variables or types (`Constriction s t => ...`,
+`Constriction (Sensitivity a) a => ...`, §10.2). Both types must
 be determined by the signature or use; neither determines the other. An unresolved
 relation prevents numeric defaulting of its variables. Generalized inferred
 relations may retain compound arguments. See the executable
 [list-constraint example](corpus/semantic/valid/interfaces/list-constraint.knot).
+
+The Prelude has two more two-parameter classes, for the conversions of
+requests ([unravel-design.md](unravel-design.md) §5):
+
+```knot
+class ToSensitivity s t where
+  toSensitivity :: s -> Maybe (Sensitivity t)
+class FromSensitivity s t where
+  fromSensitivity :: Sensitivity t -> Maybe s
+```
+
+`s` is a request type for values of the type `t`. The Prelude declares
+`FromSensitivity (ListConstriction (Sensitivity a)) (List a)`,
+`FromSensitivity (Sensitivity a, Sensitivity b) (a, b)` and
+`FromSensitivity (Sensitivity a, Sensitivity b, Sensitivity c) (a, b, c)`,
+with the `ToSensitivity` instance of each pair of types.
+
+The class `Sensitive` builds the two requests of a type that name no
+constructor of the request:
+
+```knot
+class Sensitive a where
+  anything :: Sensitivity a        -- every value fits
+  exactly :: a -> Sensitivity a    -- only this value fits
+```
+
+A type has a `Sensitive` instance exactly where it has a `Sensitivity`
+instance (§5.8):
+
+| Type | Declared by | `anything` | `exactly` |
+| --- | --- | --- | --- |
+| `Int`, `Integer`, `Float`, `String`, `()` | the Prelude | `Sensitivity.Float Nothing` | `Sensitivity.Float (Just v)` |
+| `List a` | the Prelude | `Sensitivity.List AnyRemainder` | `Sensitivity.List` of the request `exactly` of each element and `ExactEnd` |
+| `(a, b)`, `(a, b, c)` | the Prelude | `Sensitivity.Tuple2.Any` | `Sensitivity.Tuple2.Tuple2 (exactly x) (exactly y)` |
+| a data type `T` of a module `M` | the compiler | `Sensitivity.M.T.Any` | `Sensitivity.M.T.C (exactly x) (exactly y)` for `C x y` |
+
+A module that declares an instance of `Sensitive` gets the error
+`ReservedInstance`. A use at a type with no `Sensitivity` instance is one of
+two errors:
+
+| Type | Error |
+| --- | --- |
+| a data type whose own declaration rules the instance out, such as one with a function in a field | `NoDerivedInstance`, with the reason |
+| any other: a function type, a tuple of four elements or more, `Map.Map` | `NoInstance` |
+
+The type of
+the request gives `a`, as it does for a constructor of the family. `Sensitive`
+does not prevent the numeric default of a type variable: `fits (exactly 3) 3`
+is a request for an `Int`.
+
+The request type `Maybe T` converts to and from `Sensitivity T`. `Nothing` is
+the request that every value fits, and `Just v` the request for exactly `v`.
+One instance of the Prelude converts to `Sensitivity T` for every `T` with a
+`Sensitivity` instance:
+
+```knot
+instance Sensitive a => ToSensitivity (Maybe a) a where
+  toSensitivity wanted = Just (sensitivityOf wanted)
+
+sensitivityOf :: Sensitive a => Maybe a -> Sensitivity a
+```
+
+`sensitivityOf (Just v)` is `exactly v` and `sensitivityOf Nothing` is
+`anything`.
+
+The instance `FromSensitivity (Maybe T) T` converts back. The Prelude declares
+it for the built-in types and for its data types `Bool`, `Ordering`, `Maybe
+a`, `Either e a` and `Ratio a`, with the same class at `(Maybe a) a` in the
+context for each type parameter. The compiler generates none, and a module
+declares the instance for a data type as it declares any instance:
+
+```knot
+data Shape = Circle Float Float | Dot
+
+instance FromSensitivity (Maybe Shape) Shape where
+  fromSensitivity request = case request of
+    Sensitivity.Main.Shape.Any -> Just Nothing
+    Sensitivity.Main.Shape.Dot -> Just (Just Dot)
+    Sensitivity.Main.Shape.Circle x r -> case (sensitivityWanted x, sensitivityWanted r) of
+      (Just (Just a), Just (Just b)) -> Just (Just (Circle a b))
+      _ -> Nothing
+```
+
+`sensitivityWanted :: FromSensitivity (Maybe a) a => Sensitivity a -> Maybe (Maybe a)`
+is `fromSensitivity` at the request type `Maybe a`.
+
+The instances of the Prelude return the following, and an instance that a
+module declares for a data type follows the same table:
+
+| Request | `fromSensitivity` returns |
+| --- | --- |
+| a request that every value fits: `Any`, `AnyRemainder`, a scalar request with no value, or a tuple request whose every element converts to `Just Nothing` | `Just Nothing` |
+| a request whose every part converts to `Just (Just x)` | `Just (Just v)` |
+| any other request | `Nothing` |
+
+The checker treats an instance of `ToSensitivity` or `FromSensitivity` as
+an instance of any class with two parameters, and two instances that overlap
+are the error `DuplicateInstance` at the second:
+
+```knot
+instance FromSensitivity (Maybe Shape) Shape where ... -- accepted
+instance FromSensitivity Radius Shape where ...        -- accepted
+instance ToSensitivity NodeConstriction Node where ... -- accepted
+instance ToSensitivity (Maybe Dot) Shape where ...     -- accepted
+instance ToSensitivity (List Mine) (List T) where ...  -- accepted
+instance ToSensitivity (Maybe Shape) Shape where ...   -- error: overlaps the Prelude's ToSensitivity (Maybe a) a
+instance ToSensitivity s Shape where ...               -- error: the same
+instance FromSensitivity (Maybe Int) Int where ...     -- error: the Prelude declares it
+```
+
+The `Constriction` instance of `Sensitivity (a, b)` has the `Constriction`
+and the `Sensitive` instance of each element in its context, and the same for
+a triple. `materialize` of a tuple request returns:
+
+| Request | `current` | Result |
+| --- | --- | --- |
+| `Sensitivity.Tuple2.Any` | `Just pair` | `Just pair` |
+| `Sensitivity.Tuple2.Any` | `Nothing` | the pair of `materialize anything Nothing` for each element |
+| `Sensitivity.Tuple2.Tuple2 x y` | `Just (a, b)` | the pair of `materialize x (Just a)` and `materialize y (Just b)` |
+| `Sensitivity.Tuple2.Tuple2 x y` | `Nothing` | the pair of `materialize x Nothing` and `materialize y Nothing` |
+
+The result for `Tuple2` is `Nothing` where `materialize` returns `Nothing`
+for an element, and the same holds for `Any` with no current value. A
+signature that reads a request for a tuple of a type variable `a`, or for a
+data type that holds `a` in a tuple, states `Constriction (Sensitivity a) a`
+and `Sensitive a`. The same holds for the context of a `Constriction` instance
+that a module declares and for a function that calls itself at such a tuple
+type. A signature whose function calls `exactly` or `anything` at `a` states
+`Sensitive a`; the context `ToSensitivity (Maybe a) a` does not give it.
+
+A tuple of `Sensitivity` requests, written `(x, y)`, is a request for a tuple
+through the fieldwise `Constriction` that the compiler supplies for tuples, and the same values fit it
+and the `Sensitivity.Tuple2.Tuple2 x y` that it converts to. `fromSensitivity`
+at the tuple of requests returns `Nothing` for `Sensitivity.Tuple2.Any`.
+A module declares the instances of its own request types; the rule against a
+tuple in an instance head holds for these classes, so the Prelude's instances
+are the only ones for tuples. Instance resolution takes both types, as
+it does for every relation: the type of a `Sensitivity t` request does not fix
+the `s` of `fromSensitivity`, and a use that fixes no result type is ambiguous.
+The first argument of an instance may be a `Sensitivity` type; the limitation
+below is for `Constriction` alone. The checker makes no conversion. The
+unravel engine converts the request of a call through these instances (§16.1).
+
+A signature may state two contexts that relate the same types through
+different classes, such as `FromSensitivity s a` and `ToSensitivity s a`.
+
+**Requests of the `Sensitivity` family.** This is the single case of
+instance-directed inference in Knot, and a deliberate difference from GHC.
+
+- *The limitation.* A program cannot declare an instance of `Constriction`
+  whose first argument is an application of `Sensitivity` (§5.8), whether or
+  not it overlaps another instance:
+
+  ```knot
+  instance Constriction (Sensitivity Int) String where ...   -- error
+  instance Constriction (Sensitivity a) Shape where ...      -- error
+  ```
+
+  The error is at the instance: `the compiler declares every
+  `Constriction (Sensitivity ...)` instance, one for each Sensitivity
+  instance, so a module cannot declare one`. The compiler and the Prelude
+  declare exactly one such instance for each type that has a `Sensitivity`
+  instance, `Constriction (Sensitivity T) T`. GHC would accept both instances
+  above. Instances of other classes on a `Sensitivity` application
+  (`instance Show (Sensitivity Shape)`) are not restricted.
+- *What it buys.* From a constraint `Constriction (Sensitivity x) y` whose
+  `y` does not mention `Sensitivity`, the checker concludes that `x` and `y`
+  are the same type. That conclusion is correct only because no other
+  instance can match: the one instance left with a first type that fits is
+  `Eq t => Constriction t t` at `t = Sensitivity x`, and its `y` is
+  `Sensitivity x`. With it, the
+  request gives the type of the value: in `fits (Sensitivity.Int Nothing) 6`
+  the literal `6` is an `Int`; `fits Sensitivity.Prelude.Maybe.Any one` with
+  `one :: Maybe Int` needs no annotation on the request; and
+  `show (materialize r Nothing)` with `r :: Sensitivity Float` shows a `Maybe Float`.
+  A request for another type is a type mismatch:
+  `fits (Sensitivity.Int Nothing) "x"` reports `Int` against `String`. A
+  functional dependency `s -> t` on the class would say more than is true: a
+  `Maybe Int` request is a request for an `Int` and also the exact request
+  for a `Maybe Int`.
+- *Only in this direction.* Nothing follows from the second type:
+  `Constriction s Int` has several instances.
+- *A request as the value.* Where `y` mentions `Sensitivity`, the checker
+  concludes nothing and instance resolution decides: with
+  `instance Eq (Sensitivity Int)` in scope, `fits r r` for
+  `r :: Sensitivity Int` uses `Constriction t t`. Where `y` is a variable of
+  an enclosing scope, the constraint waits until that scope has given `y` its
+  type. Where the binding itself leaves `y` open, `y` is `x`:
+  `accepts value = fits (Sensitivity.Int Nothing) value` is `Int -> Bool` and
+  not also a function on `Sensitivity Int`. A signature
+  `accepts :: Sensitivity Int -> Bool` gives the other reading.
+- *After reduction.* The conclusion also applies to a constraint that an
+  instance context leaves: `fits (Prepend (Sensitivity.Int Nothing) ExactEnd)
+  [6]` and `fits (JustRequest (Sensitivity.Float Nothing)) 6`.
+- *Contexts.* A context `Constriction (Sensitivity x) y` whose `y` does not
+  mention `Sensitivity` and is not `x` can never hold, and is an error where
+  it is written: `Constriction (Sensitivity a) b => ...`,
+  `Constriction (Sensitivity Int) String => ...`. GHC accepts both and
+  reports nothing, or an error at the call.
+- *Defaulting.* A constraint left as `Constriction (Sensitivity a) a` with `a`
+  unsolved does not prevent the numeric default of `a`:
+  `fits Sensitivity.M.Tree.Any (Node Leaf 3 Leaf)` is a request for a
+  `Tree Int`. A constraint `Sensitive a` does not prevent it either. With no numeric constraint on `a` the constraint is ambiguous
+  (`fits Sensitivity.Prelude.Maybe.Any Nothing`).
+- *What to do instead.* A program that wants another request type for a value
+  declares its own data type and a `Constriction` instance for it, as for any
+  request type: `data ShapeRequest = ...` and
+  `instance Constriction ShapeRequest Shape`.
 
 ## 11. Do-Notation
 
@@ -539,6 +1075,10 @@ A record's fields are listed with its type, like constructors, as in GHC:
 | `Point(x)` | no | `x` |
 
 In an export list, a field name outside a `T(...)` item is an error.
+
+No module has the name `Sensitivity` or a name that starts with `Sensitivity.`:
+the compiler resolves that qualifier itself (§5.8). Declarations that the
+compiler checks without a module header are those of a module `Main`.
 
 ### 14.2 Imports
 
@@ -696,7 +1236,7 @@ Unravel marks. Their meaning is defined by the
 | `callback_body` | A higher-order function | Explicit callback positions/contracts, in place of the inferred ones. Repeatable |
 | `belay` | A definition | Its source is read-only |
 | `splice` | A definition | A use of it may be replaced by the printed request |
-| `cleat` | An expression or definition | The only place a lash goes: right after it. Takes an optional name |
+| `cleat` | An expression or definition | The only place a lash goes: right after it. Takes an optional name, and then only a request that asks for that name uses it |
 | `lasher` | A function | It may be lashed on after a cleat, or written as a call to make a new value. Takes an optional name; unnamed, its name is the function's |
 | `whip` | A top-level binding | A control the application binds to that value. Repeatable |
 
@@ -742,13 +1282,29 @@ constructors take rules the same way. See
 [feeds and unravels](unravel-design.md#2-feeds-and-unravels).
 
 Several rules on one function are selected by the type of the output request:
-exact matches first, then polymorphic ones, then declared sensitivity
-conversions, with annotation order breaking ties. A selected rule that answers
+a rule that takes the request's type first, an exact match before a
+polymorphic one, then a rule that takes the request after one declared
+conversion (`FromSensitivity` or `ToSensitivity`, §10.7), with annotation order
+breaking ties. The conversions are tried in the order of their declaration:
+the Prelude's, then the ones that the modules declare. A conversion that answers `Nothing` is a snag at the call. A
+call with a callback converts its request the same way, in source and in the
+body of a callback, unless the application registers a contract for the callback. A selected rule that answers
 `Snag` is not replaced by another rule. See
 [unravel selection](unravel-design.md#unravel-selection).
 
-Builtins and the Prelude supply rules for their own functions. A function
-without a rule is unravelled through its body.
+Builtins and the Prelude supply rules for their own functions. Each unravel
+of the Prelude for a function of scalars takes the `Sensitivity` request of the
+output and returns the `Sensitivity` request of each input, and the engine
+converts a `Maybe` request at the call through the Prelude's
+`ToSensitivity (Maybe a) a` instance. A function without a rule is unravelled through its body.
+
+A request that the engine makes itself is a `Sensitivity` request: the request
+for a field of a written-out value, a pin, or the request for a
+computed value that the program projects a part of. A rule that takes `Maybe
+T` for a data type `T` takes such a request only where a module declares
+`FromSensitivity (Maybe T) T`. For a type with no `Sensitivity` instance the
+engine requests a value with the value itself, through `Eq t => Constriction t
+t`, and sends `Just` of it to a rule that takes `Maybe`.
 
 ### 16.2 What the engine does with the answer
 
@@ -786,8 +1342,11 @@ it appears is the application's to define. See
 
 ### 16.5 Not part of the language
 
-`Sensitivity :: Type -> Type` is declared opaque in the Prelude and is an
-optional helper, not the unravel contract; its expansion is not implemented.
+`Sensitivity` is a data family of the Prelude with an instance for each type
+that can have one (§5.8). It is an optional helper, not the unravel contract:
+the engine reads it to split a request that reaches a written-out value, and
+to convert the request of a first-order call through the `FromSensitivity`
+and `ToSensitivity` instances of [unravel-design.md](unravel-design.md) §5.
 Which requests an application sends, and which lashers and cleats a request
 names, are set by the application through the
 [workbench API](compiler/knot-workbench/unravel.md).
@@ -847,3 +1406,37 @@ reported separately; see the [runtime guide](compiler/twine/README.md).
   that any record with an `x` field satisfies, so `\p -> p.x` needs no
   signature. Today the record's type must already be known (§5.4).
 - **Unit-aware numeric types:** nominal lengths, speeds, etc., with explicit scaling.
+
+## 21. To Address Later
+
+Language items that are not settled or not built, beyond the open questions
+(§19) and the v2 plans (§20).
+
+Specified but not built:
+
+- Host modules (§14.4).
+
+Agreed, not yet specified:
+
+- A new syntax for annotations, so that `@` belongs only to as-patterns (§4.2).
+  One candidate is Haskell's pragma form, `{-# name args #-}`.
+
+Undecided:
+
+- Whether a module's own definition should shadow an imported name (§14.2).
+  Haskell reports the use as ambiguous.
+
+Smaller gaps against Haskell:
+
+- Record patterns have no field renaming (`Point { x = px }`), no nested field
+  patterns and no `{..}` (§8.1).
+- No `(.x)` selector section (§5.4).
+- No re-exporting of imported names, and no import cycles (§14).
+- Named expression holes (`_name`) are unsupported (§17).
+- Exhaustiveness warnings are incomplete for function, lambda and `do`
+  patterns (§8.3).
+- Repeated entries in an import list, and hiding a name the module does not
+  export, are errors. GHC only warns.
+
+Left out on purpose so far: `Char`, list comprehensions, `MonadFail` and a
+raw-byte type.

@@ -76,6 +76,11 @@ data TransformOp
     | SkewX Float
     | SkewY Float deriving Eq
 
+-- The transform that changes nothing. The engine writes it as the argument of
+-- an `add_transform` that it lashes on, and then unravels the edit into it.
+instance Default TransformOp where
+  default = Translate 0 0
+
 -- Shapes: each carries only the style it uses ---------------------------------
 
 data Point = Point { x :: Float, y :: Float } deriving (Eq, Default)
@@ -177,7 +182,8 @@ data Viewport = Viewport
 -- One container type. Its kind decides which SVG element it becomes.
 data ContainerKind
     = Group              -- <g>
-    | ViewportContainer Viewport  -- <svg> deriving Eq
+    | ViewportContainer Viewport  -- <svg>
+    deriving Eq
 
 data Container = Container
     { kind :: ContainerKind

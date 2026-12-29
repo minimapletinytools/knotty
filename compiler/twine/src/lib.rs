@@ -29,7 +29,8 @@ pub use machine::{
     Activation, ActivationId, Allocation, BindingView, Child, Collected, ExtensionError,
     IndexedFields,
     Inspection, InspectionBudget, Limits, ObservedDataKey, Outcome, Provenance,
-    NewSession, Rerun, RerunReport, ReuseLimits, ReuseStats, RuntimeError, RuntimeErrorKind, Session, Stats,
+    NewSession, Rerun, RerunReport, ReuseLimits, ReuseStats, RuntimeError, RuntimeErrorKind, Session, Start,
+    Stats,
     ThunkHandle, ValueHandle,
     ValueReader, ValueView,
 };

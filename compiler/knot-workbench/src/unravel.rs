@@ -120,12 +120,16 @@ pub struct TraversalLimits {
     pub compiled_bytes: usize,
     /// Fresh executable candidates retained within one transaction.
     pub candidate_revisions: usize,
-    /// At most two orders: supplied outputs, then their reverse.
+    /// The number of orders in which the engine settles several requests one
+    /// after the other, at most two: the order that the caller supplies, then
+    /// its reverse. The engine solves in passes after the last one fails.
     pub solve_attempts: usize,
-    /// Cumulative repairs of explicit output locks across all attempts.
-    pub lock_repairs: usize,
-    /// Cumulative checked executable nodes examined for callback dependencies.
+    /// Cumulative checked executable nodes of the entry module and of the queries
+    /// examined for callback dependencies. Library code does not count.
     pub dependency_nodes: usize,
+    /// Cumulative expressions visited by the walks that find whether an input
+    /// is pinned and which source values an expression reads.
+    pub walked_expressions: usize,
     /// Cumulative candidate nodes, preserving sharing within each candidate.
     pub materialized_values: usize,
 }
@@ -138,8 +142,8 @@ impl Default for TraversalLimits {
             compiled_bytes: 4 * 1024 * 1024,
             candidate_revisions: 32,
             solve_attempts: 2,
-            lock_repairs: 16,
             dependency_nodes: 100_000,
+            walked_expressions: 1_000_000,
             materialized_values: 10_000,
         }
     }
@@ -352,7 +356,8 @@ impl SourceEditor {
         })
     }
 }
-/// Convenience API for `Maybe Float` requests; no independent executor or selector.
+/// An editor that sends a `Sensitivity Float` request for a target number. It
+/// calls `SourceEditor` and has no executor or selector of its own.
 pub struct FloatEditor {
     editor: SourceEditor,
 }
@@ -376,8 +381,8 @@ impl FloatEditor {
             document,
             output,
             &Request {
-                expression: format!("Just ({target:?})"),
-                type_name: "Maybe Float".into(),
+                expression: format!("Sensitivity.Float (Just ({target:?}))"),
+                type_name: "Sensitivity Float".into(),
             },
             limits,
         )

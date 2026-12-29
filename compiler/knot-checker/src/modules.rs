@@ -25,11 +25,25 @@ pub struct CheckedInterface {
     pub constructors: HashMap<String, CtorInfo>,
     /// Every record the module declares, as an importer names them. Each one
     /// marks the fields that the module does not export.
-    pub records: Vec<crate::record::RecordInfo>,
+    pub records: Vec<std::sync::Arc<crate::record::RecordInfo>>,
+    /// The data types of the module that have an instance of the derived
+    /// data family (`knot_canonical::derived`), whether or not the module
+    /// exports them, and the reason for each one that has none.
+    pub derived: std::sync::Arc<knot_canonical::derived::Requests>,
+    /// The units of the generated instances of those types
+    /// (`crate::request`). `None` if the module declares no data type. Of a generated
+    /// instance, the other tables of an interface hold only its record, in
+    /// `records`.
+    pub units: Option<std::sync::Arc<crate::request::Units>>,
     /// The name and arity of every constructor of each type that exports one,
     /// including the constructors the module hides.
     pub(crate) variants: Vec<Vec<(String, usize)>>,
     pub(crate) kinds: HashMap<Ref, Kind>,
+    /// The data families the module declares, each with its number of
+    /// parameters, and the data instances it declares.
+    pub(crate) families: crate::family::FamilyScope,
+    /// The modules that the module imports.
+    pub(crate) imports: Vec<Vec<String>>,
     pub(crate) instances: Vec<(String, Ref, InstanceEntry)>,
     substitution: Substitution,
     schemes: Vec<(String, Scheme)>,
@@ -60,10 +74,38 @@ pub fn exported_names(raw: &Module) -> Result<ModuleInterface, String> {
             Decl::Interface(i) => {
                 all.values.extend(i.methods.iter().map(|(n, _)| n.clone()));
             }
+            // A family has no constructors of its own, and `F(..)` still
+            // names it, as it does in GHC.
+            Decl::DataFamily(n, _) => {
+                all.types.insert(n.clone());
+                all.constructors.entry(n.clone()).or_default();
+            }
+            // The constructors and fields of a data instance are listed under
+            // the family's name, `F(..)` or `F(Con, field)`, in whichever
+            // module declares the instance. Only the family's own module
+            // exports the type `F`.
+            Decl::DataInstance(instance) => {
+                let family = family_name(&instance.family);
+                let constructors = all.constructors.entry(family.to_string()).or_default();
+                constructors.extend(instance.variants.iter().map(|(n, _)| n.clone()));
+                if let Some(fields) = &instance.fields {
+                    let known = all.fields.entry(family.to_string()).or_default();
+                    for field in fields {
+                        if !known.contains(field) {
+                            known.push(field.clone());
+                        }
+                    }
+                }
+            }
             _ => {}
         }
     }
     select_exports(&all, &raw.exports)
+}
+
+/// The unqualified name of a data family, as an export or import list names it.
+fn family_name(family: &str) -> &str {
+    family.rsplit('.').next().unwrap_or(family)
 }
 
 /// Return the names in `all` that the export list `list` names, or an error for
@@ -125,7 +167,12 @@ fn select(
             ExposedItem::TypeWithVariants(n)
                 if all.constructors.contains_key(n) || all.fields.contains_key(n) =>
             {
-                result.types.insert(n.clone());
+                // A module that declares data instances of a family from
+                // another module has constructors under the family's name, but
+                // not the type.
+                if all.types.contains(n) {
+                    result.types.insert(n.clone());
+                }
                 if let Some(constructors) = all.constructors.get(n) {
                     result.constructors.insert(n.clone(), constructors.clone());
                 }
@@ -133,8 +180,14 @@ fn select(
                     result.fields.insert(n.clone(), fields.clone());
                 }
             }
-            ExposedItem::TypeWithItems(n, items) if all.types.contains(n) => {
-                result.types.insert(n.clone());
+            ExposedItem::TypeWithItems(n, items)
+                if all.types.contains(n)
+                    || all.constructors.contains_key(n)
+                    || all.fields.contains_key(n) =>
+            {
+                if all.types.contains(n) {
+                    result.types.insert(n.clone());
+                }
                 for (i, item) in items.iter().enumerate() {
                     if items[..i].contains(item) {
                         return Err(format!("duplicate {item} in {n}(...)"));
@@ -180,7 +233,7 @@ fn field_owner<'a>(all: &'a ModuleInterface, field: &str) -> Option<&'a String> 
         .min()
 }
 
-fn qualify(r: &Ref, module: &[String]) -> Ref {
+pub(crate) fn qualify(r: &Ref, module: &[String]) -> Ref {
     match r {
         Ref::TopLevel(name) => Ref::Imported {
             module: module.to_vec(),
@@ -189,7 +242,7 @@ fn qualify(r: &Ref, module: &[String]) -> Ref {
         _ => r.clone(),
     }
 }
-fn qualify_type(ty: &CType, module: &[String]) -> CType {
+pub(crate) fn qualify_type(ty: &CType, module: &[String]) -> CType {
     match ty {
         CType::Named(r, args) => CType::Named(
             qualify(r, module),
@@ -223,12 +276,35 @@ impl CheckedInterface {
                 CDecl::TypeAlias(n, ps, body) if exports.types.contains(n) => {
                     aliases.insert(n.clone(), (ps.clone(), qualify_type(body, &raw.name)));
                 }
-                CDecl::TypeDecl(n, params, variants, _, record) => {
+                CDecl::TypeDecl(..) | CDecl::DataInstance(_) => {
                     let imported = |name: &str| Ref::Imported {
                         module: raw.name.clone(),
                         name: name.to_string(),
                     };
-                    if exports.constructors.contains_key(n) {
+                    // The name that export lists use, the type, the head of a
+                    // data instance and the type variables in scope.
+                    let (n, ty, head, params) = match &d.node {
+                        CDecl::TypeDecl(n, params, ..) => {
+                            (n.clone(), imported(n), None, params.clone())
+                        }
+                        CDecl::DataInstance(instance) => {
+                            let family = crate::print::ref_name(&instance.family);
+                            let head = instance.args.iter().map(|t| qualify_type(t, &raw.name));
+                            (
+                                family_name(&family).to_string(),
+                                qualify(&instance.family, &raw.name),
+                                Some(head.collect()),
+                                instance.params(),
+                            )
+                        }
+                        _ => unreachable!("matched above"),
+                    };
+                    let declared = d.node.constructors().expect("a declaration of constructors");
+                    let (variants, record) = (declared.variants, declared.fields);
+                    let exported = |ctor: &String| {
+                        exports.constructors.get(&n).is_some_and(|cs| cs.contains(ctor))
+                    };
+                    if variants.iter().any(|(ctor, _)| exported(ctor)) {
                         coverage.push(
                             variants
                                 .iter()
@@ -237,11 +313,12 @@ impl CheckedInterface {
                         );
                     }
                     if let Some(names) = record {
-                        let exported = exports.fields.get(n);
-                        records.push(crate::record::RecordInfo {
-                            ty: imported(n),
+                        let exported = exports.fields.get(&n);
+                        records.push(std::sync::Arc::new(crate::record::RecordInfo {
+                            ty,
+                            head,
                             ctor: imported(&variants[0].0),
-                            params: params.clone(),
+                            params,
                             fields: names
                                 .iter()
                                 .cloned()
@@ -252,20 +329,17 @@ impl CheckedInterface {
                                 .filter(|f| !exported.is_some_and(|fields| fields.contains(f)))
                                 .map(|f| (f.clone(), Hidden::NotExported))
                                 .collect(),
-                        });
+                        }));
                     }
-                    for (ctor, fields) in variants {
-                        if exports
-                            .constructors
-                            .get(n)
-                            .is_some_and(|cs| cs.contains(ctor))
-                        {
+                    for (index, (ctor, fields)) in variants.iter().enumerate() {
+                        if exported(ctor) {
                             constructors.insert(
                                 ctor.clone(),
                                 CtorInfo {
                                     arity: fields.len(),
                                     type_name: n.clone(),
-                                    fields: record.clone(),
+                                    // Only the first constructor has fields.
+                                    fields: record.filter(|_| index == 0).map(<[String]>::to_vec),
                                 },
                             );
                         }
@@ -336,12 +410,19 @@ impl CheckedInterface {
                                 .iter()
                                 .map(|t| qualify_type(t, &raw.name))
                                 .collect();
+                            for constraint in &mut relation.context {
+                                for arg in &mut constraint.args {
+                                    *arg = qualify_type(arg, &raw.name);
+                                }
+                            }
                         }
                         entry
                     },
                 )
             })
             .collect();
+        let requested = crate::request::exported_records(&program.canonical.requests, &exports);
+        records.extend(requested.into_iter().map(std::sync::Arc::new));
         Ok(Self {
             name: raw.name.clone(),
             exports,
@@ -349,7 +430,20 @@ impl CheckedInterface {
             fixities,
             constructors,
             records,
+            derived: program.canonical.requests.clone(),
+            units: program.units.clone(),
             variants: coverage,
+            imports: raw.imports.iter().map(|i| i.module.clone()).collect(),
+            families: {
+                let mut families = crate::family::FamilyScope::default();
+                families.declare(&program.canonical.decls, |name| Ref::Imported {
+                    module: raw.name.clone(),
+                    name: name.to_string(),
+                });
+                families.instances =
+                    crate::family::exported(&program.canonical.decls, &raw.name);
+                families
+            },
             instances,
             kinds: program
                 .kinds
@@ -359,6 +453,27 @@ impl CheckedInterface {
             substitution: program.substitution.clone(),
             schemes,
         })
+    }
+
+    /// The constructors of the generated instances of the derived data
+    /// family that the module exports: the request for a constructor where
+    /// the module exports the constructor, and the constructor that accepts
+    /// every value where it exports the type. No export list names them.
+    pub fn request_constructors(&self) -> Vec<String> {
+        use knot_canonical::derived;
+        let mut names = Vec::new();
+        for ty in self.derived.types() {
+            let exported = self.exports.constructors.get(&ty.name);
+            for (ctor, _) in &ty.variants {
+                if exported.is_some_and(|ctors| ctors.contains(ctor)) {
+                    names.push(derived::derived_name(&self.name, &ty.name, ctor));
+                }
+            }
+            if self.exports.types.contains(&ty.name) {
+                names.push(derived::derived_name(&self.name, &ty.name, derived::WILDCARD));
+            }
+        }
+        names
     }
 
     pub(crate) fn seed(
@@ -445,6 +560,25 @@ fn copy_type(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Name resolution reads `knot_canonical::prelude::library_exports`, and
+    /// an import list is checked against `exported_names`. The two agree on
+    /// every name of a library module; `exported_names` also lists a type
+    /// without constructors, under no constructors.
+    #[test]
+    fn library_exports_agree_with_the_export_lists() {
+        for (name, raw) in knot_canonical::prelude::library_modules() {
+            let listed = exported_names(raw).unwrap();
+            let known = knot_canonical::prelude::library_exports(&raw.name)
+                .unwrap_or_else(|| panic!("{name} has no table of exports"));
+            assert_eq!(listed.values, known.values, "values of {name}");
+            assert_eq!(listed.types, known.types, "types of {name}");
+            assert_eq!(listed.fields, known.fields, "fields of {name}");
+            let mut constructors = listed.constructors;
+            constructors.retain(|ty, names| !names.is_empty() || known.constructors.contains_key(ty));
+            assert_eq!(constructors, known.constructors, "constructors of {name}");
+        }
+    }
 
     #[test]
     fn imported_types_follow_aliases_and_isolate_consumer_unification() {

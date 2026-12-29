@@ -326,6 +326,7 @@ mod tests {
             scope: 0,
             locked: false,
             fixed: false,
+            whole: Whole::No,
             ty: None,
         }
     }

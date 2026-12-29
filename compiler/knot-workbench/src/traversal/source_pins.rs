@@ -62,17 +62,25 @@ impl Walker<'_> {
                     {
                         continue;
                     }
-                    for instance in program
-                        .instances
-                        .iter()
-                        .filter(|i| i.interface == interface && i.head == head)
-                    {
-                        if let CDecl::Instance(instance) =
-                            &program.canonical.decls[instance.declaration].node
-                        {
-                            definitions.extend(instance.methods.iter().cloned());
+                    // Every instance of the entry module with this head:
+                    // `read` answers nothing, so it sees each program.
+                    self.find_declaration::<()>(&head, |program| {
+                        if program.canonical.name != entry {
+                            return None;
                         }
-                    }
+                        for instance in program
+                            .instances
+                            .iter()
+                            .filter(|i| i.interface == interface && i.head == head)
+                        {
+                            if let CDecl::Instance(instance) =
+                                &program.canonical.decls[instance.declaration].node
+                            {
+                                definitions.extend(instance.methods.iter().cloned());
+                            }
+                        }
+                        None
+                    });
                 }
                 knot_core::Global::Value(name) if name.module == entry => {
                     if self.source_pins.globals.insert(name.clone()) {
@@ -119,6 +127,7 @@ impl Walker<'_> {
                         projections: vec![],
                         locked: true,
                         fixed: true,
+                        whole: Whole::No,
                         ty: None,
                     },
                     bound,

@@ -40,12 +40,21 @@ Each "output request" is modeled as a "Constriction"
 ```knot
 class Constriction c t where
   fits :: c -> t -> Bool
-  materialize :: c -> Maybe t
-  materialize _ = Nothing
+  materialize :: c -> Maybe t -> Maybe t
 ```
 
-`fits c value` checks if `value` satisfies the constriction `c`. `materialize c` optionally creates a fresh
+`fits c value` checks if `value` satisfies the constriction `c`. `materialize c current` optionally creates a
 `value`, which must pass `fits c value`. `Nothing` means no materialization available, not that the constriction is impossible. 
+
+`current` is the value that the new value replaces. It is `Nothing` where no value exists, e.g. for a new element of a list:
+
+| `current` | `materialize c current` returns |
+| --- | --- |
+| `Just v`, and `v` fits `c` | `Just v` |
+| `Just v`, and `v` does not fit `c` | `v`, changed only where `c` requires it |
+| `Nothing` | a value made from `c` alone |
+
+An instance that defines only `fits` gets a `materialize` that returns `current` if it fits `c`, and `Nothing` otherwise.
 
 We may refer to the value `c` as either a "request" or a "constriction". Do not refer to it as a "constraint".
 
@@ -152,7 +161,7 @@ TODO source syntax for attaching an unravel to a data constructor
 The unravel function to be used is chosen in the following order
 
 1. Prefer unravels accepting the output request type directly, including polymorphic specialization.
-2. Otherwise use declared `ToSensitivity` / `FromSensitivity` conversions (§5).
+2. Otherwise apply one declared `ToSensitivity` / `FromSensitivity` conversion (§5). If the conversion returns `Nothing`, the result is a `Snag`.
 3. Break ties within each group by annotation order. No ranking by input matches.
 4. If the selected unravel returns `Snag`, fail; do not try another unravel.
 
@@ -181,6 +190,7 @@ The engine evaluates the condition of an `if` with the current values and unrave
 
 - the engine never sends a request to the condition, and it never changes which branch runs in order to satisfy a request
 - the engine records which branch ran as a "branch guard". When the engine checks the candidate, each guard's condition must still choose the same branch. If an edit changed the choice, the candidate is rejected the same way as a candidate whose output does not fit the request
+- for an `if` or `case` in the body of a callback, the generated unravel (§4) checks the choice itself, and returns `Snag` if the requested input would change it
 - a source value in the condition can still change when a request reaches it another way, e.g. through another use of the same variable. The guard is what stops such a change from flipping the branch
 
 ```knot
@@ -230,6 +240,7 @@ Each of the following is a snag:
 - the edit would land in read-only source
 - a splice whose request does not materialize (at a literal, an unravel that answered `Splice`, or a `@splice` use)
 - an unravel requests something of a pinned input, and the pinned value does not fit that request
+- a request reaches a pinned source value that does not fit it, e.g. through an `if` that is not itself pinned
 - an unravel has no request it can send to one of its inputs, e.g. the value that input would need is not in the input's type. This is a snag in that input. No request was sent, so the unravel handles the snag itself: it treats that input as pinned and tries its other inputs, and answers `Snag` if none is left
 
 A snag does not fail the edit right away. It goes back up one call at a time, and unravelling always comes before splicing
@@ -290,7 +301,7 @@ A lash goes after a cleat. `@cleat` or `@cleat("name")` marks an expression as a
 The application sends with its request
 
 - the lashers it is willing to use, by name, in the order to try them. None means never lash
-- the cleats it is willing to lash onto, it will attempt to lash onto cleats in the order in which they are seen when unravelling down the execution stack 
+- the cleats it is willing to lash onto, as patterns for their names. `*` in a pattern matches any text, and an unnamed cleat has the name `""`. The default is `""`, so a named cleat is only used by a request that asks for it. It will attempt to lash onto cleats in the order in which they are seen when unravelling down the execution stack 
 
 When the unravel reaches a matching cleat it tries each of those lashers whose type fits. The engine inserts the lasher with `default` arguments everywhere but the last ragument and then unravels the request through it.
 
@@ -326,7 +337,7 @@ The engine unravels in passes. Each pass decides one source value:
 1. evaluate the program with the edits made so far ("push forward"). If the output fits the request we are done
 2. unravel from the output using the current values. A request that already fits stops there
 3. the first source value that needs to change is changed and pinned. Go to 1
-4. if a request reaches a pinned value that it does not fit, the pass fails
+4. if a request reaches a pinned value that does not fit it, that is a snag (see Snags). The pass fails only if the snag reaches the top
 
 An input whose source values are all pinned is itself pinned (§2 Pins), so an unravel with several inputs can send its request the other way.
 
@@ -350,7 +361,7 @@ In the example
 
 Every unravel always runs on fresh values because each pass starts again from the output. There is no need to track which branch a value came from.
 
-If a pass fails the engine tries once more deciding values in the other order.
+If a pass fails the engine tries once more deciding values in the other order. It also tries the other order if the first one spliced a `@splice` use after a snag, and takes that edit if it splices none.
 
 This is not complete:
 - a pinned value is never revisited. `base * 2 + base` requested to be `36` needs `base = 12`, but going left first gives `13` and going right first gives `16`, and both fail. Only an unravel for the whole expression can solve this
@@ -453,8 +464,23 @@ AGENT NOTES BELOW REDUNDANT CAN DELETE
 
 ### Generated callback unravels
 
-A function with no unravel of its own (e.g. a lambda passed to `map`) gets an unravel generated from its body.
-The generated unravel only makes exact requests, so its input request type is `Maybe a` and it needs `Eq a`. This is the `sIn` a higher-order unravel sees for such a callback.
+A function with no unravel of its own (e.g. an unannotated lambda or function definition) gets an unravel generated from its body.
+The engine generates this unravel when the function is passed to a higher-order unravel. The generated unravel unravels the body of the function with the source of the body held fixed, and returns the resulting requests on the inputs of the function.
+
+The generated unravel uses the `Sensitivity` for each of its inputs. e.g. for a callback `f` with 2 arguments
+
+```knot
+f :: a -> b -> c
+-- the generated unravel, where `sOut` is the request type that the higher-order unravel sends to `f`
+🧶f :: (Feed a, Feed b) -> sOut -> Unravelled (Sensitivity a, Sensitivity b)
+```
+
+- the generated unravel returns `Snag` if the output can only change by editing the body
+- a `Splice` inside the body is also a `Snag`. e.g. `map` calls the callback for every element, so the body has no single place for the new value of one element
+
+TODO not built: branching and converging (§3) inside the body. Today the generated unravel walks the body once, so 2 requests that converge on one input must agree, and a snag in the body is not sent to another input. e.g. `map (\(a, b) -> (a + b, a)) [(1, 2)]` asked for `(10, 3)` in its element fails, although `(3, 7)` fits.
+
+FUTURE let a request edit the body of a callback, e.g. the `5` in `map (\x -> circle x 10 5) xs`
 
 Nested higher-order callbacks extend naturally with recursion. The example below
 is illustrative; support is deferred for simplicity.
@@ -473,35 +499,204 @@ data HigherUnraveller a b c d sA sB sC sD = HigherUnraveller
 
 TODO rename to Tension or and TensionConversion, the only thing I don't like about "Tension" is it doesn't describe the binary nature of the Constriction... So maybe we need something better (you could do `TautOrNot` or just Taut)
 
-Applications default to the compiler-generated `Sensitivity T`; unravels may use
-other constriction types. Its expansion is:
+Applications default to `Sensitivity T`; unravels may use other constriction types.
 
-```text
-Sensitivity (T1, ..., Tn)  = (Sensitivity T1, ..., Sensitivity Tn)
-Sensitivity (List T)      = ListConstriction (Sensitivity T)
-Sensitivity primitive    = Maybe primitive
-```
-
-ADTs generate one request variant per value constructor, qualified by the sensitivity
-type, with each field replaced by its sensitivity type. A record is an ADT with one constructor and keeps its field names. For example:
+`Sensitivity` is a data family (language-spec-notes.md). `Sensitivity T` is a type of its own
+for each `T`, and the checker can work out `T` from it. Only the standard library and the
+compiler declare data families and their instances, so no program writes a
+`data instance Sensitivity T` of its own:
 
 ```knot
-data Shape = Circle Float Float Float | Rect Float Float
--- Requests a Circle with radius 6; other fields are unconstrained:
-Sensitivity.Shape.Circle Nothing Nothing (Just 6)
+data family Sensitivity a
 ```
 
-Note, recursive types generate recursive sensitivity types, rather than infinitely expanding:
+The Prelude declares the family and the instances for the built-in types. The constructor of
+each instance has the name of the type it is a request for. A tuple instance also has the
+constructor `Any`:
+
+```knot
+data instance Sensitivity Int = Int (Maybe Int)
+data instance Sensitivity Integer = Integer (Maybe Integer)
+data instance Sensitivity Float = Float (Maybe Float)
+data instance Sensitivity String = String (Maybe String)
+data instance Sensitivity () = Unit (Maybe ())
+data instance Sensitivity (List a) = List (ListConstriction (Sensitivity a))
+data instance Sensitivity (a, b) = Tuple2 (Sensitivity a) (Sensitivity b) | Any
+data instance Sensitivity (a, b, c) = Tuple3 (Sensitivity a) (Sensitivity b) (Sensitivity c) | Any
+```
+
+e.g. `Sensitivity.Int (Just 6)` requests 6, and `Sensitivity.Int Nothing` accepts any `Int`.
+These are all the built-in types with an instance: a tuple of four or more has none, and
+neither has `Map`, `IO` or another opaque type. The data types of the Prelude (`Bool`, `Maybe`,
+`Either`, `Ordering`, ...) get generated instances as the data types of any module do, under
+`Sensitivity.Prelude`: `Sensitivity.Prelude.Maybe.Just (Sensitivity.Int Nothing)`.
+
+A program names every constructor and field of a `Sensitivity` instance with a qualifier that
+starts with `Sensitivity`, and in no other way:
+
+| Instance for | Qualifier | Example |
+| --- | --- | --- |
+| a built-in scalar type, `List` | `Sensitivity` | `Sensitivity.Int`, `Sensitivity.List` |
+| a pair, a triple | `Sensitivity.Tuple2`, `Sensitivity.Tuple3` | `Sensitivity.Tuple2.Tuple2`, `Sensitivity.Tuple2.Any` |
+| a type `T` that module `M` declares | `Sensitivity.M.T` | `Sensitivity.Drawing.Shape.Circle` |
+
+The compiler resolves these qualifiers itself. No module named `Sensitivity` or
+`Sensitivity.M.T` exists, a program imports none, and no program declares a module whose name
+starts with `Sensitivity`. The names are available in the module `M` that declares `T` and in
+every module with an import that brings in `T` from `M`. The qualifier always names `M` in full: `import qualified Drawing as D`
+does not make `Sensitivity.D.Shape` a qualifier, and no import takes `Sensitivity` as its alias.
+A module exports the instance of `T` with `T`: the request for a constructor where it exports
+the constructor, and `Any` where it exports `T`. A qualifier reads the way a Haskell module qualifier reads, so each
+name is the one a Haskell program would write if the instance were in a module of that name.
+
+Every ADT that can have an instance has one, as part of the module that declares the ADT,
+whether or not a program mentions its sensitivity type. The compiler generates the instance of
+a type when a program first needs it. No source text holds the generated declarations. The
+instance has:
+
+- one constructor per value constructor, with each field replaced by its sensitivity type
+- one more constructor, `Any`, with no fields. `Any` accepts every value of the type
+
+A record is an ADT with one constructor and keeps its field names. The qualifier
+`Sensitivity.M.T` keeps the instance's constructor and field names apart from those of `T`,
+and from those of a type `T` that another module declares. Knot has no qualified field name,
+so a program writes a field of the instance as it writes the field of `T`, and the type of the
+record says which one it is: `Sensitivity.M.T.Point { x = ... }`, `request.x`,
+`request { x = ... }`. The record instance is the one case of a type with named fields and a
+second constructor: reading a field of `Any` is the run-time error that a missing case is.
+For example:
+
+```knot
+module Drawing where
+data Shape = Circle Float Float Float | Rect Float Float
+
+-- the compiler generates, with its names under Sensitivity.Drawing.Shape:
+data instance Sensitivity Shape
+  = Circle (Sensitivity Float) (Sensitivity Float) (Sensitivity Float)
+  | Rect (Sensitivity Float) (Sensitivity Float)
+  | Any
+
+-- Requests a Circle with radius 6; other fields are unconstrained:
+Sensitivity.Drawing.Shape.Circle (Sensitivity.Float Nothing) (Sensitivity.Float Nothing) (Sensitivity.Float (Just 6))
+-- Accepts any Shape:
+Sensitivity.Drawing.Shape.Any
+```
+
+A type that has a value constructor named `Any` has no generated instance: the two
+constructors would have one name. A program that names a constructor of the instance of such a
+type does not check, and the error names the constructor.
+
+Recursive types generate recursive instances:
 
 ```knot
 data Box = Box Box | Empty
--- Sensitivity Box = Sensitivity.Box.Box (Sensitivity Box) | Sensitivity.Box.Empty
+-- data instance Sensitivity Box = Box (Sensitivity Box) | Empty | Any
 ```
 
-Derivation fails for function or opaque types, including fields containing them.
+The compiler generates no instance for a function type, an opaque type, or a type with a field
+of either, or with a field of any other type that has no instance. `Sensitivity T` is still a
+type for such a `T`, as every application of a data family is, but it has no constructor and no
+`Constriction` instance: a program that names a constructor under its qualifier does not
+check, and the error names the field that stops the instance.
 
-`Sensitivity` is an optional shared conversion representation. Conversions may
-narrow a request; they need not represent every constriction losslessly.
+Every instance, written or generated, has a `Constriction (Sensitivity T) T` instance. `fits`
+compares constructor with constructor and field with field, and `Any` fits every value.
+`materialize` builds the value from the fields when every field materializes ("`materialize` for
+a `Sensitivity` request", below). The instance of a type with parameters needs the instance of
+each parameter:
+
+```knot
+data Tree a = Leaf | Node (Tree a) a (Tree a)
+-- instance Constriction (Sensitivity a) a => Constriction (Sensitivity (Tree a)) (Tree a)
+```
+
+Only the compiler declares these instances, and the checker takes the type of the value from
+the type of the request (language-spec-notes.md §10.7, "Requests of the `Sensitivity` family"):
+`fits (Sensitivity.Int Nothing) 6` needs no annotation.
+
+### The `Sensitivity` of each type
+
+`Sensitivity T` is an engine-provided simple structural request for `T`. The table lists the
+constructors of `Sensitivity T` for each kind of type `T`:
+
+| `T` | Constructors of `Sensitivity T` |
+| --- | --- |
+| `Int`, `Integer`, `Float`, `String`, `()` | one constructor that holds a `Maybe T`, e.g. `Sensitivity.Float (Maybe Float)` |
+| `List a` | `Sensitivity.List (ListConstriction (Sensitivity a))` |
+| `(a, b)` | `Sensitivity.Tuple2.Tuple2 (Sensitivity a) (Sensitivity b)`, and `Sensitivity.Tuple2.Any` |
+| `(a, b, c)` | `Sensitivity.Tuple3.Tuple3 (Sensitivity a) (Sensitivity b) (Sensitivity c)`, and `Sensitivity.Tuple3.Any` |
+| a data type `T` of module `M` | `Sensitivity.M.T.C (Sensitivity f1) .. (Sensitivity fn)` for each constructor `C f1 .. fn` of `T`, and `Sensitivity.M.T.Any` |
+| a record type `T` of module `M` | `Sensitivity.M.T.C { x :: Sensitivity f1, .. }` with the field names of `T`, and `Sensitivity.M.T.Any` |
+| a function type, an opaque type, `Map`, a tuple of four or more, a data type with a field of one of these | none |
+
+The engine generates no unravel for a callback (§4) with an input of a type that has no `Sensitivity`.
+
+`Any` is the request that every value of the type fits. Every data type and every tuple has
+`Any`. A data type needs `Any` in two cases: a request with a constructor rejects every other
+constructor of the type, and a request for a recursive type needs a constructor without fields
+to end at.
+
+For a type with one constructor, `Any` and the request with that constructor and every field
+open accept the same values. `Any` is the canonical form: the engine and `anything` build `Any`.
+
+TODO allow `import qualified Sensitivity as S`, so that a program writes
+`S.Drawing.Shape.Circle` for `Sensitivity.Drawing.Shape.Circle`.
+
+### The engine's unravels for constructors, records, tuples and list literals
+
+A program cannot attach an unravel to a constructor application, a record construction, a tuple
+or a list literal. The engine provides the unravel for each of these four kinds of expression.
+Each of these unravels takes a `Sensitivity` request and sends one request to each argument:
+
+| Request | Expression | Requests the engine sends |
+| --- | --- | --- |
+| `Sensitivity.M.T.C r1 .. rn` | `C e1 .. en` | `ri` to `ei` |
+| `Sensitivity.M.T.C { x = r1, .. }` | `C { x = e1, .. }`, or a record update | `r1` to `e1`, and likewise for each field |
+| `Sensitivity.Tuple2.Tuple2 r1 r2` | `(e1, e2)` | `r1` to `e1` and `r2` to `e2` |
+| `Sensitivity.List (Prepend r1 (Prepend r2 ExactEnd))` | `[e1, e2]` | `r1` to `e1` and `r2` to `e2` |
+| `Sensitivity.List (Prepend r1 AnyRemainder)` | `[e1, e2]` | `r1` to `e1`, and none to `e2` |
+| `Sensitivity.List (Prepend r1 (Prepend r2 (Prepend r3 ExactEnd)))` | `[e1, e2]` | `r1` to `e1` and `r2` to `e2`. The engine appends the value that `materialize` returns for `r3` (§3 List creation example) |
+| a request that the value of the expression already fits, e.g. `Sensitivity.M.T.Any` | any | none |
+
+#### Example: a request for a data type
+
+With `shape = Circle 10 20 r`, the engine receives the request
+`Sensitivity.Drawing.Shape.Circle (Sensitivity.Float Nothing) (Sensitivity.Float Nothing) (Sensitivity.Float (Just 6))`,
+sends `Sensitivity.Float (Just 6)` to `r`, and edits neither `10` nor `20`.
+
+#### Example: a request for another constructor of a data type
+
+The unravel returns `Splice` when the request names a constructor other than the constructor of
+the expression (§2 Data constructors). The engine then calls `materialize` with the request and
+the current value of the expression, and replaces the expression with the value it returns.
+
+With `shape = Circle 10 20 r`, the request
+`Sensitivity.Drawing.Shape.Rect (Sensitivity.Float (Just 4)) (Sensitivity.Float (Just 3))`
+makes the engine rewrite the source to `shape = Rect 4.0 3.0`. The engine does not edit `r`.
+
+### `ListConstriction` and `Sensitivity (List a)`
+
+`Sensitivity (List a)` is functionally equivalent to `ListConstriction (Sensitivity a)`.
+`ListConstriction s` (§7) also takes other constriction types as `s`, e.g.
+`ListConstriction NodeConstriction`, and hence is a distinct type from `Sensitivity (List a)`.
+The Prelude declares the conversions between the two types (Conversions, below).
+
+TODO `ListConstriction` will be supplemented with `FancyListConstriction`, which supports
+rearrangement and deletion (unravel-design-followups.md §6). `ListConstriction` is kept for its
+simplicity and because it is what `Sensitivity (List a)` holds. Or `FancyListConstriction`
+replaces `ListConstriction` entirely.
+
+### A tuple of requests and `Sensitivity (a, b)`
+
+`(Sensitivity a, Sensitivity b)` is a request type for `(a, b)`, so a program writes the request
+for a pair as `(r1, r2)`. `(r1, r2)` accepts the same pairs as `Sensitivity.Tuple2.Tuple2 r1 r2`.
+The Prelude declares the conversions between the two types, for pairs and for triples
+(Conversions, below). `fromSensitivity` returns `Nothing` for `Sensitivity.Tuple2.Any`.
+
+### Conversions
+
+`ToSensitivity` and `FromSensitivity` are the classes that convert between a request type `s`
+and `Sensitivity t`:
 
 ```knot
 class ToSensitivity s t where
@@ -510,15 +705,168 @@ class FromSensitivity s t where
   fromSensitivity :: Sensitivity t -> Maybe s
 ```
 
-Use declared conversions to sensitivity and, if needed, from sensitivity to the
-selected unravel's request type. No arbitrary conversion chains or instance synthesis.
+For example, the Prelude declares the conversions for lists:
+
+```knot
+instance FromSensitivity (ListConstriction (Sensitivity a)) (List a) where
+  fromSensitivity (Sensitivity.List request) = Just request
+instance ToSensitivity (ListConstriction (Sensitivity a)) (List a) where
+  toSensitivity request = Just (Sensitivity.List request)
+```
+
+The Prelude also declares the conversions between `Maybe T` and `Sensitivity T`. One instance
+converts a `Maybe T` request for every type `T` that has a `Sensitivity` instance. It calls
+`anything` and `exactly` (below):
+
+```knot
+instance Sensitive a => ToSensitivity (Maybe a) a where
+  toSensitivity Nothing = Just anything
+  toSensitivity (Just value) = Just (exactly value)
+```
+
+The conversion to `Maybe T` has one instance for each type `T`. The Prelude declares it for the
+scalar types, lists, pairs, triples, `Bool`, `Ordering`, `Maybe a`, `Either a b` and `Ratio a`:
+
+```knot
+instance FromSensitivity (Maybe Float) Float where
+  fromSensitivity (Sensitivity.Float request) = Just request
+```
+
+A library declares instances of the two classes for its own request types. e.g. with
+`instance FromSensitivity NodeConstriction Node`, an application sends `Sensitivity Node` and
+the engine converts it for an unravel that takes `NodeConstriction`.
+
+#### Automatic conversions on unravels
+
+The engine converts a request at a call only when no unravel of the called function takes the
+type of the request (§2 Unravel selection). The engine picks the conversion as follows:
+
+| Type of the request | Instances the engine tries | Instance the engine picks |
+| --- | --- | --- |
+| `Sensitivity t` | the `FromSensitivity` instances for `t`, in the order of their declaration | the first instance whose result type an unravel takes |
+| another type `s` | the `ToSensitivity` instances for `s`, in the order of their declaration | the first instance whose result type an unravel takes |
+
+e.g. the unravel of `++` takes `ListConstriction s`. For a `Sensitivity (List Int)` request the
+engine picks the list instance above, which returns a `ListConstriction (Sensitivity Int)`, so
+`s` is `Sensitivity Int`.
+
+The engine applies one conversion to a request. The engine does not chain two conversions and
+does not synthesize an instance. The engine treats a conversion that returns `Nothing` as a
+`Snag` at the call. If no instance leads to a type that an unravel takes, the edit fails and
+the engine names the missing instance.
+
+The engine converts the request of a call with a "callback" argument in the same way. e.g. for
+`map f xs` and a `Sensitivity (List Int)` request, the engine picks the list instance and calls
+`🧶mapList` with a `ListConstriction (Sensitivity Int)`.
 
 **Conversion law:** if conversion from request `r` succeeds with `r'`, then
 `fits r' value` must imply `fits r value`. Narrowing is allowed; widening is not.
 The law applies in both directions. Runtime validation checks both requests for
-the actual candidate; it cannot prove the law universally. Adapter instances must
-obey it; ordinary `Constriction` instances need not provide adapters.
+the actual candidate; it cannot prove the law universally. Conversion instances must
+obey it; ordinary `Constriction` instances need not provide conversions.
 Round-trip identity is not required, since narrowing is allowed.
+
+### `Sensitive`: building a request of any type
+
+`Sensitive` is the class of the types that have a `Sensitivity` instance:
+
+```knot
+class Sensitive a where
+  anything :: Sensitivity a
+  exactly :: a -> Sensitivity a
+```
+
+| Method | Returns |
+| --- | --- |
+| `anything` | the request that every value fits |
+| `exactly v` | the request that only `v` fits |
+
+The Prelude declares the instances for the built-in types. The compiler generates the instance
+for each data type that has a `Sensitivity` instance. e.g. for
+`data Shape = Circle Float Float Float | Rect Float Float` in module `Drawing`:
+
+```knot
+instance Sensitive Shape where
+  anything = Sensitivity.Drawing.Shape.Any
+  exactly (Circle x y r) = Sensitivity.Drawing.Shape.Circle (exactly x) (exactly y) (exactly r)
+  exactly (Rect w h) = Sensitivity.Drawing.Shape.Rect (exactly w) (exactly h)
+```
+
+A program cannot declare a `Sensitive` instance.
+
+An unravel calls `anything` for an input of unknown type that it requests nothing of. e.g. `fst`
+ignores the second part of the pair:
+
+```knot
+🧶fst :: (Constriction s a, Sensitive b) => (a, b) -> s -> Unravelled (s, Sensitivity b)
+🧶fst _ request = Unravel (request, anything)
+```
+
+A signature that handles a request for a tuple with a part of type `a` also states
+`Sensitive a`, because `materialize` calls `anything` for the `Any` of a tuple (see
+"`materialize` for a `Sensitivity` request" below).
+
+### `fromSensitivity`: reading a request of any type
+
+An unravel that takes `Sensitivity a` for every type `a` calls `fromSensitivity` to read the
+value that the request asks for. e.g. the signature of the unravel of `+` for every integer type:
+
+```knot
+🧶plusIntegral
+  :: (Integral a, FromSensitivity (Maybe a) a, Sensitive a)
+  => (Feed a, Feed a) -> Sensitivity a -> Unravelled (Sensitivity a, Sensitivity a)
+```
+
+Call `fromSensitivity`, not `materialize`, to read the value that a request asks for:
+`materialize` also returns a value for a request that every value fits (next section).
+
+The compiler generates no `FromSensitivity (Maybe T) T` instance for a data type. A program that
+needs one declares it, as it declares any other instance.
+
+A `FromSensitivity (Maybe T) T` instance returns:
+
+| Request | `fromSensitivity` returns |
+| --- | --- |
+| a request that every value fits, e.g. `Any` | `Just Nothing` |
+| a request that only `v` fits | `Just (Just v)` |
+| any other request, e.g. radius 6 with any centre | `Nothing`, because no `Maybe T` request fits the same values |
+
+TODO consider deriving the conversion of a data type:
+`deriving (FromSensitivity (Maybe Shape))` on `data Shape` would declare
+`instance FromSensitivity (Maybe Shape) Shape`. A Haskell deriving clause supplies the data type
+as the last parameter of the class in the same way.
+
+### `materialize` for a `Sensitivity` request
+
+`materialize request current` (§1) keeps the parts of `current` that the request leaves open:
+
+| Request | `current` | `materialize` returns |
+| --- | --- | --- |
+| radius 6, any centre | `Just (Circle 1 2 3)` | `Just (Circle 1 2 6)` |
+| `Any` | `Just (Circle 1 2 3)` | `Just (Circle 1 2 3)` |
+| a `Rect` | `Just (Circle 1 2 3)` | the same as for `Nothing` |
+
+A new value is `default` (§1 Defaults) with the request applied to it. Where `current` is
+`Nothing` and the type has a `Default` instance, `materialize` uses `default` as the current
+value. With `default = Circle 10 10 5` for `Shape`:
+
+| Request | `materialize request Nothing` returns |
+| --- | --- |
+| radius 6, any centre | `Just (Circle 10 10 6)` |
+| `Any` | `Just (Circle 10 10 5)` |
+| a `Rect` of width 4 and any height | `Just (Rect 4 0)`. `default` is not a `Rect`, so the height is the `default` of `Float` |
+
+Where the type has no `Default` instance, `materialize request Nothing` calls `materialize` with
+`Nothing` for each field, and returns `Nothing` if a field returns `Nothing`. It returns
+`Nothing` for `Any`.
+
+For the `Any` of a tuple, `materialize request Nothing` returns the tuple of
+`materialize anything Nothing` for each part, and `Nothing` if a part returns `Nothing`.
+
+The compiler decides whether to use `default` when it generates the `Constriction` instance of
+`T`, because a Knot program cannot test whether an instance exists. The compiler uses a
+`Default T` instance only when that instance is in scope in the module that declares `T` and
+has no context. The compiler ignores a `Default T` instance that another module declares.
 
 
 ## 7. Standard Constricitons and helpers
@@ -545,13 +893,20 @@ instance Constriction s t => Constriction (ListConstriction s) (List t)
 
 ```knot
 -- a request, or no request at all
-data FieldConstriction s = NoRequest | RequestField s
-instance Constriction s a => Constriction (FieldConstriction s) a
+data MaybeRequest s = NoRequest | JustRequest s
+instance Constriction s a => Constriction (MaybeRequest s) a
 ```
 
-`FieldConstriction` is for when a constriction has no "don't care" case of its own.
-`NoRequest` accepts any value and skips the input without forcing it. `RequestField s` routes `s` as usual.
-`materialize` gives `Nothing` for `NoRequest`.
+`MaybeRequest` is for when a constriction has no "don't care" case of its own.
+`NoRequest` accepts any value and skips the input without forcing it. `JustRequest s` routes `s` as usual.
+`materialize NoRequest current` returns `current`.
+
+`JustRequest r` holds a request `r` and fits the values that `r` fits. `Just v` in a `Maybe t` request
+holds a value `v` and fits the values equal to `v`. `Maybe` cannot serve for both: the instance
+`Constriction s a => Constriction (Maybe s) a` would overlap `Eq t => Constriction (Maybe t) t`.
+Do not wrap a `Sensitivity` request in `MaybeRequest`: every `Sensitivity` type has a request that
+every value fits (§5).
+
 Skipping an input does not waive its pin, branch guards or final output validation.
 
 

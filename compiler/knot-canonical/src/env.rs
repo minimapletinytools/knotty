@@ -33,6 +33,7 @@ use std::collections::{HashMap, HashSet};
 use knot_syntax::ast::decl::{ExposedItem, Fixity, Import, ImportNames};
 
 use crate::ast::Ref;
+use crate::derived;
 use crate::prelude;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,6 +87,23 @@ pub trait ModuleRegistry {
     }
     fn constructor(&self, _module: &[String], _name: &str) -> Option<CtorInfo> {
         None
+    }
+    /// The data types of `module` that have an instance of the derived data
+    /// family (`crate::derived`), and the reason for each one that has none.
+    /// These are facts about the types: they do not depend on what the
+    /// module exports. `None` if nothing is known.
+    fn requests(&self, _module: &[String]) -> Option<std::sync::Arc<derived::Requests>> {
+        None
+    }
+    /// Why the data type `ty` of `module` has no instance of the derived data
+    /// family, or `None` if it has one or nothing is known.
+    fn underived(&self, module: &[String], ty: &str) -> Option<String> {
+        self.requests(module)?.reason(ty).map(str::to_string)
+    }
+    /// Whether the data type `ty` of `module` has an instance of the derived
+    /// data family.
+    fn derived(&self, module: &[String], ty: &str) -> bool {
+        self.requests(module).is_some_and(|r| r.get(ty).is_some())
     }
 }
 
@@ -274,6 +292,13 @@ pub struct Env<'a> {
     /// Set only while resolving the Prelude itself: its own top-level names
     /// are `Ref::Builtin`, as they are from everywhere else.
     own_names_builtin: bool,
+    /// The name of the module being resolved; `Main` for a declaration list
+    /// with no module header.
+    module: Vec<String>,
+    /// The data types of the module that have an instance of the derived
+    /// data family (`crate::derived`), and the reason for each one that has
+    /// none.
+    requests: std::sync::Arc<derived::Requests>,
 }
 
 impl<'a> Env<'a> {
@@ -305,6 +330,8 @@ impl<'a> Env<'a> {
             strict_qualifiers,
             registry,
             own_names_builtin: false,
+            module: vec!["Main".to_string()],
+            requests: derived::Requests::none(),
         }
     }
 
@@ -385,7 +412,28 @@ impl<'a> Env<'a> {
         self.own_names_builtin = on;
     }
 
-    fn own(&self, name: &str) -> Ref {
+    /// Sets the name of the module being resolved, which a name under the
+    /// qualifier of the derived data family is compared with.
+    pub fn set_module(&mut self, name: &[String]) {
+        self.module = name.to_vec();
+    }
+
+    pub fn module(&self) -> &[String] {
+        &self.module
+    }
+
+    /// Sets the data types of this module that have an instance of the
+    /// derived data family, which a name under the family's qualifier is
+    /// resolved against.
+    pub fn set_requests(&mut self, requests: std::sync::Arc<derived::Requests>) {
+        self.requests = requests;
+    }
+
+    pub(crate) fn registry(&self) -> Option<&'a dyn ModuleRegistry> {
+        self.registry
+    }
+
+    pub(crate) fn own(&self, name: &str) -> Ref {
         if self.own_names_builtin {
             Ref::Builtin(name.to_string())
         } else {
@@ -516,6 +564,9 @@ impl<'a> Env<'a> {
     /// Constructors used as *values* (e.g. `Just` applied like a function) and
     /// constructors used in pattern position share the same namespace/table.
     pub fn resolve_ctor(&self, name: &str) -> Result<(Ref, Option<CtorInfo>), UnresolvedKind> {
+        if let Some(qualified) = derived::parse(name) {
+            return self.resolve_derived_ctor(name, qualified);
+        }
         if let Some((qualifier, unqualified)) = Self::split_qualified(name) {
             let r = self.resolve_qualified(qualifier, unqualified, Namespace::Ctor)?;
             let info = self.imported_ctor_info(&r);
@@ -531,6 +582,100 @@ impl<'a> Env<'a> {
         )?;
         let info = self.imported_ctor_info(&r);
         Ok((r, info))
+    }
+
+    /// Resolves a constructor under the qualifier of the derived data family
+    /// (`crate::derived`). The compiler resolves the qualifier itself: no
+    /// import provides it, and no alias of an import shortens it.
+    ///
+    /// `Sensitivity.Int` and `Sensitivity.Tuple2.Any` are constructors of the
+    /// Prelude. `Sensitivity.M.T.Con`
+    /// is a constructor of module `M`, which must be this module, the Prelude,
+    /// or a module that an import here takes the type `T` from. No
+    /// declaration holds such a constructor: it exists where `T` has an
+    /// instance of the family and `Con` is a constructor of `T` or the
+    /// constructor that accepts every value, and it has the arity and the
+    /// field names of `Con`.
+    fn resolve_derived_ctor(
+        &self,
+        name: &str,
+        qualified: derived::Qualified,
+    ) -> Result<(Ref, Option<CtorInfo>), UnresolvedKind> {
+        let (module, ty, ctor) = match qualified {
+            derived::Qualified::Builtin(_) => {
+                return match CtorInfo::builtin(name) {
+                    Some(info) => Ok((Ref::Builtin(name.to_string()), Some(info))),
+                    None => Err(UnresolvedKind::Unbound),
+                }
+            }
+            derived::Qualified::Derived { module, ty, ctor } => (module, ty, ctor),
+        };
+        let no_instance = |reason: Option<String>| match reason {
+            Some(reason) => Err(UnresolvedKind::NoDerivedInstance { reason }),
+            None => Err(UnresolvedKind::Unbound),
+        };
+        let constructor = |requests: &derived::Requests| {
+            requests.get(ty)?.constructor(ctor).map(|(arity, fields)| CtorInfo {
+                arity,
+                type_name: derived::FAMILY.to_string(),
+                fields,
+            })
+        };
+        let declared = |requests: &derived::Requests, r: Ref| match constructor(requests) {
+            Some(info) => Ok((r, Some(info))),
+            None => no_instance(requests.reason(ty).map(str::to_string)),
+        };
+        if module == self.module {
+            return declared(&self.requests, self.own(name));
+        }
+        if module == ["Prelude"] {
+            return declared(&prelude::prelude().requests, Ref::Builtin(name.to_string()));
+        }
+        let module: Vec<String> = module.iter().map(|s| s.to_string()).collect();
+        let imported = Ref::Imported {
+            module: module.clone(),
+            name: name.to_string(),
+        };
+        if !self.strict_qualifiers {
+            return Ok((imported, None));
+        }
+        // The names are available where an import brings in the type.
+        let mut imports = self
+            .import_qualifiers
+            .values()
+            .flatten()
+            .filter(|scope| scope.module == module)
+            .peekable();
+        if imports.peek().is_none() {
+            return Err(UnresolvedKind::UnknownQualifier);
+        }
+        let known = self.import_interfaces.get(&module).and_then(|slot| {
+            slot.get_or_init(|| exports_of(self.registry, &module))
+                .as_ref()
+        });
+        let Some(known) = known else {
+            // Nothing says what the module exports: trust the name.
+            return Ok((imported, None));
+        };
+        if !known.types.contains(ty) {
+            return Err(UnresolvedKind::NotExported { module });
+        }
+        if !imports.any(|scope| admits(&scope.names, ty, Namespace::Type, Some(known))) {
+            return Err(UnresolvedKind::LeftOut { module });
+        }
+        // The module exports the request for a constructor where it exports
+        // the constructor, and the one that accepts every value where it
+        // exports the type.
+        let exported = ctor == derived::WILDCARD
+            || known.constructors.get(ty).is_some_and(|ctors| ctors.iter().any(|c| c == ctor));
+        let requests = self.registry.and_then(|r| r.requests(&module));
+        match requests.as_deref().filter(|_| exported).and_then(constructor) {
+            Some(info) => Ok((imported, Some(info))),
+            None => match requests.and_then(|r| r.reason(ty).map(str::to_string)) {
+                Some(reason) => Err(UnresolvedKind::NoDerivedInstance { reason }),
+                None => Err(UnresolvedKind::NotExported { module }),
+            },
+        }
     }
 
     fn imported_ctor_info(&self, r: &Ref) -> Option<CtorInfo> {
@@ -621,7 +766,9 @@ impl<'a> Env<'a> {
 }
 
 fn exports_of(registry: Option<&dyn ModuleRegistry>, module: &[String]) -> Option<ModuleInterface> {
-    prelude::library_exports(module).or_else(|| registry?.exports(module))
+    prelude::library_exports(module)
+        .cloned()
+        .or_else(|| registry?.exports(module))
 }
 
 /// Why a name didn't resolve -- callers (see `resolve/*.rs`) turn this into the
@@ -635,6 +782,9 @@ pub enum UnresolvedKind {
     NotExported { module: Vec<String> },
     /// The module exports the name, but the import's list leaves it out.
     LeftOut { module: Vec<String> },
+    /// The name is under the qualifier of the derived data family, and its
+    /// type has no instance of the family.
+    NoDerivedInstance { reason: String },
 }
 
 #[cfg(test)]

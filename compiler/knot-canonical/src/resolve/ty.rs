@@ -58,20 +58,69 @@ pub fn resolve_type(env: &Env, ty: &Type, span: Span, errors: &mut Vec<CanonErro
     }
 }
 
+/// Resolves a constraint of a class's superclass list, where every argument
+/// is a type variable (spec §10.2).
 pub fn resolve_constraint(
     constraint: &Constraint,
     span: Span,
     errors: &mut Vec<CanonError>,
 ) -> CConstraint {
+    check_interface(constraint, span, errors);
+    let args = constraint
+        .args
+        .iter()
+        .map(|arg| match arg {
+            Type::Var(v) => CType::Var(v.clone()),
+            _ => {
+                errors.push(CanonError::new(
+                    CanonErrorKind::Custom(format!(
+                        "the superclass constraint `{}` takes type variables only; the \
+                         context of a signature or of an instance may apply a type \
+                         constructor",
+                        constraint.interface
+                    )),
+                    span,
+                ));
+                CType::Unit
+            }
+        })
+        .collect();
+    CConstraint {
+        interface: constraint.interface.clone(),
+        args,
+    }
+}
+
+/// Resolves a constraint of a signature context or of an instance context,
+/// where an argument may also be a type constructor applied to types:
+/// `Constriction (Sensitivity a) a`.
+pub fn resolve_instance_constraint(
+    env: &Env,
+    constraint: &Constraint,
+    span: Span,
+    errors: &mut Vec<CanonError>,
+) -> CConstraint {
+    check_interface(constraint, span, errors);
+    let args: Vec<CType> = constraint
+        .args
+        .iter()
+        .map(|arg| resolve_type(env, arg, span, errors))
+        .collect();
+    if let Some(reason) = crate::derived::unmeetable(&constraint.interface, &args) {
+        errors.push(CanonError::new(CanonErrorKind::UnmeetableContext(reason), span));
+    }
+    CConstraint {
+        interface: constraint.interface.clone(),
+        args,
+    }
+}
+
+fn check_interface(constraint: &Constraint, span: Span, errors: &mut Vec<CanonError>) {
     if !prelude::is_builtin_interface(&constraint.interface) {
         errors.push(CanonError::new(
             CanonErrorKind::UnknownInterface(constraint.interface.clone()),
             span,
         ));
-    }
-    CConstraint {
-        interface: constraint.interface.clone(),
-        type_vars: constraint.type_vars.clone(),
     }
 }
 
@@ -85,7 +134,7 @@ pub fn resolve_signature(
         constraints: sig
             .constraints
             .iter()
-            .map(|c| resolve_constraint(c, span, errors))
+            .map(|c| resolve_instance_constraint(env, c, span, errors))
             .collect(),
         ty: resolve_type(env, &sig.ty, span, errors),
     }
@@ -139,18 +188,6 @@ mod tests {
             "List".to_string(),
             vec![Type::Named("Int".to_string(), vec![])],
         );
-        let cty = resolve_type(&env, &ty, s(), &mut errors);
-        assert!(errors.is_empty());
-        assert!(matches!(cty, CType::Named(crate::ast::Ref::Builtin(_), _)));
-    }
-
-    #[test]
-    fn sensitivity_resolves_as_an_opaque_builtin_stub() {
-        // Sensitivity is a stub for now (knot-type-checker-plan.md §3.5/§4) --
-        // an ordinary arity-1 built-in head at this stage, same as `Maybe`.
-        let env = Env::for_decls();
-        let mut errors = Vec::new();
-        let ty = Type::Named("Sensitivity".to_string(), vec![Type::Var("a".to_string())]);
         let cty = resolve_type(&env, &ty, s(), &mut errors);
         assert!(errors.is_empty());
         assert!(matches!(cty, CType::Named(crate::ast::Ref::Builtin(_), _)));
@@ -225,7 +262,7 @@ mod tests {
         resolve_constraint(
             &Constraint {
                 interface: "Frobnicable".to_string(),
-                type_vars: vec!["a".to_string()],
+                args: vec![Type::Var("a".to_string())],
             },
             s(),
             &mut errors,
@@ -243,7 +280,7 @@ mod tests {
         resolve_constraint(
             &Constraint {
                 interface: "Ord".to_string(),
-                type_vars: vec!["a".to_string()],
+                args: vec![Type::Var("a".to_string())],
             },
             s(),
             &mut errors,

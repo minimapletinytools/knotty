@@ -92,6 +92,7 @@ impl Side {
             session: "drag".into(),
             snapshot,
             key: key.into(),
+            route: None,
         });
         assert_eq!(begun["ok"], true, "{begun}");
     }
@@ -282,6 +283,7 @@ impl Pair {
                 session: "drag".into(),
                 snapshot,
                 key: key.into(),
+                route: None,
             })
         });
     }
@@ -474,6 +476,7 @@ fn a_long_drag(scenes: Scenes) {
         session: "drag".into(),
         snapshot,
         key: key.into(),
+        route: None,
     });
     assert_eq!(begun["ok"], true, "{begun}");
     let first = side.render().timings.kept.heap_entries;

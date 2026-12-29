@@ -18,7 +18,7 @@ use knot_checker::{
 use knot_syntax::ast::decl::{Exports, Fixity};
 use live::{route, Live};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     sync::Mutex,
 };
 use twine::{ValueHandle, ValueView};
@@ -41,13 +41,6 @@ impl Ty {
     /// `Feed value`: an input's current value and its pin.
     pub fn feed(value: &Ty) -> Self {
         Self::Named("Feed".into(), vec![value.clone()])
-    }
-    /// The type of the input a `Feed` is for.
-    pub fn fed(&self) -> Option<&Ty> {
-        match self {
-            Self::Named(name, args) if name == "Feed" => args.first(),
-            _ => None,
-        }
     }
     pub fn read(sub: &mut Substitution, id: TypeVarId) -> Result<Self, EditError> {
         Ok(match sub.head_normal(id) {
@@ -88,6 +81,37 @@ impl Ty {
             Self::Function(a, b) => format!("({} -> {})", a.source(), b.source()),
             Self::Unit => "()".into(),
         }
+    }
+    /// The type as a message shows it, with parentheses only around an
+    /// applied type or a function that is an argument: `Maybe (List Float)`.
+    /// `source` is the text that the engine writes in a program.
+    pub fn display(&self) -> String {
+        fn show(ty: &Ty, atom: bool) -> String {
+            let (text, compound) = match ty {
+                Ty::Named(name, args) => (
+                    std::iter::once(name.clone())
+                        .chain(args.iter().map(|arg| show(arg, true)))
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                    !args.is_empty(),
+                ),
+                Ty::Tuple(parts) => (
+                    format!(
+                        "({})",
+                        parts.iter().map(|part| show(part, false)).collect::<Vec<_>>().join(", ")
+                    ),
+                    false,
+                ),
+                Ty::Function(from, to) => (format!("{} -> {}", show(from, true), show(to, false)), true),
+                Ty::Unit => ("()".into(), false),
+            };
+            if atom && compound {
+                format!("({text})")
+            } else {
+                text
+            }
+        }
+        show(self, false)
     }
 }
 pub(super) fn quoted(s: &str) -> String {
@@ -140,6 +164,12 @@ pub(super) fn global_source(n: &GlobalName) -> String {
     if n.module == ["Prelude"] && n.name == "[]" {
         return "[]".into();
     }
+    if knot_canonical::derived::parse(&n.name).is_some() {
+        // A constructor of an instance of the derived data family has one
+        // spelling in every module, which starts with the family's
+        // qualifier: no module name goes before it.
+        return n.name.clone();
+    }
     if symbolic(&n.name) {
         // Knot has no qualified spelling for an operator. The query module
         // imports each module's operators by name: see `operator_imports`.
@@ -164,7 +194,7 @@ pub(super) fn symbolic(name: &str) -> bool {
 /// operators, because `global_source` can only write an operator unqualified.
 /// An operator that two modules export, or that the Prelude exports, is left
 /// out: unqualified, it would be ambiguous.
-fn operator_imports(modules: &[(Vec<String>, Vec<String>)]) -> String {
+fn operator_imports(modules: &[(&[String], &HashSet<String>)]) -> String {
     let mut owners = BTreeMap::<&str, usize>::new();
     for (_, values) in modules {
         for name in values.iter().filter(|name| symbolic(name)) {
@@ -173,9 +203,8 @@ fn operator_imports(modules: &[(Vec<String>, Vec<String>)]) -> String {
     }
     let prelude = modules
         .iter()
-        .find(|(module, _)| module == &["Prelude"])
-        .map(|(_, values)| values.as_slice())
-        .unwrap_or_default();
+        .find(|(module, _)| *module == ["Prelude"])
+        .map(|(_, values)| *values);
     modules
         .iter()
         .map(|(module, values)| {
@@ -184,8 +213,8 @@ fn operator_imports(modules: &[(Vec<String>, Vec<String>)]) -> String {
                 .filter(|name| {
                     symbolic(name)
                         && owners[name.as_str()] == 1
-                        && module != &["Prelude"]
-                        && !prelude.contains(name)
+                        && *module != ["Prelude"]
+                        && !prelude.is_some_and(|prelude| prelude.contains(*name))
                 })
                 .map(|name| format!("({name})"))
                 .collect::<Vec<_>>();
@@ -208,6 +237,9 @@ pub(super) struct ProbeContext {
     imports: knot_checker::check::PreparedImports,
     dependency_base: knot_core::link::LinkedProgram,
     base: knot_core::link::LinkedProgram,
+    /// The start of the sessions of `base`. The first query of every request
+    /// starts its session here and installs its own code.
+    start: std::sync::OnceLock<twine::Start>,
     header: String,
     value_prefix: String,
     /// Checked queries, most recently used last. The context of a candidate
@@ -291,6 +323,9 @@ impl ModuleRegistry for Registry<'_> {
             .get(n)
             .cloned()
     }
+    fn requests(&self, m: &[String]) -> Option<Arc<knot_canonical::derived::Requests>> {
+        self.0.iter().find(|i| i.name == m).map(|i| i.derived.clone())
+    }
 }
 impl ProbeContext {
     #[cfg(test)]
@@ -353,8 +388,9 @@ impl ProbeContext {
                 interfaces.push(m.interface.clone());
                 continue;
             }
-            let mut raw =
-                knot_syntax::parse(&m.source).map_err(|e| EditError::Parse(e.render(&m.source)))?;
+            let mut raw = m
+                .parse()
+                .map_err(|e| EditError::Parse(e.render(&m.source)))?;
             // Private bindings are visible only to internal, fully checked probes.
             raw.exports = Exports::All;
             interfaces.push(Arc::new(
@@ -363,18 +399,16 @@ impl ProbeContext {
         }
         let imported = interfaces
             .iter()
-            .map(|i| (i.name.clone(), i.exports.values.iter().cloned().collect()))
+            .map(|i| (i.name.as_slice(), &i.exports.values))
             .chain(
                 knot_canonical::prelude::library_modules()
                     .iter()
-                    .map(|(_, m)| {
-                        let values = knot_checker::modules::exported_names(m)
-                            .map(|exports| exports.values.into_iter().collect())
-                            .unwrap_or_default();
-                        (m.name.clone(), values)
+                    .filter_map(|(_, m)| {
+                        let exports = knot_canonical::prelude::library_exports(&m.name)?;
+                        Some((m.name.as_slice(), &exports.values))
                     }),
             )
-            .collect::<Vec<(Vec<String>, Vec<String>)>>();
+            .collect::<Vec<_>>();
         let header = format!(
             "module TwineTraversalQuery where\n{}\n",
             operator_imports(&imported)
@@ -415,6 +449,7 @@ impl ProbeContext {
             imports: knot_checker::check::PreparedImports::new(interfaces),
             dependency_base,
             base,
+            start: Default::default(),
             header,
             checked: match previous {
                 Some(old) if same_interface => old.checked.clone(),
@@ -477,6 +512,42 @@ impl Probes {
     pub(super) fn records(&self) -> &Arc<records::RecordIndex> {
         &self.context.records
     }
+    /// What `read` returns for the instances that a query of the program can
+    /// use and for `types`, as closed types of the substitution that `read`
+    /// takes. The query that this function checks declares one value of each
+    /// type and calls no function.
+    pub(super) fn instances<T>(
+        &mut self,
+        types: &[&Ty],
+        read: impl FnOnce(
+            &mut knot_checker::var::Substitution,
+            &knot_checker::interface::instance::InstanceTable,
+            &[knot_checker::var::TypeVarId],
+        ) -> T,
+    ) -> Result<T, EditError> {
+        self.declarations.clear();
+        let source = types
+            .iter()
+            .enumerate()
+            .map(|(i, ty)| format!("twineType{i} :: {}\ntwineType{i} = undefined\n", ty.source()))
+            .collect::<String>();
+        let checked = self.check(&source)?;
+        let ids = (0..types.len())
+            .map(|i| {
+                let name = knot_checker::solve::SchemeKey::TopLevel(format!("twineType{i}"));
+                Ok(checked
+                    .schemes
+                    .get(&name)
+                    .ok_or_else(|| EditError::Internal("type of an instance".into()))?
+                    .ty)
+            })
+            .collect::<Result<Vec<_>, EditError>>()?;
+        Ok(read(
+            &mut checked.substitution.clone(),
+            &checked.instances_table,
+            &ids,
+        ))
+    }
     pub fn from_context(context: Arc<ProbeContext>, limits: EditLimits) -> Self {
         Self {
             recording: None,
@@ -503,6 +574,14 @@ impl Probes {
             runtime_forks: 0,
             runtime_fork_work: 0,
         }
+    }
+    /// Return true if a budget that all attempts of the edit share is used up:
+    /// the queries, or the values retained or materialized.
+    pub fn budget_spent(&self) -> bool {
+        let limits = &self.limits.traversal;
+        self.count > limits.queries
+            || self.references.len() >= limits.retained_values
+            || self.materialized_values >= limits.materialized_values
     }
     pub fn check(
         &mut self,
@@ -774,14 +853,20 @@ mod tests {
         let module = |name: &str, values: &[&str]| {
             (
                 vec![name.to_string()],
-                values.iter().map(|v| v.to_string()).collect::<Vec<_>>(),
+                values.iter().map(|v| v.to_string()).collect::<HashSet<_>>(),
             )
         };
-        let imports = operator_imports(&[
+        let modules = [
             module("Lib", &["<+>", "+++", "helper"]),
             module("Main", &["+++", "|>|", "+", "program"]),
             module("Prelude", &["+", "map"]),
-        ]);
+        ];
+        let imports = operator_imports(
+            &modules
+                .iter()
+                .map(|(name, values)| (name.as_slice(), values))
+                .collect::<Vec<_>>(),
+        );
         // `+++` is in two modules and `+` is the Prelude's.
         assert_eq!(
             imports,

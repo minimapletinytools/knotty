@@ -54,6 +54,18 @@ impl Substitution {
         id
     }
 
+    /// Makes `first` the next node that `fresh_node` gives. A unit of the
+    /// derived data family takes its nodes from a range that the module it
+    /// belongs to does not use (`crate::request::Units`).
+    pub(crate) fn start_nodes_at(&mut self, first: u32) {
+        self.next_node = first;
+    }
+
+    /// The number that the next node of `fresh_node` gets.
+    pub(crate) fn next_node(&self) -> u32 {
+        self.next_node
+    }
+
     /// The level new variables are created at.
     pub fn level(&self) -> u32 {
         self.level

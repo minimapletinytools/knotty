@@ -573,7 +573,7 @@ fn abi(
         for decl in &p.canonical.decls {
             let (name, shape) = match &decl.node {
                 CDecl::TypeDecl(name, params, variants, _, fields) => (
-                    name,
+                    name.clone(),
                     format!(
                         "ADT({params:?},{fields:?},{:?})",
                         variants
@@ -588,10 +588,32 @@ fn abi(
                     ),
                 ),
                 CDecl::TypeAlias(name, params, body) => (
-                    name,
+                    name.clone(),
                     format!(
                         "Alias({params:?},{})",
                         canonical_type(body, &p.canonical.name)
+                    ),
+                ),
+                CDecl::DataFamily(name, params) => (name.clone(), format!("Family({params:?})")),
+                // A data instance has no name of its own: its head names it.
+                CDecl::DataInstance(instance) => (
+                    format!(
+                        "instance {}",
+                        canonical_type(&instance.result(), &p.canonical.name)
+                    ),
+                    format!(
+                        "Instance({:?},{:?})",
+                        instance.fields,
+                        instance
+                            .variants
+                            .iter()
+                            .map(|(n, fs)| (
+                                n,
+                                fs.iter()
+                                    .map(|t| canonical_type(t, &p.canonical.name))
+                                    .collect::<Vec<_>>()
+                            ))
+                            .collect::<Vec<_>>()
                     ),
                 ),
                 _ => continue,
@@ -599,7 +621,7 @@ fn abi(
             types.insert(
                 GlobalName {
                     module: p.canonical.name.clone(),
-                    name: name.clone(),
+                    name,
                 },
                 shape,
             );

@@ -12,14 +12,21 @@ pub(super) struct Materialized {
 enum Shape {
     Literal(knot_core::Literal),
     Constructor(GlobalName),
+    /// A Prelude list, whose children are its elements in order.
+    List,
     Tuple,
     Record(Arc<records::RecordShape>),
 }
 struct Node {
     shape: Shape,
     children: Vec<usize>,
-    depth: usize,
 }
+/// The deepest value written inline: the parser and the checker recurse once
+/// for each level.
+const INLINE_DEPTH: usize = 32;
+/// The most values written inline, counting a shared value once for each
+/// place it is written.
+const INLINE_VALUES: usize = 4096;
 enum Work {
     Value(ValueHandle),
     Force(ThunkHandle),
@@ -98,7 +105,6 @@ pub(super) fn read(
                 nodes.push(Node {
                     shape,
                     children: vec![],
-                    depth: 1,
                 });
                 known.insert(value, (id, true));
                 pending.push(Work::Finish(value, id, count));
@@ -108,7 +114,6 @@ pub(super) fn read(
             }
             Work::Finish(value, id, count) => {
                 let children = results.split_off(results.len() - count);
-                nodes[id].depth = children.iter().map(|i| nodes[*i].depth).max().unwrap_or(0) + 1;
                 nodes[id].children = children;
                 known.insert(value, (id, false));
                 results.push(id);
@@ -119,10 +124,69 @@ pub(super) fn read(
     let root = results
         .pop()
         .ok_or_else(|| EditError::Internal("empty materialized graph".into()))?;
-    let flat = nodes[root].depth > 32 || nodes.len() > 128;
+    let order = collapse_lists(&mut nodes, &order, root, bytes)?;
+    let flat = !inline(&nodes, &order, root);
     Ok(Materialized {
         edit: render(&nodes, &order, root, flat, module, bytes)?,
     })
+}
+/// Turn each chain of `:` that `root` reaches into one `Shape::List` node.
+/// Returns the nodes to write, which are those of `order` that `root` still
+/// reaches: a cell in the middle of a chain is no longer a value of its own.
+/// `order` lists every node after its children, and so does the result.
+fn collapse_lists(
+    nodes: &mut [Node],
+    order: &[usize],
+    root: usize,
+    bytes: usize,
+) -> Result<Vec<usize>, EditError> {
+    let is = |node: &Node, name: &str| {
+        matches!(&node.shape, Shape::Constructor(n) if n.module == ["Prelude"] && n.name == name)
+    };
+    // Read the chains before changing any: two lists can share a tail.
+    let mut lists = HashMap::new();
+    let mut reached = vec![false; nodes.len()];
+    let mut pending = vec![root];
+    let mut retained = 0usize;
+    while let Some(id) = pending.pop() {
+        if std::mem::replace(&mut reached[id], true) {
+            continue;
+        }
+        if is(&nodes[id], ":") || is(&nodes[id], "[]") {
+            let mut elements = vec![];
+            let mut cell = id;
+            while let [element, rest] = nodes[cell].children[..] {
+                elements.push(element);
+                cell = rest;
+            }
+            retained = retained.saturating_add(elements.len() * std::mem::size_of::<usize>());
+            if retained > bytes {
+                return Err(EditError::SourceTooLarge);
+            }
+            pending.extend(&elements);
+            lists.insert(id, elements);
+        } else {
+            pending.extend(&nodes[id].children);
+        }
+    }
+    for (id, elements) in lists {
+        nodes[id].shape = Shape::List;
+        nodes[id].children = elements;
+    }
+    Ok(order.iter().copied().filter(|id| reached[*id]).collect())
+}
+/// True if `root` is small and shallow enough to write as one expression.
+fn inline(nodes: &[Node], order: &[usize], root: usize) -> bool {
+    let mut sizes = vec![(0usize, 0usize); nodes.len()];
+    for id in order {
+        let (mut depth, mut values) = (0, 1usize);
+        for child in &nodes[*id].children {
+            depth = depth.max(sizes[*child].0);
+            values = values.saturating_add(sizes[*child].1);
+        }
+        sizes[*id] = (depth + 1, values);
+    }
+    sizes[root].0 <= INLINE_DEPTH && sizes[root].1 <= INLINE_VALUES
 }
 fn fields_in_scope(scope: &RecordTable, constructor: &GlobalName) -> bool {
     scope
@@ -170,15 +234,19 @@ fn node_source(
             }
             append(&mut out, ")", bytes)?;
         }
-        Shape::Tuple => {
-            append(&mut out, "(", bytes)?;
+        Shape::List | Shape::Tuple => {
+            let (open, close) = match node.shape {
+                Shape::List => ("[", "]"),
+                _ => ("(", ")"),
+            };
+            append(&mut out, open, bytes)?;
             for (i, id) in node.children.iter().enumerate() {
                 if i > 0 {
                     append(&mut out, ", ", bytes)?;
                 }
                 append(&mut out, &child(*id), bytes)?;
             }
-            append(&mut out, ")", bytes)?;
+            append(&mut out, close, bytes)?;
         }
         // Braces bind tighter than application, so this needs no parentheses.
         Shape::Record(shape) => {

@@ -5,6 +5,11 @@ use knot_core::{Global, Kind};
 use std::collections::BTreeSet;
 
 impl Probes {
+    /// Return the globals that the code of `expression` refers to, directly or
+    /// through code of the entry module.
+    ///
+    /// Leave out what only library code refers to: a library is linked before
+    /// the entry module, so none of its code refers to the entry module.
     pub(in crate::traversal) fn dependency_globals(
         &mut self,
         expression: &str,
@@ -26,6 +31,7 @@ impl Probes {
             .map_err(EditError::Check)?;
         self.link_ms += phase.elapsed().as_secs_f64() * 1000.0;
         let core = linked.program();
+        let library_expressions = self.context.dependency_base.program().expressions.len();
         let root = Global::Value(GlobalName {
             module: checked.canonical.name.clone(),
             name: "dependency".into(),
@@ -37,7 +43,7 @@ impl Probes {
         let mut seen = BTreeSet::new();
         let mut globals = BTreeSet::new();
         while let Some(id) = pending.pop() {
-            if !seen.insert(id) {
+            if id.0 < library_expressions || !seen.insert(id) {
                 continue;
             }
             if self

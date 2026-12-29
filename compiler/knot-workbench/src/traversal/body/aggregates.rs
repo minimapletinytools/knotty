@@ -2,21 +2,6 @@
 use super::*;
 
 impl Compiler<'_, '_> {
-    pub(super) fn translated(
-        &mut self,
-        site: &Site,
-        forward: &str,
-        expression: String,
-        request: &Ty,
-        output: Ty,
-    ) -> Result<String, EditError> {
-        self.walker.pin_typed_policy_expression(
-            &expression,
-            &candidates::policy_type(site.ty.as_ref().unwrap(), request, output.clone()),
-        )?;
-        let child = self.emit(site.clone(), &output)?;
-        Ok(format!("do\n  translated <- ({expression}) {} request\n  (candidate, guard) <- {} input current translated\n  pure (candidate, \\value -> guard value && fits request ({forward} value))", self.state(forward), child.unravel))
-    }
     pub(super) fn state(&self, forward: &str) -> String {
         records::feed(
             &format!("{forward} {}", self.current_value()),
@@ -27,10 +12,13 @@ impl Compiler<'_, '_> {
         &mut self,
         site: &Site,
         constructor: &GlobalName,
-        children: Vec<Site>,
+        mut children: Vec<Site>,
         request: &Ty,
         forward: &str,
     ) -> Result<String, EditError> {
+        for child in &mut children {
+            child.whole = Whole::No;
+        }
         if let Some((rule, input)) =
             self.walker
                 .select_constructor_rule(site, constructor, &children, request)?
@@ -43,53 +31,63 @@ impl Compiler<'_, '_> {
                     input.clone(),
                 ),
             )?;
-            return self.unravel_apply(&rule, children, input, forward);
+            return self.unravel_apply(&rule, children, input, forward, None);
+        }
+        if let Some((rule, input)) =
+            self.walker
+                .select_registered_record_rule(site, &children, request)?
+        {
+            return self.unravel_apply(&rule, children, input, forward, None);
+        }
+        if let Some((rule, input)) =
+            self.walker
+                .select_split_rule(site, Some(constructor), &mut children, request)?
+        {
+            return self.unravel_apply(&rule, children, input, forward, None);
         }
         if let Some((rule, input)) =
             self.walker.select_record_rule(site, &children, request)?
         {
-            return self.unravel_apply(&rule, children, input, forward);
+            return self.unravel_apply(&rule, children, input, forward, None);
         }
         let value = site.ty.as_ref().unwrap();
-        let types = children
-            .iter()
-            .map(|c| {
-                c.ty.clone().ok_or_else(|| {
-                    EditError::Unsupported("generated constructor needs concrete fields".into())
-                })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        if let Some((rule, input)) =
-            self.walker
-                .select_list_rule(site, constructor, &children, request)?
-        {
-            return self.unravel_apply(&rule, children, input, forward);
+        if children.iter().any(|child| child.ty.is_none()) {
+            return unsupported("generated constructor needs concrete fields");
         }
-        if request != &optional(value.clone()) {
-            return unsupported("generated constructor needs a registered unravel rule");
+        // A `Sensitivity` request for a list holds a `ListConstriction`,
+        // which the rule for `:` takes: the declared conversion reads it.
+        let held = match value {
+            Ty::Named(name, elements)
+                if name == "List"
+                    && elements.len() == 1
+                    && request == &constructor_rules::sensitivity_of(value) =>
+            {
+                Some(Ty::Named(
+                    "ListConstriction".into(),
+                    vec![constructor_rules::sensitivity_of(&elements[0])],
+                ))
+            }
+            _ => None,
+        };
+        if let Some((rule, input)) = self.walker.select_list_rule(
+            site,
+            constructor,
+            &children,
+            held.as_ref().unwrap_or(request),
+        )? {
+            let converter = held.map(|held| {
+                let conversion = knot_checker::annotation::unravel::Conversion::FromSensitivity;
+                self.converter(conversion, request, &held, forward)
+            });
+            return self.unravel_apply(&rule, children, input, forward, converter);
         }
-        if children.is_empty() {
-            return Ok(format!("if fits request ({forward} current) then Just (current, \\value -> fits request ({forward} value)) else Nothing"));
-        }
-        let rule = constructor_rules::exact_constructor_rule(constructor, &types);
-        let (rule, input) = self
-            .walker
-            .select_field_rule(site, &children, request, &[rule])?
-            .ok_or(EditError::RuleFailed)?;
-        self.unravel_apply(&rule, children, input, forward)
+        unsupported("generated constructor needs a registered unravel rule")
     }
-    pub(super) fn field(&mut self, site: Site, request: &Ty) -> Result<Node, EditError> {
-        if let Some(inner) = field_requests::payload(request) {
+    pub(super) fn maybe_request(&mut self, site: Site, request: &Ty) -> Result<Node, EditError> {
+        if let Some(inner) = maybe_requests::payload(request) {
             let child = self.emit(site, inner)?;
             let name = format!("{}Demand", child.unravel);
-            let result = Ty::Tuple(vec![
-                self.input.clone(),
-                Ty::Function(
-                    Box::new(self.input.clone()),
-                    Box::new(Ty::Named("Bool".into(), vec![])),
-                ),
-            ]);
-            self.declarations.push_str(&format!("{name} :: {} -> {} -> {} -> {}\n{name} input current request = case request of\n  NoRequest -> Just (current, \\_ -> True)\n  RequestField constraint -> {} input current constraint\n", Ty::feed(&self.input).source(), self.input.source(), request.source(), optional(result).source(), child.unravel));
+            self.declarations.push_str(&format!("{name} :: {} -> {} -> {} -> {}\n{name} input current request = case request of\n  NoRequest -> {}\n  JustRequest constraint -> {} input current constraint\n", Ty::feed(&self.input).source(), self.carried().source(), request.source(), optional(self.returned()).source(), self.keep("True"), child.unravel));
             return Ok(Node {
                 unravel: name,
                 ..child

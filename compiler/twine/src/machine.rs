@@ -75,12 +75,15 @@ pub use memo::CacheIndexStats;
 mod rerun;
 mod reuse;
 mod rows;
+mod start;
 use bindings::Bindings;
 pub use extension::ExtensionError;
 #[cfg(feature = "incremental")]
 pub use reuse::{CacheRetention, CollectionBudget, RetainedRoot};
 pub use rerun::{NewSession, Rerun, RerunReport};
 pub use reuse::{ReuseLimits, ReuseStats};
+use start::GlobalThunks;
+pub use start::Start;
 pub(crate) mod constructors;
 pub mod dependencies;
 mod inspection;
@@ -546,7 +549,7 @@ pub struct Session {
     thunks: Heap<Thunk>,
     values: Heap<Value>,
     envs: Heap<Env>,
-    globals: BTreeMap<Global, ThunkId>,
+    globals: GlobalThunks,
     memo: memo::Memo,
     evidence: evidence::Store,
     #[cfg(feature = "incremental")]
@@ -596,7 +599,11 @@ impl Session {
         self.current_source_origin(origin).unwrap_or(origin)
     }
     pub fn new(program: Arc<Program>, limits: Limits) -> Self {
-        Self::create(program, limits, Arc::new(HostRegistry::default()))
+        Self::create(
+            &Start::new(program),
+            limits,
+            Arc::new(HostRegistry::default()),
+        )
     }
     /// Link all host references before evaluation, including references in
     /// unused branches. The immutable registry stays alive with the session.
@@ -605,17 +612,17 @@ impl Session {
         limits: Limits,
         hosts: Arc<HostRegistry>,
     ) -> Result<Self, HostLinkError> {
-        for expr in &program.expressions {
-            if let Kind::Host(name, signature) = &expr.kind {
-                let f = hosts
-                    .function(name)
-                    .ok_or_else(|| HostLinkError::MissingFunction(name.clone()))?;
-                if f.signature != *signature {
-                    return Err(HostLinkError::SignatureMismatch(name.clone()));
-                }
-            }
-        }
-        Ok(Self::create(program, limits, hosts))
+        Self::start(&Start::new(program), limits, hosts)
+    }
+    /// Create the session that `with_hosts` creates for the program of
+    /// `start`, without reading the program again.
+    pub fn start(
+        start: &Start,
+        limits: Limits,
+        hosts: Arc<HostRegistry>,
+    ) -> Result<Self, HostLinkError> {
+        start.link_hosts(&hosts)?;
+        Ok(Self::create(start, limits, hosts))
     }
     /// Create a `Provenance::ResultOnly` session: one for a caller that reads
     /// the result of a run and never inspects how the session reached it.
@@ -653,7 +660,7 @@ impl Session {
             thunks: Default::default(),
             values: Default::default(),
             envs: Default::default(),
-            globals: BTreeMap::new(),
+            globals: Default::default(),
             #[cfg(feature = "incremental")]
             source_code: None,
             #[cfg(feature = "incremental")]
@@ -679,30 +686,6 @@ impl Session {
             tracking: None,
         };
         s.env(None, Bindings::Empty, None);
-        s
-    }
-    fn create(program: Arc<Program>, limits: Limits, hosts: Arc<HostRegistry>) -> Self {
-        let mut s = Self::empty(program, limits, hosts);
-        let env = 0;
-        let globals: Vec<_> = s
-            .program
-            .globals
-            .iter()
-            .map(|(g, e)| (g.clone(), *e))
-            .collect();
-        for (g, e) in globals {
-            let t = s.delay_expression(e, env);
-            s.globals.insert(g, t);
-        }
-        s.global_refs = s
-            .program
-            .expressions
-            .iter()
-            .map(|expr| match &expr.kind {
-                Kind::Global(g) => s.globals.get(g).copied(),
-                _ => None,
-            })
-            .collect();
         s
     }
     pub fn stats(&self) -> Stats {

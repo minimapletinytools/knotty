@@ -63,7 +63,9 @@ impl<'a> ParseState<'a> {
         self.skip_trivia()?;
         let interface = self.upper_ident_segment()?.node;
         self.skip_trivia()?;
-        let mut type_vars = vec![self.lower_ident()?.node];
+        // Each argument is a type atom: a variable, a type name, or a
+        // parenthesized type (`Constriction (Sensitivity a) a`).
+        let mut args = vec![self.type_atom()?];
         loop {
             let checkpoint = self.clone();
             self.skip_trivia()?;
@@ -71,17 +73,14 @@ impl<'a> ParseState<'a> {
                 *self = checkpoint;
                 break;
             }
-            if let Ok(v) = self.try_parse(Self::lower_ident) {
-                type_vars.push(v.node);
+            if let Ok(arg) = self.try_parse(Self::type_atom) {
+                args.push(arg);
             } else {
                 *self = checkpoint;
                 break;
             }
         }
-        Ok(Constraint {
-            interface,
-            type_vars,
-        })
+        Ok(Constraint { interface, args })
     }
 
     /// `T -> T -> T`, right-associative.
@@ -426,8 +425,7 @@ mod tests {
             sig.constraints,
             vec![Constraint {
                 interface: "Ord".to_string(),
-                type_vars: vec!["a".to_string()]
-            }]
+                args: vec![Type::Var("a".to_string())]}]
         );
     }
 
@@ -440,12 +438,10 @@ mod tests {
             vec![
                 Constraint {
                     interface: "Integral".to_string(),
-                    type_vars: vec!["a".to_string()]
-                },
+                    args: vec![Type::Var("a".to_string())]},
                 Constraint {
                     interface: "Num".to_string(),
-                    type_vars: vec!["b".to_string()]
-                },
+                    args: vec![Type::Var("b".to_string())]},
             ]
         );
         assert_eq!(
@@ -465,8 +461,7 @@ mod tests {
             sig.constraints,
             vec![Constraint {
                 interface: "Collection".to_string(),
-                type_vars: vec!["f".to_string()]
-            }]
+                args: vec![Type::Var("f".to_string())]}]
         );
         assert_eq!(
             sig.ty,

@@ -11,6 +11,8 @@ pub(super) struct CallPlan {
     inputs: Vec<TypeVarId>,
     output_id: TypeVarId,
     selected: std::sync::OnceLock<(usize, Ty)>,
+    /// The answer of `convert`, once it has searched.
+    converted: std::sync::OnceLock<Option<conversions::ConvertedCall>>,
     /// Whether the selected rule takes plain values, not feeds.
     plain: std::sync::atomic::AtomicBool,
 }
@@ -47,6 +49,7 @@ impl CallPlan {
             inputs,
             output_id: frame[0],
             selected: Default::default(),
+            converted: Default::default(),
             plain: Default::default(),
         })
     }
@@ -78,12 +81,36 @@ impl CheckedCall {
     pub fn select(&self) -> Result<(usize, Ty), EditError> {
         self.plan.select(self.rules.len())
     }
+    /// The error of a call for which `try_select` and `convert` found no
+    /// unravel. See `CallPlan::unselected`.
+    pub fn unselected(&self) -> EditError {
+        self.plan.unselected(self.rules.len())
+    }
+    /// The rule that takes the call's request as it is: its index and the
+    /// type of its input requests. `None` when no rule takes the request.
+    pub fn try_select(&self) -> Result<Option<(usize, Ty)>, EditError> {
+        self.plan.try_select(self.rules.len())
+    }
+    /// The rule that takes the call's request after one declared conversion.
+    /// See `CallPlan::convert`.
+    pub fn convert(&self) -> Result<Option<conversions::ConvertedCall>, EditError> {
+        self.plan.convert(self.rules.len())
+    }
     /// The number of inputs, and whether the selected rule takes plain values.
     pub fn shape(&self) -> (usize, bool) {
         (
             self.plan.inputs.len(),
             self.plan.plain.load(std::sync::atomic::Ordering::Relaxed),
         )
+    }
+    /// `Site::whole` of each input of the call for the requests that the rule
+    /// at `rule` returns, where `whole` is that of the call. See
+    /// `CallPlan::passes_request`.
+    pub fn passes_request(&self, rule: usize, whole: Whole) -> Vec<Whole> {
+        match whole {
+            Whole::No => vec![],
+            whole => self.plan.passes_request(rule, whole),
+        }
     }
     /// The selected rule's source, made to take feeds. See `feeds_rule`.
     pub fn with_feeds(&self, rule: &str) -> String {
@@ -117,9 +144,126 @@ impl CallPlan {
             .unwrap()
             .clone()
     }
+    /// Read the type of the rule at `rule` for the inputs that receive the
+    /// request of the call. An unravel whose request has a type variable for
+    /// its type cannot make a value of that type, so it returns the request
+    /// itself wherever its result has the variable:
+    ///
+    /// | Unravel | Input that receives the request |
+    /// | --- | --- |
+    /// | `🧶id :: a -> s -> Unravelled s` | the argument |
+    /// | `🧶fst :: (a, b) -> s -> Unravelled (s, Sensitivity b)` | element 0 of the argument |
+    /// | `🧶const`, of the same type | argument 0 |
+    ///
+    /// Returns `whole`, or the elements that have it, for such an input and
+    /// `Whole::No` for any other.
+    fn passes_request(&self, rule: usize, whole: Whole) -> Vec<Whole> {
+        use knot_checker::ty::Structure;
+        let mut sub = self.checked.substitution.clone();
+        let mut request = None;
+        let mut ty = self.scheme(&format!("rule{rule}")).ty;
+        while let Some(Structure::Fn(parameter, rest)) = sub.head_normal(ty) {
+            request = Some(parameter);
+            ty = rest;
+        }
+        let (Some(request), Some(Structure::App(_, answered))) = (request, sub.head_normal(ty))
+        else {
+            return vec![];
+        };
+        if sub.head_normal(request).is_some() {
+            return vec![];
+        }
+        let [answered] = answered.as_slice() else {
+            return vec![];
+        };
+        let request = sub.find(request);
+        let parts = match sub.head_normal(*answered) {
+            Some(Structure::Tuple(parts)) => parts,
+            _ => vec![],
+        };
+        let mut passed = |id| match sub.find(id) == request {
+            true => whole,
+            false => Whole::No,
+        };
+        if self.inputs.len() > 1 {
+            return parts.into_iter().map(passed).collect();
+        }
+        if parts.is_empty() {
+            return vec![passed(*answered)];
+        }
+        vec![Whole::elements(parts.into_iter().map(|part| passed(part) == Whole::Yes))]
+    }
     pub(super) fn select(&self, rule_count: usize) -> Result<(usize, Ty), EditError> {
-        self.try_select(rule_count)?
-            .ok_or_else(|| EditError::Unsupported("no compatible unravel annotation".into()))
+        match self.try_select(rule_count)? {
+            Some(selected) => Ok(selected),
+            None => Err(self.unselected(rule_count)),
+        }
+    }
+    /// The error of a call none of whose unravels takes the request, as it
+    /// is or after one declared conversion. Where an unravel takes a request
+    /// of a closed type that a `FromSensitivity` or `ToSensitivity` instance
+    /// would convert the request to, the message names that instance.
+    ///
+    /// | Request of the call | Request that the unravel takes | Instance |
+    /// | --- | --- | --- |
+    /// | `Sensitivity output` | `taken` | `FromSensitivity taken output` |
+    /// | `request` | `Sensitivity output` | `ToSensitivity request output` |
+    ///
+    /// The message names the instance that the program lacks: where an
+    /// instance of the Prelude matches the two types and its context does
+    /// not resolve, that is the first constraint of the context with no
+    /// instance (`knot_checker::annotation::unravel::missing_conversion`).
+    pub(super) fn unselected(&self, rule_count: usize) -> EditError {
+        use knot_checker::annotation::unravel::{missing_conversion, Conversion};
+        let mut sub = self.checked.substitution.clone();
+        let asked = self.scheme("request").ty;
+        let Ok(request) = Ty::read(&mut sub, asked) else {
+            return EditError::Unsupported("no compatible unravel annotation".into());
+        };
+        let structural = constructor_rules::sensitivity_of(&self.output);
+        let mut instances = Vec::new();
+        for i in 0..rule_count {
+            // The request is the last parameter of an unravel.
+            let mut parameters = Vec::new();
+            let mut ty = self.scheme(&format!("rule{i}")).ty;
+            while let Some(knot_checker::ty::Structure::Fn(parameter, rest)) = sub.head_normal(ty) {
+                parameters.push(parameter);
+                ty = rest;
+            }
+            let Some(&taken_id) = parameters.last() else {
+                continue;
+            };
+            let Ok(taken) = Ty::read(&mut sub, taken_id) else {
+                continue;
+            };
+            let (conversion, from) = if request == structural {
+                (Conversion::FromSensitivity, taken_id)
+            } else if taken == structural {
+                (Conversion::ToSensitivity, asked)
+            } else {
+                continue;
+            };
+            let Some(instance) = missing_conversion(
+                &mut sub.clone(),
+                &self.checked.instances_table,
+                conversion,
+                from,
+                self.output_id,
+            ) else {
+                continue;
+            };
+            if !instances.contains(&instance) {
+                instances.push(instance);
+            }
+        }
+        if instances.is_empty() {
+            return EditError::Unsupported("no compatible unravel annotation".into());
+        }
+        EditError::Unsupported(format!(
+            "no unravel of this call takes a request of the type {}: the call needs an instance {}",
+            request.display(),
+            instances.join(" or ")
+        ))
     }
     pub(super) fn try_select(&self, rule_count: usize) -> Result<Option<(usize, Ty)>, EditError> {
         if let Some(selected) = self.selected.get() {
@@ -151,6 +295,47 @@ impl CallPlan {
             .store(selected.plain, std::sync::atomic::Ordering::Relaxed);
         let _ = self.selected.set(result.clone());
         Ok(Some(result))
+    }
+    /// The rule that takes the request after one declared conversion
+    /// (`knot_checker::annotation::unravel::select_converted`), for a call
+    /// where `try_select` found no rule. `None` when no conversion leads to a
+    /// rule. The plan keeps the answer.
+    pub(super) fn convert(
+        &self,
+        rule_count: usize,
+    ) -> Result<Option<conversions::ConvertedCall>, EditError> {
+        if let Some(converted) = self.converted.get() {
+            return Ok(converted.clone());
+        }
+        let rules = (0..rule_count)
+            .map(|i| self.scheme(&format!("rule{i}")))
+            .collect::<Vec<_>>();
+        let found = knot_checker::annotation::unravel::select_converted(
+            &self.checked.substitution,
+            &self.checked.instances_table,
+            &self.checked.records,
+            &rules,
+            &self.inputs,
+            self.output_id,
+            self.scheme("request").ty,
+        )
+        .map_err(|e| EditError::Check(format!("{e:?}")))?;
+        let converted = match found {
+            Some(found) => {
+                let mut sub = found.selected.substitution.clone();
+                self.plain
+                    .store(found.selected.plain, std::sync::atomic::Ordering::Relaxed);
+                Some(conversions::ConvertedCall {
+                    conversion: found.conversion,
+                    request: Ty::read(&mut sub, found.request)?,
+                    rule: found.selected.index,
+                    input: Ty::read(&mut sub, found.selected.input_constraint)?,
+                })
+            }
+            None => None,
+        };
+        let _ = self.converted.set(converted.clone());
+        Ok(converted)
     }
     /// Only meaningful after a rule has been selected.
     pub(super) fn with_feeds(&self, rule: &str) -> String {
@@ -301,6 +486,7 @@ impl Walker<'_> {
                 scope: 0,
                 locked: true,
                 fixed: false,
+                whole: Whole::No,
                 ty: None,
             })
             .collect::<Vec<_>>();
@@ -339,6 +525,7 @@ impl Walker<'_> {
                 scope: 0,
                 locked: true,
                 fixed: true,
+                whole: Whole::No,
                 ty: None,
             };
             bodies.push(CallbackBody {

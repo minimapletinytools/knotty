@@ -367,12 +367,28 @@ fn rewrite_decl(
                 }
             }
         }
+        CDecl::DataFamily(..) => {}
+        CDecl::DataInstance(instance) => {
+            for t in instance.args.iter_mut() {
+                *t = substitute(t, expanded, errors, span);
+            }
+            for (_, arg_types) in instance.variants.iter_mut() {
+                for t in arg_types.iter_mut() {
+                    *t = substitute(t, expanded, errors, span);
+                }
+            }
+        }
         CDecl::Instance(inst) => {
             inst.targets = inst
                 .targets
                 .iter()
                 .map(|t| substitute(t, expanded, errors, span))
                 .collect();
+            for c in inst.constraints.iter_mut() {
+                for t in c.args.iter_mut() {
+                    *t = substitute(t, expanded, errors, span);
+                }
+            }
             for m in inst.methods.iter_mut() {
                 rewrite_fndef(m, expanded, errors);
             }

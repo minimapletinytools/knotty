@@ -311,6 +311,25 @@ impl PreparedOperations {
     pub fn start(&self, limits: Limits) -> Result<OperationSession, CallError> {
         self.start_with_hosts(limits, Arc::new(HostRegistry::default()))
     }
+    /// Start a session from `start`, which is the start of this program or
+    /// of the program that this one directly extends, and install the
+    /// extension in the second case. The session holds the globals and the
+    /// exports of a session that `PreparedOperations::start` returns. Keep
+    /// `start` to start each session without resolving the globals of the
+    /// extended program by name again.
+    pub fn start_from(
+        &self,
+        start: &twine::Start,
+        limits: Limits,
+    ) -> Result<OperationSession, CallError> {
+        let runtime = Session::start(start, limits, Arc::new(HostRegistry::default()))
+            .map_err(|e| CallError::HostLink(format!("{e:?}")))?;
+        let mut session = self.session(runtime);
+        if !Arc::ptr_eq(start.program(), &self.program) {
+            session.install(self)?;
+        }
+        Ok(session)
+    }
     /// Fork an exact checked baseline and install this direct extension. The
     /// baseline is never mutated. A bounded miss returns the consumed work;
     /// callers must deduct it before any fresh fallback. Wrong lineage and

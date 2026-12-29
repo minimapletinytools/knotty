@@ -9,7 +9,14 @@ const CanvasGeometry = (() => {
     polyline: ["points"], polygon: ["points"], path: ["commands"], text: ["x", "y", "font.size"],
   };
   const HANDLES = { nw: [0,0], n: [0.5,0], ne: [1,0], e: [1,0.5], se: [1,1], s: [0.5,1], sw: [0,1], w: [0,0.5] };
-  function model(node, bounds) {
+  // `own` is the matrix of the element's own transform. A group has no
+  // coordinates: its values are the offset of a move, measured outside `own`.
+  function model(node, bounds, own) {
+    if (node.kind === "group") {
+      if (!node.children.length || Math.abs(own.a*own.d-own.b*own.c)<1e-9) return null;
+      return { kind:"group", values:{dx:0,dy:0}, own:{a:own.a,b:own.b,c:own.c,d:own.d}, uniform:false, origin:[bounds.x,bounds.y],
+        bounds:{ x:bounds.x, y:bounds.y, width:bounds.width, height:bounds.height } };
+    }
     if (!FIELDS[node.kind]) return null;
     const values = Object.fromEntries(FIELDS[node.kind].map(f => [f, structuredClone(node.props[f])]));
     const uniform = node.kind === "circle" || node.kind === "text";
@@ -106,6 +113,7 @@ const CanvasGeometry = (() => {
     return { values, bounds:m.bounds };
   }
   function probes(m) {
+    if (m.kind==="group") return { moveX:{dx:1,dy:0}, moveY:{dx:0,dy:1} };
     const [ox,oy]=m.origin, factor=1.05;
     return {
       moveX: affine(m,1,1,1,0), moveY: affine(m,1,1,0,1),
@@ -114,6 +122,7 @@ const CanvasGeometry = (() => {
     };
   }
   function handles(m,caps) {
+    if (m.kind==="group") return [];
     const can=n=>Boolean(caps[n]?.editable), b=m.bounds, [ox,oy]=m.origin;
     return Object.entries(HANDLES).filter(([name,[hx,hy]])=>{
       if (m.uniform && name.length!==2) return false;
@@ -126,6 +135,11 @@ const CanvasGeometry = (() => {
     }).map(([name])=>name);
   }
   function drag(m,handle,dx,dy,caps,keepRatio=false) {
+    if (m.kind==="group") {
+      const {a,b,c,d}=m.own, area=a*d-b*c;
+      const x=caps.moveX?.editable?a*dx+c*dy:0, y=caps.moveY?.editable?b*dx+d*dy:0;
+      return { values:{dx:x,dy:y}, bounds:{...m.bounds,x:m.bounds.x+(d*x-c*y)/area,y:m.bounds.y+(a*y-b*x)/area} };
+    }
     if (handle==="move") {
       dx=caps.moveX?.editable?dx:0; dy=caps.moveY?.editable?dy:0;
       return { values:affine(m,1,1,dx,dy), bounds:{...m.bounds,x:m.bounds.x+dx,y:m.bounds.y+dy} };

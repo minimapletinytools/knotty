@@ -65,10 +65,10 @@ impl ShapeGeometry {
         }
         let fields = fields
             .iter()
-            .map(|(name, value)| format!("{name} = Just ({})", FieldValue::Float(*value).source()))
+            .map(|(name, value)| format!("{name} = exactly ({})", FieldValue::Float(*value).source()))
             .collect::<Vec<_>>()
             .join(", ");
-        Ok(format!("Constrictions.ShapeNodeRequest Constrictions.anyCommon (Constrictions.Request{constructor} Constrictions.any{constructor} {{ {fields} }})"))
+        Ok(format!("Sensitivity.Types.Node.ShapeNode Sensitivity.Types.Common.Any (Sensitivity.Types.Shape.{constructor}Shape Constrictions.any{constructor} {{ {fields} }})"))
     }
 }
 
@@ -134,7 +134,7 @@ impl Editor {
             let mut bindings = format!("tail0 = Prepend ({shape}) ExactEnd\n");
             for i in 0..count {
                 bindings.push_str(&format!(
-                    "tail{} = Prepend Constrictions.AnyNode tail{i}\n",
+                    "tail{} = Prepend Sensitivity.Types.Node.Any tail{i}\n",
                     i + 1
                 ));
             }
@@ -143,7 +143,7 @@ impl Editor {
             for (depth, index) in key.iter().enumerate().rev() {
                 container = container_request(
                     &frames[depth],
-                    &format!("Constrictions.slot {index} (Constrictions.ContainerNodeRequest ({container}))"),
+                    &format!("Constrictions.slot {index} (Sensitivity.Types.Node.ContainerNode ({container}))"),
                 )?;
             }
             let request = Request {
@@ -154,7 +154,7 @@ impl Editor {
                         .map(|l| format!("  {l}\n"))
                         .collect::<String>()
                 ),
-                type_name: "Constrictions.ContainerConstriction".into(),
+                type_name: "Sensitivity Types.Container".into(),
             };
             if self.engine.is_none() {
                 self.engine = Some(new_engine().map_err(|e| e.to_string())?);
@@ -202,9 +202,9 @@ impl Editor {
 fn container_request(node: &Value, children: &str) -> Result<String, String> {
     let transform = decode_field("transform", &node["props"]["transform"])?.source();
     let mut fields = vec![
-        format!("children = ({children})"),
+        format!("children = Sensitivity.List ({children})"),
         format!(
-            "common = Constrictions.anyCommon {{ transform = Just ({transform}) }}"
+            "common = Constrictions.anyCommon {{ transform = exactly ({transform}) }}"
         ),
     ];
     if node["kind"] == "svg" {
@@ -212,13 +212,13 @@ fn container_request(node: &Value, children: &str) -> Result<String, String> {
             .iter()
             .map(|name| {
                 Ok(format!(
-                    "{name} = Just ({})",
+                    "{name} = exactly ({})",
                     decode_field(name, &node["props"][name])?.source()
                 ))
             })
             .collect::<Result<Vec<_>, String>>()?;
         fields.push(format!(
-            "kind = Constrictions.ViewportKind Constrictions.anyViewport {{ {} }}",
+            "kind = Sensitivity.Types.ContainerKind.ViewportContainer Constrictions.anyViewport {{ {} }}",
             viewport.join(", ")
         ));
     }

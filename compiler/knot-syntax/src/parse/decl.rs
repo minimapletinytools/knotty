@@ -3,7 +3,9 @@
 //! shared by both a bare fragment (most of the test corpus) and a full module
 //! (which wraps this with a header and imports — see `module.rs`).
 
-use crate::ast::decl::{Assoc, Decl, Fixity, FixityDecl, FnDef, InstanceDecl, InterfaceDecl};
+use crate::ast::decl::{
+    Assoc, DataInstanceDecl, Decl, Fixity, FixityDecl, FnDef, InstanceDecl, InterfaceDecl,
+};
 use crate::ast::ty::Type;
 use crate::ast::ty::TypeSignature;
 use crate::error::{ErrorKind, ParseError};
@@ -76,8 +78,7 @@ impl<'a> ParseState<'a> {
         };
         self.skip_trivia()?;
         let decl = if self.peek_keyword("data") {
-            let (name, params, variants, deriving, fields) = self.type_decl()?;
-            Decl::TypeDecl(name, params, variants, deriving, fields)
+            self.data_decl()?
         } else if self.peek_keyword("type") {
             let (name, params, ty) = self.type_alias_decl()?;
             Decl::TypeAlias(name, params, ty)
@@ -91,6 +92,7 @@ impl<'a> ParseState<'a> {
         {
             Decl::Fixity(self.fixity_decl()?)
         } else {
+            self.reject_newtype_instance()?;
             let old_class = self.peek_keyword("interface");
             match self.fn_item(col) {
                 Ok(FnItem::Def(f)) => Decl::Fn(f),
@@ -248,6 +250,10 @@ impl<'a> ParseState<'a> {
         self.with_indent(|state| {
             let col = state.pos.col;
             loop {
+                state.reject_associated(
+                    "an associated family is not supported: declare a `data family` at the top \
+                     level of the module",
+                )?;
                 match state.fn_item(col)? {
                     FnItem::Sig(name, sig) => decl.methods.push((name, sig)),
                     FnItem::Def(mut f) => {
@@ -385,6 +391,12 @@ impl<'a> ParseState<'a> {
         if self.peek_keyword("alias") {
             return Err(self.alias_error("a type alias is declared with `type`, not `type alias`"));
         }
+        if self.peek_keyword("family") || self.peek_keyword("instance") {
+            return Err(self.alias_error(
+                "type synonym families are not supported: only data families exist, declared \
+                 with `data family` and `data instance`",
+            ));
+        }
         let name = self.upper_ident_segment()?.node;
         let params = self.type_params()?;
         self.skip_trivia()?;
@@ -413,6 +425,174 @@ impl<'a> ParseState<'a> {
         .fatal()
     }
 
+    /// A declaration that starts with `data`: a type, a data family or a data
+    /// instance.
+    fn data_decl(&mut self) -> Result<Decl, ParseError> {
+        let start = self.clone();
+        self.expect_keyword("data")?;
+        self.skip_trivia()?;
+        if self.peek_keyword("family") {
+            return self.data_family_decl();
+        }
+        if self.peek_keyword("instance") {
+            return self.data_instance_decl();
+        }
+        *self = start;
+        let (name, params, variants, deriving, fields) = self.type_decl()?;
+        Ok(Decl::TypeDecl(name, params, variants, deriving, fields))
+    }
+
+    /// `data family F a b`, with the cursor on `family`. The declaration ends
+    /// after its parameters: it takes no kind signature and no `where`.
+    fn data_family_decl(&mut self) -> Result<Decl, ParseError> {
+        self.expect_keyword("family")?;
+        self.skip_trivia()?;
+        let name = self.upper_ident_segment()?.node;
+        let mut params = Vec::new();
+        let mut end = self.clone();
+        loop {
+            self.skip_trivia()?;
+            if !self.starts_value_ident() || !self.continues_layout() || self.peek_keyword("where")
+            {
+                break;
+            }
+            params.push(self.lower_ident()?.node);
+            end = self.clone();
+        }
+        if !self.is_eof() && self.continues_layout() {
+            let message = if self.peek_keyword("where") {
+                "a data family has no `where`: closed families and GADT-style declarations \
+                 are not supported"
+            } else if self.peek() == Some(b'=') {
+                "a data family has no constructors of its own: declare them with \
+                 `data instance`"
+            } else {
+                "a data family takes only type variable names: kind signatures are not \
+                 supported, and every parameter has kind `Type`"
+            };
+            return Err(self.alias_error(message));
+        }
+        if params.is_empty() {
+            return Err(self.alias_error("a data family needs at least one type parameter"));
+        }
+        *self = end;
+        Ok(Decl::DataFamily(name, params))
+    }
+
+    /// `data instance F (T a) = Con a | ...`, with the cursor on `instance`.
+    fn data_instance_decl(&mut self) -> Result<Decl, ParseError> {
+        self.expect_keyword("instance")?;
+        self.skip_trivia()?;
+        let family = self.qualified_upper_start()?.node;
+        let mut args = Vec::new();
+        loop {
+            let checkpoint = self.clone();
+            self.skip_trivia()?;
+            if self.is_eof() || !self.continues_layout() {
+                *self = checkpoint;
+                break;
+            }
+            match self.type_atom() {
+                Ok(ty) => args.push(ty),
+                Err(err) if err.fatal => return Err(err),
+                Err(_) => {
+                    *self = checkpoint;
+                    break;
+                }
+            }
+        }
+        self.skip_trivia()?;
+        if self.peek_keyword("where") {
+            return Err(self.alias_error(
+                "GADT-style data instances are not supported: list the constructors after `=`",
+            ));
+        }
+        if self.peek() == Some(b':') && self.peek_at(1) == Some(b':') {
+            return Err(self.alias_error("kind signatures are not supported on a data instance"));
+        }
+        if self.peek() != Some(b'=') || self.peek_at(1) == Some(b'>') {
+            let message = if self.peek() == Some(b'=') {
+                "a data instance takes no context before its head"
+            } else {
+                "a data instance needs at least one constructor after `=`"
+            };
+            return Err(self.alias_error(message));
+        }
+        self.bump();
+        self.skip_trivia()?;
+        let (variants, fields) = self.data_variants()?;
+        let checkpoint = self.clone();
+        self.skip_trivia()?;
+        if self.peek_keyword("deriving") {
+            return Err(self.alias_error(
+                "a data instance takes no `deriving` clause: declare each class instance \
+                 with `instance`",
+            ));
+        }
+        *self = checkpoint;
+        Ok(Decl::DataInstance(DataInstanceDecl {
+            family,
+            args,
+            variants,
+            fields,
+        }))
+    }
+
+    /// Rejects `newtype instance`, which no other declaration can start with.
+    fn reject_newtype_instance(&self) -> Result<(), ParseError> {
+        if !self.peek_keyword("newtype") {
+            return Ok(());
+        }
+        let mut ahead = self.clone();
+        ahead.expect_keyword("newtype")?;
+        ahead.skip_trivia()?;
+        if ahead.peek_keyword("instance") {
+            return Err(self.alias_error(
+                "`newtype instance` is not supported: declare the instance with `data instance`",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Rejects a `data` or `type` declaration inside a class or instance body.
+    fn reject_associated(&self, message: &str) -> Result<(), ParseError> {
+        if self.peek_keyword("data") || self.peek_keyword("type") {
+            return Err(self.alias_error(message));
+        }
+        Ok(())
+    }
+
+    /// The constructors after the `=` of a `data` declaration or a data
+    /// instance, with the field names of a record's single constructor.
+    fn data_variants(&mut self) -> Result<(Vec<(String, Vec<Type>)>, Option<Vec<String>>), ParseError> {
+        let mut variants = vec![self.type_variant()?];
+        loop {
+            let checkpoint = self.clone();
+            self.skip_trivia()?;
+            if self.peek() != Some(b'|') {
+                *self = checkpoint;
+                break;
+            }
+            self.bump();
+            self.skip_trivia()?;
+            variants.push(self.type_variant()?);
+        }
+        if variants.len() > 1 {
+            if let Some((_, open)) = variants.iter().find_map(|v| v.2.as_ref()) {
+                return Err(ParseError::new(
+                    ErrorKind::Custom(
+                        "only a type with a single constructor may name its fields".to_string(),
+                    ),
+                    Span::new(*open, *open + 1),
+                )
+                .fatal());
+            }
+        }
+        let fields = variants[0].2.take().map(|(names, _)| names);
+        let variants = variants.into_iter().map(|(c, args, _)| (c, args)).collect();
+        Ok((variants, fields))
+    }
+
     fn type_decl(&mut self) -> Result<TypeDeclParts, ParseError> {
         self.expect_keyword("data")?;
         self.skip_trivia()?;
@@ -428,18 +608,7 @@ impl<'a> ParseState<'a> {
         }
         self.expect_byte(b'=')?;
         self.skip_trivia()?;
-        let mut variants = vec![self.type_variant()?];
-        loop {
-            let checkpoint = self.clone();
-            self.skip_trivia()?;
-            if self.peek() != Some(b'|') {
-                *self = checkpoint;
-                break;
-            }
-            self.bump();
-            self.skip_trivia()?;
-            variants.push(self.type_variant()?);
-        }
+        let (variants, fields) = self.data_variants()?;
         let checkpoint = self.clone();
         self.skip_trivia()?;
         let deriving = if self.peek_keyword("deriving") {
@@ -448,19 +617,6 @@ impl<'a> ParseState<'a> {
             *self = checkpoint;
             Vec::new()
         };
-        if variants.len() > 1 {
-            if let Some((_, open)) = variants.iter().find_map(|v| v.2.as_ref()) {
-                return Err(ParseError::new(
-                    ErrorKind::Custom(
-                        "only a type with a single constructor may name its fields".to_string(),
-                    ),
-                    Span::new(*open, *open + 1),
-                )
-                .fatal());
-            }
-        }
-        let fields = variants[0].2.take().map(|(names, _)| names);
-        let variants = variants.into_iter().map(|(c, args, _)| (c, args)).collect();
         Ok((name, params, variants, deriving, fields))
     }
 
@@ -568,8 +724,11 @@ impl<'a> ParseState<'a> {
                 methods: Vec::new(),
             });
         }
+        let associated = "an associated instance is not supported: declare a `data instance` \
+                          at the top level of the module";
         let methods = self.with_indent(|state| {
             let col = state.pos.col;
+            state.reject_associated(associated)?;
             let mut methods = vec![state.fn_decl(col)?];
             loop {
                 let checkpoint = state.clone();
@@ -578,6 +737,7 @@ impl<'a> ParseState<'a> {
                     *state = checkpoint;
                     break;
                 }
+                state.reject_associated(associated)?;
                 methods.push(state.fn_decl(col)?);
             }
             Ok(methods)
@@ -763,6 +923,95 @@ mod tests {
         }
         // Neither word is reserved.
         assert_eq!(decls("interface x = x\nalias = 1").len(), 2);
+    }
+
+    #[test]
+    fn data_family_declaration() {
+        let ds = decls("data family Edge from to\nx = 1");
+        assert_eq!(
+            ds[0],
+            Decl::DataFamily("Edge".to_string(), vec!["from".to_string(), "to".to_string()])
+        );
+        assert!(matches!(&ds[1], Decl::Fn(f) if f.name == "x"));
+        // `family` is not a reserved word.
+        assert_eq!(decls("family = 1\ninstances family = family").len(), 2);
+    }
+
+    #[test]
+    fn data_instance_declaration() {
+        let ds = decls(
+            "data instance Request (Tree a)\n  = Anywhere\n  | At (Request (Tree a)) (Request a)\nx = 1",
+        );
+        let Decl::DataInstance(instance) = &ds[0] else {
+            panic!("expected a data instance, got {:?}", ds[0])
+        };
+        let tree = Type::Named("Tree".to_string(), vec![Type::Var("a".to_string())]);
+        assert_eq!(instance.family, "Request");
+        assert_eq!(instance.args, vec![tree.clone()]);
+        assert_eq!(instance.variants.len(), 2);
+        assert_eq!(
+            instance.variants[1].1[0],
+            Type::Named("Request".to_string(), vec![tree])
+        );
+        assert_eq!(instance.fields, None);
+        assert_eq!(ds.len(), 2);
+
+        let ds = decls("data instance Families.Edge Int b = Edge { from :: Int, to :: b }");
+        let Decl::DataInstance(instance) = &ds[0] else {
+            panic!("expected a data instance")
+        };
+        assert_eq!(instance.family, "Families.Edge");
+        assert_eq!(instance.args.len(), 2);
+        assert_eq!(instance.fields, Some(vec!["from".to_string(), "to".to_string()]));
+    }
+
+    #[test]
+    fn family_forms_outside_the_subset_name_what_is_unsupported() {
+        for (src, hint) in [
+            ("newtype instance Request Int = Exactly Int", "`newtype instance` is not supported"),
+            ("type family Element c", "type synonym families are not supported"),
+            ("type instance Element (List a) = a", "type synonym families are not supported"),
+            ("data family Request a :: Type", "kind signatures are not supported"),
+            ("data family Request (a :: Type)", "kind signatures are not supported"),
+            ("data family Request a where", "closed families and GADT-style"),
+            ("data family Request a = Exactly a", "declare them with `data instance`"),
+            ("data family Request", "at least one type parameter"),
+            ("data instance Request Int = Exactly Int deriving (Eq)", "no `deriving` clause"),
+            ("data instance Request Int where\n  Exactly :: Int", "GADT-style data instances"),
+            ("data instance Request Int :: Type", "kind signatures are not supported"),
+            ("data instance Request Int", "at least one constructor"),
+            ("data instance Eq a => Request a = Exactly a", "no context"),
+            (
+                "instance Eq Shape where\n  data Request Shape = AnyShape",
+                "associated instance is not supported",
+            ),
+        ] {
+            let error = ParseState::new(src).parse_decls().unwrap_err();
+            assert!(error.render(src).contains(hint), "{}", error.render(src));
+        }
+        let class = "module Prelude where\nclass Container f where\n  data Element f\n";
+        let error = crate::parse_library(class).unwrap_err();
+        assert!(error.render(class).contains("associated family is not supported"));
+        // `newtype` is an ordinary name anywhere else.
+        assert_eq!(decls("newtype = 1").len(), 1);
+    }
+
+    #[test]
+    fn only_a_library_or_generated_module_declares_a_family_or_an_instance() {
+        for declaration in ["data family Request a", "data instance Request Int = Exactly Int"] {
+            let src = format!("module M where\n{declaration}\n");
+            let error = crate::parse(&src).unwrap_err();
+            assert!(
+                error.render(&src).contains("reserved for the standard library"),
+                "{}",
+                error.render(&src)
+            );
+            assert!(crate::parse_generated(&src).is_ok());
+            assert!(crate::parse_library(&src).is_ok());
+        }
+        // A generated module is a user module in every other way.
+        let class = "module M where\nclass Frob a where\n  frob :: a -> a\n";
+        assert!(crate::parse_generated(class).is_err());
     }
 
     #[test]

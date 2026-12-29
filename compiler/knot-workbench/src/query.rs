@@ -46,12 +46,26 @@ pub fn prepare_with_imports(
     registry: &dyn knot_canonical::ModuleRegistry,
     imports: &[&knot_checker::modules::CheckedInterface],
 ) -> Result<PreparedQuery, String> {
+    let ast = knot_syntax::parse(source).map_err(|e| e.render(source))?;
+    prepare_parsed(ast, source, target, expression, hosts, registry, imports)
+}
+
+/// `prepare_with_imports` for a module that the caller parsed, which lets
+/// `ModuleGraph::prepare_query` parse a generated module as the loader does.
+pub(crate) fn prepare_parsed(
+    mut ast: Module,
+    source: &str,
+    target: Span,
+    expression: &str,
+    hosts: &HostDeclarations,
+    registry: &dyn knot_canonical::ModuleRegistry,
+    imports: &[&knot_checker::modules::CheckedInterface],
+) -> Result<PreparedQuery, String> {
     let check = |ast: &Module| {
         let canonical = knot_canonical::canonicalize_module(ast, Some(registry))
             .map_err(|e| format!("{e:?}"))?;
         check_program_with_imports(&canonical, hosts, imports).map_err(|e| format!("{e:?}"))
     };
-    let mut ast = knot_syntax::parse(source).map_err(|e| e.render(source))?;
     let mut original = check(&ast)?;
     let mut counter = 0;
     let (selected, query_name) = loop {

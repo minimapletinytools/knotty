@@ -3,49 +3,66 @@ module DrawingUnravel where
 import Types
 import Constrictions
 
--- A distinct request type makes creation an explicit editableShapes policy.
--- Registering its constructor recipe does not enable growth on every Node list.
-data ShapeAdditions = ShapeAdditions (ListConstriction NodeConstriction)
+-- The request type of the second argument of `editableShapes`, the list that
+-- a new shape goes to. It is a type of its own because its `materialize`
+-- builds a shape: a rectangle, an ellipse or a circle with finite coordinates,
+-- a positive size and the default style. `materialize` of
+-- `ListConstriction (Sensitivity Node)` builds none, because the styles have
+-- no `Default` instance, so no other list of nodes grows by a written-out node.
+data ShapeAdditions = ShapeAdditions (ListConstriction (Sensitivity Node))
 
 finiteCoordinate :: Float -> Bool
 finiteCoordinate n = not (isNaN n || isInfinite n)
 
 instance Constriction ShapeAdditions (List Node) where
   fits (ShapeAdditions request) actual = fits request actual
-  materialize (ShapeAdditions request) = case request of
-    Prepend (ShapeNodeRequest _ (RequestRect box)) ExactEnd -> do
-      x <- box.x
-      y <- box.y
-      width <- box.width
-      height <- box.height
+  materialize request current = fittingOr request current (newShapes request)
+
+-- A function that takes a request for a number and returns the number that it
+-- names, or `Nothing` where the request is open.
+wantedNumber :: Sensitivity Float -> Maybe Float
+wantedNumber (Sensitivity.Float wanted) = wanted
+
+-- A function that takes a request for added shapes and returns the list of
+-- one new shape that the request names, or `Nothing` where the request names
+-- no rectangle, ellipse or circle that the drawing can add.
+newShapes :: ShapeAdditions -> Maybe (List Node)
+newShapes (ShapeAdditions request) = case request of
+    Prepend (Sensitivity.Types.Node.ShapeNode _ (Sensitivity.Types.Shape.RectShape wanted)) ExactEnd -> do
+      let box = openRect wanted
+      x <- wantedNumber box.x
+      y <- wantedNumber box.y
+      width <- wantedNumber box.width
+      height <- wantedNumber box.height
       if width > 0 && height > 0 && all finiteCoordinate [x, y, width, height]
       then pure [ShapeNode defaultCommon (RectShape Rect { x = x, y = y, width = width, height = height, rx = 0, ry = 0, fill = defaultFill, stroke = defaultStroke })] else Nothing
-    Prepend (ShapeNodeRequest _ (RequestEllipse oval)) ExactEnd -> do
-      cx <- oval.cx
-      cy <- oval.cy
-      rx <- oval.rx
-      ry <- oval.ry
+    Prepend (Sensitivity.Types.Node.ShapeNode _ (Sensitivity.Types.Shape.EllipseShape wanted)) ExactEnd -> do
+      let oval = openEllipse wanted
+      cx <- wantedNumber oval.cx
+      cy <- wantedNumber oval.cy
+      rx <- wantedNumber oval.rx
+      ry <- wantedNumber oval.ry
       if rx > 0 && ry > 0 && all finiteCoordinate [cx, cy, rx, ry]
       then pure [ShapeNode defaultCommon (EllipseShape Ellipse { cx = cx, cy = cy, rx = rx, ry = ry, fill = defaultFill, stroke = defaultStroke })] else Nothing
     _ -> do
       (cx, cy, r) <- circleAdditionArguments Feed { value = [], pinned = Nothing } (ShapeAdditions request)
       pure [ShapeNode defaultCommon (CircleShape Circle { cx = cx, cy = cy, r = r, fill = defaultFill, stroke = defaultStroke })]
 
-🧶editableShapes :: (Feed (List Node), Feed (List Node)) -> ListConstriction NodeConstriction -> Unravelled (ListConstriction NodeConstriction, ShapeAdditions)
+🧶editableShapes :: (Feed (List Node), Feed (List Node)) -> ListConstriction (Sensitivity Node) -> Unravelled (ListConstriction (Sensitivity Node), ShapeAdditions)
 🧶editableShapes (generated, additions) request = do
   (left, right) <- orSnag (splitListRequest (effectiveFeed generated) request)
   let wanted = ShapeAdditions right
   if pinAllows generated left && pinAllows additions wanted
   then Unravel (left, wanted) else Snag
 
-unravelShapeAdditions :: (Feed Node, Feed (List Node)) -> ShapeAdditions -> Unravelled (FieldConstriction NodeConstriction, FieldConstriction ShapeAdditions)
+unravelShapeAdditions :: (Feed Node, Feed (List Node)) -> ShapeAdditions -> Unravelled (Sensitivity Node, ShapeAdditions)
 unravelShapeAdditions _ (ShapeAdditions request) = case request of
-  AnyRemainder -> Unravel (NoRequest, NoRequest)
+  AnyRemainder -> Unravel (anything, ShapeAdditions AnyRemainder)
   ExactEnd -> Snag
-  Prepend head tail -> Unravel (RequestField head, RequestField (ShapeAdditions tail))
+  Prepend head tail -> Unravel (head, ShapeAdditions tail)
 
 -- One new circle per creation transaction. Existing slots are decomposed above;
--- only an empty suffix is materialized. Reuse the circle's normal reverse rule
+-- only an empty suffix is materialized. Call the unravel of `circle`
 -- with a fixed factory seed, then materialize the resulting constructor value.
 circleAdditionArguments :: Feed (List Node) -> ShapeAdditions -> Maybe (Float, Float, Float)
 circleAdditionArguments input (ShapeAdditions request) = case input.value of
@@ -56,19 +73,21 @@ circleAdditionArguments input (ShapeAdditions request) = case input.value of
       let y = Feed { value = 0.0, pinned = Nothing }
       let radius = Feed { value = 10.0, pinned = Nothing }
       (rx, ry, rr) <- unravelledToMaybe (🧶circle (x, y, radius) wanted)
-      cx <- chooseExact x rx
-      cy <- chooseExact y ry
-      r <- chooseExact radius rr
+      cx <- materialize rx (Just x.value)
+      cy <- materialize ry (Just y.value)
+      r <- materialize rr (Just radius.value)
       if r > 0 && all finiteCoordinate [cx, cy, r]
       then Just (cx, cy, r) else Nothing
     _ -> Nothing
 
 -- A colour back to hue, saturation and lightness. A grey has no hue, so the
--- hue is left as it is and the saturation becomes zero.
-🧶hsl :: (Feed Float, Feed Float, Feed Float) -> Maybe Color -> Unravelled (Maybe Float, Maybe Float, Maybe Float)
-🧶hsl _ request = case request of
-  Nothing -> Unravel (Nothing, Nothing, Nothing)
-  Just (Rgb red green blue) ->
+-- hue is left as it is and the saturation becomes zero. A request that names
+-- only some of the channels snags: they give no hue.
+🧶hsl :: (Feed Float, Feed Float, Feed Float) -> Sensitivity Color -> Unravelled (Sensitivity Float, Sensitivity Float, Sensitivity Float)
+🧶hsl _ request = case sensitivityWanted request of
+  Nothing -> Snag
+  Just Nothing -> Unravel (anything, anything, anything)
+  Just (Just (Rgb red green blue)) ->
     let r = fromIntegral red / 255
         g = fromIntegral green / 255
         b = fromIntegral blue / 255
@@ -80,482 +99,451 @@ circleAdditionArguments input (ShapeAdditions request) = case input.value of
                else if high == g then (b - r) / chroma + 2
                else (r - g) / chroma + 4
         hue = 60 * (if turn < 0 then turn + 6 else turn)
-    in if chroma == 0 then Unravel (Nothing, Just 0, Just lightness)
-       else Unravel (Just hue, Just (chroma / (1 - abs (2 * lightness - 1))), Just lightness)
+    in if chroma == 0 then Unravel (anything, exactly 0, exactly lightness)
+       else Unravel (exactly hue, exactly (chroma / (1 - abs (2 * lightness - 1))), exactly lightness)
 
--- Raw materialized constructors retain normal field routes on later edits.
-unravelShapeNode :: (Feed Common, Feed Shape) -> NodeConstriction -> Unravelled (CommonConstriction, ShapeConstriction)
-unravelShapeNode _ request = case request of
-  AnyNode -> Unravel (anyCommon, AnyShape)
-  ShapeNodeRequest common shape -> Unravel (common, shape)
-  _ -> Snag
+-- Each unravel below routes a request to the arguments that the source has. The
+-- engine checks the fixed constructor defaults and the pins before it returns an
+-- edit.
 
-unravelCircleShape :: Circle -> ShapeConstriction -> Unravelled CircleConstriction
-unravelCircleShape _ request = case request of
-  AnyShape -> Unravel anyCircle
-  RequestCircle circle -> Unravel circle
-  _ -> Snag
+-- A function that returns True if the plain node that a shape function makes fits
+-- the parts of a request that no argument of the shape function sets: a fill, a
+-- stroke, an id. `rest` is the request for the shape with the function's own
+-- arguments left open. Where it returns False the unravel returns `Snag`, and the
+-- engine can lash a setter.
+plainEnough :: Sensitivity Common -> Sensitivity Shape -> Shape -> Bool
+plainEnough common rest plain = fits (Sensitivity.Types.Node.ShapeNode common rest) (ShapeNode defaultCommon plain)
 
-unravelRectShape :: Rect -> ShapeConstriction -> Unravelled RectConstriction
-unravelRectShape _ request = case request of
-  AnyShape -> Unravel anyRect
-  RequestRect rect -> Unravel rect
-  _ -> Snag
-
-unravelEllipseShape :: Ellipse -> ShapeConstriction -> Unravelled EllipseConstriction
-unravelEllipseShape _ request = case request of
-  AnyShape -> Unravel anyEllipse
-  RequestEllipse ellipse -> Unravel ellipse
-  _ -> Snag
-
--- Rules route requests to existing source arguments. Fixed constructor defaults
--- and pins are checked by the engine before any source is published.
-
--- A shape function answers for its own arguments only. Anything else a request
--- asks for (a fill, a stroke, an id) has to hold already for the plain node the
--- function makes; if it does not, the rule snags, and a setter can be lashed on.
--- `rest` is the request with the function's own arguments left open.
-plainEnough :: CommonConstriction -> ShapeConstriction -> Shape -> Bool
-plainEnough common rest plain = fits (ShapeNodeRequest common rest) (ShapeNode defaultCommon plain)
-
-🧶rect :: (Feed Float, Feed Float, Feed Float, Feed Float) -> NodeConstriction -> Unravelled (Maybe Float, Maybe Float, Maybe Float, Maybe Float)
+🧶rect :: (Feed Float, Feed Float, Feed Float, Feed Float) -> Sensitivity Node -> Unravelled (Sensitivity Float, Sensitivity Float, Sensitivity Float, Sensitivity Float)
 🧶rect _ request = case request of
-  AnyNode -> Unravel (Nothing, Nothing, Nothing, Nothing)
-  ShapeNodeRequest common geometry -> case geometry of
-    AnyShape -> Unravel (Nothing, Nothing, Nothing, Nothing)
-    RequestRect r ->
-      if plainEnough common (RequestRect r { x = Nothing, y = Nothing, width = Nothing, height = Nothing }) (RectShape Rect { x = 0, y = 0, width = 0, height = 0, rx = 0, ry = 0, fill = defaultFill, stroke = defaultStroke })
+  Sensitivity.Types.Node.Any -> Unravel (anything, anything, anything, anything)
+  Sensitivity.Types.Node.ShapeNode common geometry -> case geometry of
+    Sensitivity.Types.Shape.Any -> Unravel (anything, anything, anything, anything)
+    Sensitivity.Types.Shape.RectShape wanted ->
+      let r = openRect wanted in
+      if plainEnough common (Sensitivity.Types.Shape.RectShape r { x = anything, y = anything, width = anything, height = anything }) (RectShape Rect { x = 0, y = 0, width = 0, height = 0, rx = 0, ry = 0, fill = defaultFill, stroke = defaultStroke })
       then Unravel (r.x, r.y, r.width, r.height) else Snag
     _ -> Snag
   _ -> Snag
 
-🧶rounded_rect :: (Feed Float, Feed Float, Feed Float, Feed Float, Feed Float) -> NodeConstriction -> Unravelled (Maybe Float, Maybe Float, Maybe Float, Maybe Float, Maybe Float)
+🧶rounded_rect :: (Feed Float, Feed Float, Feed Float, Feed Float, Feed Float) -> Sensitivity Node -> Unravelled (Sensitivity Float, Sensitivity Float, Sensitivity Float, Sensitivity Float, Sensitivity Float)
 🧶rounded_rect _ request = case request of
-  AnyNode -> Unravel (Nothing, Nothing, Nothing, Nothing, Nothing)
-  ShapeNodeRequest _ geometry -> case geometry of
-    AnyShape -> Unravel (Nothing, Nothing, Nothing, Nothing, Nothing)
-    RequestRect r -> case merge r.rx r.ry of
-      Nothing -> Snag
-      Just radius -> Unravel (r.x, r.y, r.width, r.height, radius)
+  Sensitivity.Types.Node.Any -> Unravel (anything, anything, anything, anything, anything)
+  Sensitivity.Types.Node.ShapeNode _ geometry -> case geometry of
+    Sensitivity.Types.Shape.Any -> Unravel (anything, anything, anything, anything, anything)
+    Sensitivity.Types.Shape.RectShape wanted ->
+      let r = openRect wanted in
+      case merge r.rx r.ry of
+        Nothing -> Snag
+        Just radius -> Unravel (r.x, r.y, r.width, r.height, radius)
     _ -> Snag
   _ -> Snag
 
-🧶circle :: (Feed Float, Feed Float, Feed Float) -> NodeConstriction -> Unravelled (Maybe Float, Maybe Float, Maybe Float)
+🧶circle :: (Feed Float, Feed Float, Feed Float) -> Sensitivity Node -> Unravelled (Sensitivity Float, Sensitivity Float, Sensitivity Float)
 🧶circle _ request = case request of
-  AnyNode -> Unravel (Nothing, Nothing, Nothing)
-  ShapeNodeRequest common geometry -> case geometry of
-    AnyShape -> Unravel (Nothing, Nothing, Nothing)
-    RequestCircle r ->
-      if plainEnough common (RequestCircle r { cx = Nothing, cy = Nothing, r = Nothing }) (CircleShape Circle { cx = 0, cy = 0, r = 0, fill = defaultFill, stroke = defaultStroke })
+  Sensitivity.Types.Node.Any -> Unravel (anything, anything, anything)
+  Sensitivity.Types.Node.ShapeNode common geometry -> case geometry of
+    Sensitivity.Types.Shape.Any -> Unravel (anything, anything, anything)
+    Sensitivity.Types.Shape.CircleShape wanted ->
+      let r = openCircle wanted in
+      if plainEnough common (Sensitivity.Types.Shape.CircleShape r { cx = anything, cy = anything, r = anything }) (CircleShape Circle { cx = 0, cy = 0, r = 0, fill = defaultFill, stroke = defaultStroke })
       then Unravel (r.cx, r.cy, r.r) else Snag
     _ -> Snag
   _ -> Snag
 
-🧶ellipse :: (Feed Float, Feed Float, Feed Float, Feed Float) -> NodeConstriction -> Unravelled (Maybe Float, Maybe Float, Maybe Float, Maybe Float)
+🧶ellipse :: (Feed Float, Feed Float, Feed Float, Feed Float) -> Sensitivity Node -> Unravelled (Sensitivity Float, Sensitivity Float, Sensitivity Float, Sensitivity Float)
 🧶ellipse _ request = case request of
-  AnyNode -> Unravel (Nothing, Nothing, Nothing, Nothing)
-  ShapeNodeRequest common geometry -> case geometry of
-    AnyShape -> Unravel (Nothing, Nothing, Nothing, Nothing)
-    RequestEllipse r ->
-      if plainEnough common (RequestEllipse r { cx = Nothing, cy = Nothing, rx = Nothing, ry = Nothing }) (EllipseShape Ellipse { cx = 0, cy = 0, rx = 0, ry = 0, fill = defaultFill, stroke = defaultStroke })
+  Sensitivity.Types.Node.Any -> Unravel (anything, anything, anything, anything)
+  Sensitivity.Types.Node.ShapeNode common geometry -> case geometry of
+    Sensitivity.Types.Shape.Any -> Unravel (anything, anything, anything, anything)
+    Sensitivity.Types.Shape.EllipseShape wanted ->
+      let r = openEllipse wanted in
+      if plainEnough common (Sensitivity.Types.Shape.EllipseShape r { cx = anything, cy = anything, rx = anything, ry = anything }) (EllipseShape Ellipse { cx = 0, cy = 0, rx = 0, ry = 0, fill = defaultFill, stroke = defaultStroke })
       then Unravel (r.cx, r.cy, r.rx, r.ry) else Snag
     _ -> Snag
   _ -> Snag
 
-🧶line :: (Feed Float, Feed Float, Feed Float, Feed Float) -> NodeConstriction -> Unravelled (Maybe Float, Maybe Float, Maybe Float, Maybe Float)
+🧶line :: (Feed Float, Feed Float, Feed Float, Feed Float) -> Sensitivity Node -> Unravelled (Sensitivity Float, Sensitivity Float, Sensitivity Float, Sensitivity Float)
 🧶line _ request = case request of
-  AnyNode -> Unravel (Nothing, Nothing, Nothing, Nothing)
-  ShapeNodeRequest common geometry -> case geometry of
-    AnyShape -> Unravel (Nothing, Nothing, Nothing, Nothing)
-    RequestLine r ->
-      if plainEnough common (RequestLine r { x1 = Nothing, y1 = Nothing, x2 = Nothing, y2 = Nothing }) (LineShape Line { x1 = 0, y1 = 0, x2 = 0, y2 = 0, stroke = defaultStroke })
+  Sensitivity.Types.Node.Any -> Unravel (anything, anything, anything, anything)
+  Sensitivity.Types.Node.ShapeNode common geometry -> case geometry of
+    Sensitivity.Types.Shape.Any -> Unravel (anything, anything, anything, anything)
+    Sensitivity.Types.Shape.LineShape wanted ->
+      let r = openLine wanted in
+      if plainEnough common (Sensitivity.Types.Shape.LineShape r { x1 = anything, y1 = anything, x2 = anything, y2 = anything }) (LineShape Line { x1 = 0, y1 = 0, x2 = 0, y2 = 0, stroke = defaultStroke })
       then Unravel (r.x1, r.y1, r.x2, r.y2) else Snag
     _ -> Snag
   _ -> Snag
 
-🧶text :: (Feed Float, Feed Float, Feed String) -> NodeConstriction -> Unravelled (Maybe Float, Maybe Float, Maybe String)
+🧶text :: (Feed Float, Feed Float, Feed String) -> Sensitivity Node -> Unravelled (Sensitivity Float, Sensitivity Float, Sensitivity String)
 🧶text _ request = case request of
-  AnyNode -> Unravel (Nothing, Nothing, Nothing)
-  ShapeNodeRequest common geometry -> case geometry of
-    AnyShape -> Unravel (Nothing, Nothing, Nothing)
-    RequestText r ->
-      if plainEnough common (RequestText r { x = Nothing, y = Nothing, content = Nothing }) (TextShape Text { x = 0, y = 0, content = "", font = defaultFont, fill = defaultFill, stroke = defaultStroke })
+  Sensitivity.Types.Node.Any -> Unravel (anything, anything, anything)
+  Sensitivity.Types.Node.ShapeNode common geometry -> case geometry of
+    Sensitivity.Types.Shape.Any -> Unravel (anything, anything, anything)
+    Sensitivity.Types.Shape.TextShape wanted ->
+      let r = openText wanted in
+      if plainEnough common (Sensitivity.Types.Shape.TextShape r { x = anything, y = anything, content = anything }) (TextShape Text { x = 0, y = 0, content = "", font = defaultFont, fill = defaultFill, stroke = defaultStroke })
       then Unravel (r.x, r.y, r.content) else Snag
     _ -> Snag
   _ -> Snag
 
--- Exact list requests preserve the original number of source elements. Growth
--- still needs the engine's prepared-draft protocol; it is not silently invented.
-exactList :: Maybe (List a) -> ListConstriction (Maybe a)
-exactList request = case request of
-  Nothing -> AnyRemainder
-  Just values -> exactItems values
-
-exactItems :: List a -> ListConstriction (Maybe a)
-exactItems values = case values of
-  [] -> ExactEnd
-  x : xs -> Prepend (Just x) (exactItems xs)
-
-data PointConstriction = PointConstriction { x :: Maybe Float, y :: Maybe Float }
-instance Constriction PointConstriction Point
-
-pointList :: Maybe (List Point) -> ListConstriction PointConstriction
-pointList request = case request of
-  Nothing -> AnyRemainder
-  Just values -> pointItems values
-
-pointItems :: List Point -> ListConstriction PointConstriction
-pointItems values = case values of
-  [] -> ExactEnd
-  p : ps -> Prepend PointConstriction { x = Just p.x, y = Just p.y } (pointItems ps)
-
-🧶polyline :: List Point -> NodeConstriction -> Unravelled (ListConstriction PointConstriction)
+🧶polyline :: List Point -> Sensitivity Node -> Unravelled (ListConstriction (Sensitivity Point))
 🧶polyline _ request = case request of
-  AnyNode -> Unravel AnyRemainder
-  ShapeNodeRequest _ geometry -> case geometry of
-    AnyShape -> Unravel AnyRemainder
-    RequestPolyline r -> Unravel (pointList r.points)
+  Sensitivity.Types.Node.Any -> Unravel AnyRemainder
+  Sensitivity.Types.Node.ShapeNode _ geometry -> case geometry of
+    Sensitivity.Types.Shape.Any -> Unravel AnyRemainder
+    Sensitivity.Types.Shape.PolylineShape r -> Unravel (listRequest (openPolyline r).points)
     _ -> Snag
   _ -> Snag
 
-🧶polygon :: List Point -> NodeConstriction -> Unravelled (ListConstriction PointConstriction)
+🧶polygon :: List Point -> Sensitivity Node -> Unravelled (ListConstriction (Sensitivity Point))
 🧶polygon _ request = case request of
-  AnyNode -> Unravel AnyRemainder
-  ShapeNodeRequest _ geometry -> case geometry of
-    AnyShape -> Unravel AnyRemainder
-    RequestPolyline r -> Unravel (pointList r.points)
+  Sensitivity.Types.Node.Any -> Unravel AnyRemainder
+  Sensitivity.Types.Node.ShapeNode _ geometry -> case geometry of
+    Sensitivity.Types.Shape.Any -> Unravel AnyRemainder
+    Sensitivity.Types.Shape.PolylineShape r -> Unravel (listRequest (openPolyline r).points)
     _ -> Snag
   _ -> Snag
 
-🧶path :: List PathCommand -> NodeConstriction -> Unravelled (ListConstriction (Maybe PathCommand))
+🧶path :: List PathCommand -> Sensitivity Node -> Unravelled (ListConstriction (Sensitivity PathCommand))
 🧶path _ request = case request of
-  AnyNode -> Unravel AnyRemainder
-  ShapeNodeRequest _ geometry -> case geometry of
-    AnyShape -> Unravel AnyRemainder
-    RequestPath r -> Unravel (exactList r.commands)
+  Sensitivity.Types.Node.Any -> Unravel AnyRemainder
+  Sensitivity.Types.Node.ShapeNode _ geometry -> case geometry of
+    Sensitivity.Types.Shape.Any -> Unravel AnyRemainder
+    Sensitivity.Types.Shape.PathShape r -> Unravel (listRequest (openPath r).commands)
     _ -> Snag
   _ -> Snag
 
-🧶group :: List Node -> NodeConstriction -> Unravelled (ListConstriction NodeConstriction)
+🧶group :: List Node -> Sensitivity Node -> Unravelled (ListConstriction (Sensitivity Node))
 🧶group _ request = case request of
-  AnyNode -> Unravel AnyRemainder
-  ContainerNodeRequest r -> Unravel r.children
+  Sensitivity.Types.Node.Any -> Unravel AnyRemainder
+  Sensitivity.Types.Node.ContainerNode r -> Unravel (listRequest (openContainer r).children)
   _ -> Snag
 
-🧶svg :: (Feed Float, Feed Float, Feed (List Node)) -> ContainerConstriction -> Unravelled (Maybe Float, Maybe Float, ListConstriction NodeConstriction)
-🧶svg _ request = case request.kind of
-  AnyKind -> Unravel (Nothing, Nothing, request.children)
-  ViewportKind r -> Unravel (r.width, r.height, request.children)
-  GroupKind -> Snag
+🧶svg :: (Feed Float, Feed Float, Feed (List Node)) -> Sensitivity Container -> Unravelled (Sensitivity Float, Sensitivity Float, ListConstriction (Sensitivity Node))
+🧶svg _ request =
+  let container = openContainer request
+      children = listRequest container.children in
+  case container.kind of
+    Sensitivity.Types.ContainerKind.Any -> Unravel (anything, anything, children)
+    Sensitivity.Types.ContainerKind.ViewportContainer r ->
+      let viewport = openViewport r in Unravel (viewport.width, viewport.height, children)
+    Sensitivity.Types.ContainerKind.Group -> Snag
 
-🧶nested_svg :: (Feed Float, Feed Float, Feed (List Node)) -> NodeConstriction -> Unravelled (Maybe Float, Maybe Float, ListConstriction NodeConstriction)
+🧶nested_svg :: (Feed Float, Feed Float, Feed (List Node)) -> Sensitivity Node -> Unravelled (Sensitivity Float, Sensitivity Float, ListConstriction (Sensitivity Node))
 🧶nested_svg inputs request = case request of
-  AnyNode -> Unravel (Nothing, Nothing, AnyRemainder)
-  ContainerNodeRequest r -> 🧶svg inputs r
+  Sensitivity.Types.Node.Any -> Unravel (anything, anything, AnyRemainder)
+  Sensitivity.Types.Node.ContainerNode r -> 🧶svg inputs r
   _ -> Snag
 
-🧶set_view_box :: (Feed Float, Feed Float, Feed Float, Feed Float, Feed Container) -> ContainerConstriction -> Unravelled (Maybe Float, Maybe Float, Maybe Float, Maybe Float, ContainerConstriction)
-🧶set_view_box _ request = case request.kind of
-  ViewportKind r -> case r.viewBox of
-    Just (Just b) -> Unravel (Just b.minX, Just b.minY, Just b.width, Just b.height, request { kind = ViewportKind r { viewBox = Nothing } })
-    Just Nothing -> Snag
-    Nothing -> Unravel (Nothing, Nothing, Nothing, Nothing, request)
-  _ -> Unravel (Nothing, Nothing, Nothing, Nothing, request)
+-- A function that takes a request for a container and returns the request for
+-- its view box, and the request for the container with the view box left open.
+viewBoxRequest :: Sensitivity Container -> (Sensitivity (Maybe ViewBox), Sensitivity Container)
+viewBoxRequest request =
+  let container = openContainer request in
+  case container.kind of
+    Sensitivity.Types.ContainerKind.ViewportContainer r ->
+      let viewport = openViewport r in
+      (viewport.viewBox, container { kind = Sensitivity.Types.ContainerKind.ViewportContainer viewport { viewBox = anything } })
+    _ -> (anything, request)
 
--- A shared style setter can affect several descendants. Merge equal requests;
--- reject incompatible ones instead of arbitrarily choosing one child.
-merge :: Eq a => Maybe a -> Maybe a -> Maybe (Maybe a)
-merge left right = case (left, right) of
-  (Nothing, _) -> Just right
-  (_, Nothing) -> Just left
-  (Just a, Just b) -> if a == b then Just left else Nothing
+🧶set_view_box :: (Feed Float, Feed Float, Feed Float, Feed Float, Feed Container) -> Sensitivity Container -> Unravelled (Sensitivity Float, Sensitivity Float, Sensitivity Float, Sensitivity Float, Sensitivity Container)
+🧶set_view_box _ request =
+  let (viewBox, rest) = viewBoxRequest request in
+  case viewBox of
+    Sensitivity.Prelude.Maybe.Just r -> let b = openViewBox r in Unravel (b.minX, b.minY, b.width, b.height, rest)
+    Sensitivity.Prelude.Maybe.Nothing -> Snag
+    Sensitivity.Prelude.Maybe.Any -> Unravel (anything, anything, anything, anything, request)
 
-extract :: Eq a => (ShapeConstriction -> (Maybe a, ShapeConstriction)) -> NodeConstriction -> Maybe (Maybe a, NodeConstriction)
+-- A shared style setter can affect several descendants. Merge requests for
+-- the same value; reject incompatible ones instead of arbitrarily choosing
+-- one child.
+--
+-- | The two requests | `merge` returns |
+-- | --- | --- |
+-- | one is open | `Just` the other |
+-- | both name the same value | `Just` that request |
+-- | they name two values | `Nothing` |
+-- | neither is open, and one leaves a part of the value open | `Nothing` |
+merge :: (Eq a, FromSensitivity (Maybe a) a) => Sensitivity a -> Sensitivity a -> Maybe (Sensitivity a)
+merge left right = case (sensitivityWanted left, sensitivityWanted right) of
+  (Just Nothing, _) -> Just right
+  (_, Just Nothing) -> Just left
+  (Just (Just a), Just (Just b)) -> if a == b then Just left else Nothing
+  _ -> Nothing
+
+-- A function that takes the request that one property setter answers for out
+-- of the request for a node, and out of the request for each descendant of a
+-- container. `take` returns the request for the property of one shape and the
+-- request for the shape with that property left open. The result is the
+-- merged request for the property and the request for the rest of the node,
+-- or `Nothing` where two descendants ask for different values.
+extract :: (Eq a, Sensitive a, FromSensitivity (Maybe a) a) => (Sensitivity Shape -> (Sensitivity a, Sensitivity Shape)) -> Sensitivity Node -> Maybe (Sensitivity a, Sensitivity Node)
 extract take request = case request of
-  AnyNode -> Just (Nothing, AnyNode)
-  ShapeNodeRequest common geometry ->
-    let (value, rest) = take geometry in Just (value, ShapeNodeRequest common rest)
-  ContainerNodeRequest container -> case extractChildren take container.children of
-    Nothing -> Nothing
-    Just (value, children) -> Just (value, ContainerNodeRequest container { children = children })
+  Sensitivity.Types.Node.Any -> Just (anything, request)
+  Sensitivity.Types.Node.ShapeNode common geometry ->
+    let (value, rest) = take geometry in Just (value, Sensitivity.Types.Node.ShapeNode common rest)
+  Sensitivity.Types.Node.ContainerNode r ->
+    let container = openContainer r in
+    case extractChildren take (listRequest container.children) of
+      Nothing -> Nothing
+      Just (value, children) -> Just (value, Sensitivity.Types.Node.ContainerNode container { children = Sensitivity.List children })
 
-extractChildren :: Eq a => (ShapeConstriction -> (Maybe a, ShapeConstriction)) -> ListConstriction NodeConstriction -> Maybe (Maybe a, ListConstriction NodeConstriction)
+extractChildren :: (Eq a, Sensitive a, FromSensitivity (Maybe a) a) => (Sensitivity Shape -> (Sensitivity a, Sensitivity Shape)) -> ListConstriction (Sensitivity Node) -> Maybe (Sensitivity a, ListConstriction (Sensitivity Node))
 extractChildren take children = case children of
-  AnyRemainder -> Just (Nothing, AnyRemainder)
-  ExactEnd -> Just (Nothing, ExactEnd)
+  AnyRemainder -> Just (anything, AnyRemainder)
+  ExactEnd -> Just (anything, ExactEnd)
   Prepend node rest -> case (extract take node, extractChildren take rest) of
     (Just (a, nodeRest), Just (b, tailRest)) -> case merge a b of
       Nothing -> Nothing
       Just value -> Just (value, Prepend nodeRest tailRest)
     _ -> Nothing
 
-fillPaint :: ShapeConstriction -> (Maybe (Paint), ShapeConstriction)
-fillPaint geometry = case geometry of
-  RequestRect r -> (r.fill.paint, RequestRect r { fill.paint = Nothing })
-  RequestCircle r -> (r.fill.paint, RequestCircle r { fill.paint = Nothing })
-  RequestEllipse r -> (r.fill.paint, RequestEllipse r { fill.paint = Nothing })
-  RequestPolyline r -> (r.fill.paint, RequestPolyline r { fill.paint = Nothing })
-  RequestPath r -> (r.fill.paint, RequestPath r { fill.paint = Nothing })
-  RequestText r -> (r.fill.paint, RequestText r { fill.paint = Nothing })
-  _ -> (Nothing, geometry)
+-- Three functions that each take a function on the request for the fill, the
+-- stroke or the font of a shape, and return the function that `extract` calls
+-- on the request for the whole shape. A shape without that part, and the
+-- request `Any`, give an open request and stay as they are.
+ofFill :: Sensitive a => (Sensitivity Fill -> (Sensitivity a, Sensitivity Fill)) -> Sensitivity Shape -> (Sensitivity a, Sensitivity Shape)
+ofFill take geometry = case geometry of
+  Sensitivity.Types.Shape.RectShape wanted ->
+    let r = openRect wanted
+        (value, rest) = take (openFill r.fill)
+    in (value, Sensitivity.Types.Shape.RectShape r { fill = rest })
+  Sensitivity.Types.Shape.CircleShape wanted ->
+    let r = openCircle wanted
+        (value, rest) = take (openFill r.fill)
+    in (value, Sensitivity.Types.Shape.CircleShape r { fill = rest })
+  Sensitivity.Types.Shape.EllipseShape wanted ->
+    let r = openEllipse wanted
+        (value, rest) = take (openFill r.fill)
+    in (value, Sensitivity.Types.Shape.EllipseShape r { fill = rest })
+  Sensitivity.Types.Shape.PolylineShape wanted ->
+    let r = openPolyline wanted
+        (value, rest) = take (openFill r.fill)
+    in (value, Sensitivity.Types.Shape.PolylineShape r { fill = rest })
+  Sensitivity.Types.Shape.PathShape wanted ->
+    let r = openPath wanted
+        (value, rest) = take (openFill r.fill)
+    in (value, Sensitivity.Types.Shape.PathShape r { fill = rest })
+  Sensitivity.Types.Shape.TextShape wanted ->
+    let r = openText wanted
+        (value, rest) = take (openFill r.fill)
+    in (value, Sensitivity.Types.Shape.TextShape r { fill = rest })
+  _ -> (anything, geometry)
 
-🧶set_fill :: (Feed (Color), Feed Node) -> NodeConstriction -> Unravelled (Maybe (Color), NodeConstriction)
+ofStroke :: Sensitive a => (Sensitivity Stroke -> (Sensitivity a, Sensitivity Stroke)) -> Sensitivity Shape -> (Sensitivity a, Sensitivity Shape)
+ofStroke take geometry = case geometry of
+  Sensitivity.Types.Shape.RectShape wanted ->
+    let r = openRect wanted
+        (value, rest) = take (openStroke r.stroke)
+    in (value, Sensitivity.Types.Shape.RectShape r { stroke = rest })
+  Sensitivity.Types.Shape.CircleShape wanted ->
+    let r = openCircle wanted
+        (value, rest) = take (openStroke r.stroke)
+    in (value, Sensitivity.Types.Shape.CircleShape r { stroke = rest })
+  Sensitivity.Types.Shape.EllipseShape wanted ->
+    let r = openEllipse wanted
+        (value, rest) = take (openStroke r.stroke)
+    in (value, Sensitivity.Types.Shape.EllipseShape r { stroke = rest })
+  Sensitivity.Types.Shape.LineShape wanted ->
+    let r = openLine wanted
+        (value, rest) = take (openStroke r.stroke)
+    in (value, Sensitivity.Types.Shape.LineShape r { stroke = rest })
+  Sensitivity.Types.Shape.PolylineShape wanted ->
+    let r = openPolyline wanted
+        (value, rest) = take (openStroke r.stroke)
+    in (value, Sensitivity.Types.Shape.PolylineShape r { stroke = rest })
+  Sensitivity.Types.Shape.PathShape wanted ->
+    let r = openPath wanted
+        (value, rest) = take (openStroke r.stroke)
+    in (value, Sensitivity.Types.Shape.PathShape r { stroke = rest })
+  Sensitivity.Types.Shape.TextShape wanted ->
+    let r = openText wanted
+        (value, rest) = take (openStroke r.stroke)
+    in (value, Sensitivity.Types.Shape.TextShape r { stroke = rest })
+  _ -> (anything, geometry)
+
+ofFont :: Sensitive a => (Sensitivity Font -> (Sensitivity a, Sensitivity Font)) -> Sensitivity Shape -> (Sensitivity a, Sensitivity Shape)
+ofFont take geometry = case geometry of
+  Sensitivity.Types.Shape.TextShape wanted ->
+    let r = openText wanted
+        (value, rest) = take (openFont r.font)
+    in (value, Sensitivity.Types.Shape.TextShape r { font = rest })
+  _ -> (anything, geometry)
+
+fillPaint :: Sensitivity Shape -> (Sensitivity Paint, Sensitivity Shape)
+fillPaint = ofFill (\r -> (r.paint, r { paint = anything }))
+
+🧶set_fill :: (Feed Color, Feed Node) -> Sensitivity Node -> Unravelled (Sensitivity Color, Sensitivity Node)
 🧶set_fill _ request = case extract fillPaint request of
-  Just (Nothing, rest) -> Unravel (Nothing, rest)
-  Just (Just (Solid color), rest) -> Unravel (Just color, rest)
+  Just (Sensitivity.Types.Paint.Any, rest) -> Unravel (anything, rest)
+  Just (Sensitivity.Types.Paint.Solid color, rest) -> Unravel (color, rest)
   _ -> Snag
 
-strokePaint :: ShapeConstriction -> (Maybe (Paint), ShapeConstriction)
-strokePaint geometry = case geometry of
-  RequestRect r -> (r.stroke.paint, RequestRect r { stroke.paint = Nothing })
-  RequestCircle r -> (r.stroke.paint, RequestCircle r { stroke.paint = Nothing })
-  RequestEllipse r -> (r.stroke.paint, RequestEllipse r { stroke.paint = Nothing })
-  RequestLine r -> (r.stroke.paint, RequestLine r { stroke.paint = Nothing })
-  RequestPolyline r -> (r.stroke.paint, RequestPolyline r { stroke.paint = Nothing })
-  RequestPath r -> (r.stroke.paint, RequestPath r { stroke.paint = Nothing })
-  RequestText r -> (r.stroke.paint, RequestText r { stroke.paint = Nothing })
-  _ -> (Nothing, geometry)
+strokePaint :: Sensitivity Shape -> (Sensitivity Paint, Sensitivity Shape)
+strokePaint = ofStroke (\r -> (r.paint, r { paint = anything }))
 
-🧶set_stroke :: (Feed (Color), Feed Node) -> NodeConstriction -> Unravelled (Maybe (Color), NodeConstriction)
+🧶set_stroke :: (Feed Color, Feed Node) -> Sensitivity Node -> Unravelled (Sensitivity Color, Sensitivity Node)
 🧶set_stroke _ request = case extract strokePaint request of
-  Just (Nothing, rest) -> Unravel (Nothing, rest)
-  Just (Just (Solid color), rest) -> Unravel (Just color, rest)
+  Just (Sensitivity.Types.Paint.Any, rest) -> Unravel (anything, rest)
+  Just (Sensitivity.Types.Paint.Solid color, rest) -> Unravel (color, rest)
   _ -> Snag
 
-🧶set_fill_paint :: (Feed (Paint), Feed Node) -> NodeConstriction -> Unravelled (Maybe (Paint), NodeConstriction)
+🧶set_fill_paint :: (Feed Paint, Feed Node) -> Sensitivity Node -> Unravelled (Sensitivity Paint, Sensitivity Node)
 🧶set_fill_paint _ request = orSnag (extract fillPaint request)
 
-🧶set_stroke_paint :: (Feed (Paint), Feed Node) -> NodeConstriction -> Unravelled (Maybe (Paint), NodeConstriction)
+🧶set_stroke_paint :: (Feed Paint, Feed Node) -> Sensitivity Node -> Unravelled (Sensitivity Paint, Sensitivity Node)
 🧶set_stroke_paint _ request = orSnag (extract strokePaint request)
 
-fillOpacity :: ShapeConstriction -> (Maybe (Float), ShapeConstriction)
-fillOpacity geometry = case geometry of
-  RequestRect r -> (r.fill.opacity, RequestRect r { fill.opacity = Nothing })
-  RequestCircle r -> (r.fill.opacity, RequestCircle r { fill.opacity = Nothing })
-  RequestEllipse r -> (r.fill.opacity, RequestEllipse r { fill.opacity = Nothing })
-  RequestPolyline r -> (r.fill.opacity, RequestPolyline r { fill.opacity = Nothing })
-  RequestPath r -> (r.fill.opacity, RequestPath r { fill.opacity = Nothing })
-  RequestText r -> (r.fill.opacity, RequestText r { fill.opacity = Nothing })
-  _ -> (Nothing, geometry)
+fillOpacity :: Sensitivity Shape -> (Sensitivity Float, Sensitivity Shape)
+fillOpacity = ofFill (\r -> (r.opacity, r { opacity = anything }))
 
-🧶set_fill_opacity :: (Feed (Float), Feed Node) -> NodeConstriction -> Unravelled (Maybe (Float), NodeConstriction)
+🧶set_fill_opacity :: (Feed Float, Feed Node) -> Sensitivity Node -> Unravelled (Sensitivity Float, Sensitivity Node)
 🧶set_fill_opacity _ request = orSnag (extract fillOpacity request)
 
-fillRule :: ShapeConstriction -> (Maybe (FillRule), ShapeConstriction)
-fillRule geometry = case geometry of
-  RequestRect r -> (r.fill.rule, RequestRect r { fill.rule = Nothing })
-  RequestCircle r -> (r.fill.rule, RequestCircle r { fill.rule = Nothing })
-  RequestEllipse r -> (r.fill.rule, RequestEllipse r { fill.rule = Nothing })
-  RequestPolyline r -> (r.fill.rule, RequestPolyline r { fill.rule = Nothing })
-  RequestPath r -> (r.fill.rule, RequestPath r { fill.rule = Nothing })
-  RequestText r -> (r.fill.rule, RequestText r { fill.rule = Nothing })
-  _ -> (Nothing, geometry)
+fillRule :: Sensitivity Shape -> (Sensitivity FillRule, Sensitivity Shape)
+fillRule = ofFill (\r -> (r.rule, r { rule = anything }))
 
-🧶set_fill_rule :: (Feed (FillRule), Feed Node) -> NodeConstriction -> Unravelled (Maybe (FillRule), NodeConstriction)
+🧶set_fill_rule :: (Feed FillRule, Feed Node) -> Sensitivity Node -> Unravelled (Sensitivity FillRule, Sensitivity Node)
 🧶set_fill_rule _ request = orSnag (extract fillRule request)
 
-strokeWidth :: ShapeConstriction -> (Maybe (Float), ShapeConstriction)
-strokeWidth geometry = case geometry of
-  RequestRect r -> (r.stroke.width, RequestRect r { stroke.width = Nothing })
-  RequestCircle r -> (r.stroke.width, RequestCircle r { stroke.width = Nothing })
-  RequestEllipse r -> (r.stroke.width, RequestEllipse r { stroke.width = Nothing })
-  RequestLine r -> (r.stroke.width, RequestLine r { stroke.width = Nothing })
-  RequestPolyline r -> (r.stroke.width, RequestPolyline r { stroke.width = Nothing })
-  RequestPath r -> (r.stroke.width, RequestPath r { stroke.width = Nothing })
-  RequestText r -> (r.stroke.width, RequestText r { stroke.width = Nothing })
-  _ -> (Nothing, geometry)
+strokeWidth :: Sensitivity Shape -> (Sensitivity Float, Sensitivity Shape)
+strokeWidth = ofStroke (\r -> (r.width, r { width = anything }))
 
-🧶set_stroke_width :: (Feed (Float), Feed Node) -> NodeConstriction -> Unravelled (Maybe (Float), NodeConstriction)
+🧶set_stroke_width :: (Feed Float, Feed Node) -> Sensitivity Node -> Unravelled (Sensitivity Float, Sensitivity Node)
 🧶set_stroke_width _ request = orSnag (extract strokeWidth request)
 
-strokeOpacity :: ShapeConstriction -> (Maybe (Float), ShapeConstriction)
-strokeOpacity geometry = case geometry of
-  RequestRect r -> (r.stroke.opacity, RequestRect r { stroke.opacity = Nothing })
-  RequestCircle r -> (r.stroke.opacity, RequestCircle r { stroke.opacity = Nothing })
-  RequestEllipse r -> (r.stroke.opacity, RequestEllipse r { stroke.opacity = Nothing })
-  RequestLine r -> (r.stroke.opacity, RequestLine r { stroke.opacity = Nothing })
-  RequestPolyline r -> (r.stroke.opacity, RequestPolyline r { stroke.opacity = Nothing })
-  RequestPath r -> (r.stroke.opacity, RequestPath r { stroke.opacity = Nothing })
-  RequestText r -> (r.stroke.opacity, RequestText r { stroke.opacity = Nothing })
-  _ -> (Nothing, geometry)
+strokeOpacity :: Sensitivity Shape -> (Sensitivity Float, Sensitivity Shape)
+strokeOpacity = ofStroke (\r -> (r.opacity, r { opacity = anything }))
 
-🧶set_stroke_opacity :: (Feed (Float), Feed Node) -> NodeConstriction -> Unravelled (Maybe (Float), NodeConstriction)
+🧶set_stroke_opacity :: (Feed Float, Feed Node) -> Sensitivity Node -> Unravelled (Sensitivity Float, Sensitivity Node)
 🧶set_stroke_opacity _ request = orSnag (extract strokeOpacity request)
 
-strokeCap :: ShapeConstriction -> (Maybe (LineCap), ShapeConstriction)
-strokeCap geometry = case geometry of
-  RequestRect r -> (r.stroke.cap, RequestRect r { stroke.cap = Nothing })
-  RequestCircle r -> (r.stroke.cap, RequestCircle r { stroke.cap = Nothing })
-  RequestEllipse r -> (r.stroke.cap, RequestEllipse r { stroke.cap = Nothing })
-  RequestLine r -> (r.stroke.cap, RequestLine r { stroke.cap = Nothing })
-  RequestPolyline r -> (r.stroke.cap, RequestPolyline r { stroke.cap = Nothing })
-  RequestPath r -> (r.stroke.cap, RequestPath r { stroke.cap = Nothing })
-  RequestText r -> (r.stroke.cap, RequestText r { stroke.cap = Nothing })
-  _ -> (Nothing, geometry)
+strokeCap :: Sensitivity Shape -> (Sensitivity LineCap, Sensitivity Shape)
+strokeCap = ofStroke (\r -> (r.cap, r { cap = anything }))
 
-🧶set_stroke_linecap :: (Feed (LineCap), Feed Node) -> NodeConstriction -> Unravelled (Maybe (LineCap), NodeConstriction)
+🧶set_stroke_linecap :: (Feed LineCap, Feed Node) -> Sensitivity Node -> Unravelled (Sensitivity LineCap, Sensitivity Node)
 🧶set_stroke_linecap _ request = orSnag (extract strokeCap request)
 
-strokeJoin :: ShapeConstriction -> (Maybe (LineJoin), ShapeConstriction)
-strokeJoin geometry = case geometry of
-  RequestRect r -> (r.stroke.join, RequestRect r { stroke.join = Nothing })
-  RequestCircle r -> (r.stroke.join, RequestCircle r { stroke.join = Nothing })
-  RequestEllipse r -> (r.stroke.join, RequestEllipse r { stroke.join = Nothing })
-  RequestLine r -> (r.stroke.join, RequestLine r { stroke.join = Nothing })
-  RequestPolyline r -> (r.stroke.join, RequestPolyline r { stroke.join = Nothing })
-  RequestPath r -> (r.stroke.join, RequestPath r { stroke.join = Nothing })
-  RequestText r -> (r.stroke.join, RequestText r { stroke.join = Nothing })
-  _ -> (Nothing, geometry)
+strokeJoin :: Sensitivity Shape -> (Sensitivity LineJoin, Sensitivity Shape)
+strokeJoin = ofStroke (\r -> (r.join, r { join = anything }))
 
-🧶set_stroke_linejoin :: (Feed (LineJoin), Feed Node) -> NodeConstriction -> Unravelled (Maybe (LineJoin), NodeConstriction)
+🧶set_stroke_linejoin :: (Feed LineJoin, Feed Node) -> Sensitivity Node -> Unravelled (Sensitivity LineJoin, Sensitivity Node)
 🧶set_stroke_linejoin _ request = orSnag (extract strokeJoin request)
 
-strokeDashes :: ShapeConstriction -> (Maybe (List Float), ShapeConstriction)
-strokeDashes geometry = case geometry of
-  RequestRect r -> (r.stroke.dashes, RequestRect r { stroke.dashes = Nothing })
-  RequestCircle r -> (r.stroke.dashes, RequestCircle r { stroke.dashes = Nothing })
-  RequestEllipse r -> (r.stroke.dashes, RequestEllipse r { stroke.dashes = Nothing })
-  RequestLine r -> (r.stroke.dashes, RequestLine r { stroke.dashes = Nothing })
-  RequestPolyline r -> (r.stroke.dashes, RequestPolyline r { stroke.dashes = Nothing })
-  RequestPath r -> (r.stroke.dashes, RequestPath r { stroke.dashes = Nothing })
-  RequestText r -> (r.stroke.dashes, RequestText r { stroke.dashes = Nothing })
-  _ -> (Nothing, geometry)
+strokeDashes :: Sensitivity Shape -> (Sensitivity (List Float), Sensitivity Shape)
+strokeDashes = ofStroke (\r -> (r.dashes, r { dashes = anything }))
 
-🧶set_stroke_dasharray :: (Feed (List Float), Feed Node) -> NodeConstriction -> Unravelled (ListConstriction (Maybe Float), NodeConstriction)
+🧶set_stroke_dasharray :: (Feed (List Float), Feed Node) -> Sensitivity Node -> Unravelled (ListConstriction (Sensitivity Float), Sensitivity Node)
 🧶set_stroke_dasharray _ request = case extract strokeDashes request of
-  Just (value, rest) -> Unravel (exactList value, rest)
+  Just (value, rest) -> Unravel (listRequest value, rest)
   Nothing -> Snag
 
-strokeDashOffset :: ShapeConstriction -> (Maybe (Float), ShapeConstriction)
-strokeDashOffset geometry = case geometry of
-  RequestRect r -> (r.stroke.dashOffset, RequestRect r { stroke.dashOffset = Nothing })
-  RequestCircle r -> (r.stroke.dashOffset, RequestCircle r { stroke.dashOffset = Nothing })
-  RequestEllipse r -> (r.stroke.dashOffset, RequestEllipse r { stroke.dashOffset = Nothing })
-  RequestLine r -> (r.stroke.dashOffset, RequestLine r { stroke.dashOffset = Nothing })
-  RequestPolyline r -> (r.stroke.dashOffset, RequestPolyline r { stroke.dashOffset = Nothing })
-  RequestPath r -> (r.stroke.dashOffset, RequestPath r { stroke.dashOffset = Nothing })
-  RequestText r -> (r.stroke.dashOffset, RequestText r { stroke.dashOffset = Nothing })
-  _ -> (Nothing, geometry)
+strokeDashOffset :: Sensitivity Shape -> (Sensitivity Float, Sensitivity Shape)
+strokeDashOffset = ofStroke (\r -> (r.dashOffset, r { dashOffset = anything }))
 
-🧶set_stroke_dashoffset :: (Feed (Float), Feed Node) -> NodeConstriction -> Unravelled (Maybe (Float), NodeConstriction)
+🧶set_stroke_dashoffset :: (Feed Float, Feed Node) -> Sensitivity Node -> Unravelled (Sensitivity Float, Sensitivity Node)
 🧶set_stroke_dashoffset _ request = orSnag (extract strokeDashOffset request)
 
-strokeMiterLimit :: ShapeConstriction -> (Maybe (Float), ShapeConstriction)
-strokeMiterLimit geometry = case geometry of
-  RequestRect r -> (r.stroke.miterLimit, RequestRect r { stroke.miterLimit = Nothing })
-  RequestCircle r -> (r.stroke.miterLimit, RequestCircle r { stroke.miterLimit = Nothing })
-  RequestEllipse r -> (r.stroke.miterLimit, RequestEllipse r { stroke.miterLimit = Nothing })
-  RequestLine r -> (r.stroke.miterLimit, RequestLine r { stroke.miterLimit = Nothing })
-  RequestPolyline r -> (r.stroke.miterLimit, RequestPolyline r { stroke.miterLimit = Nothing })
-  RequestPath r -> (r.stroke.miterLimit, RequestPath r { stroke.miterLimit = Nothing })
-  RequestText r -> (r.stroke.miterLimit, RequestText r { stroke.miterLimit = Nothing })
-  _ -> (Nothing, geometry)
+strokeMiterLimit :: Sensitivity Shape -> (Sensitivity Float, Sensitivity Shape)
+strokeMiterLimit = ofStroke (\r -> (r.miterLimit, r { miterLimit = anything }))
 
-🧶set_stroke_miterlimit :: (Feed (Float), Feed Node) -> NodeConstriction -> Unravelled (Maybe (Float), NodeConstriction)
+🧶set_stroke_miterlimit :: (Feed Float, Feed Node) -> Sensitivity Node -> Unravelled (Sensitivity Float, Sensitivity Node)
 🧶set_stroke_miterlimit _ request = orSnag (extract strokeMiterLimit request)
 
-fontFamily :: ShapeConstriction -> (Maybe (String), ShapeConstriction)
-fontFamily geometry = case geometry of
-  RequestText r -> (r.font.family, RequestText r { font.family = Nothing })
-  _ -> (Nothing, geometry)
+fontFamily :: Sensitivity Shape -> (Sensitivity String, Sensitivity Shape)
+fontFamily = ofFont (\r -> (r.family, r { family = anything }))
 
-🧶set_font_family :: (Feed (String), Feed Node) -> NodeConstriction -> Unravelled (Maybe (String), NodeConstriction)
+🧶set_font_family :: (Feed String, Feed Node) -> Sensitivity Node -> Unravelled (Sensitivity String, Sensitivity Node)
 🧶set_font_family _ request = orSnag (extract fontFamily request)
 
-fontSize :: ShapeConstriction -> (Maybe (Float), ShapeConstriction)
-fontSize geometry = case geometry of
-  RequestText r -> (r.font.size, RequestText r { font.size = Nothing })
-  _ -> (Nothing, geometry)
+fontSize :: Sensitivity Shape -> (Sensitivity Float, Sensitivity Shape)
+fontSize = ofFont (\r -> (r.size, r { size = anything }))
 
-🧶set_font_size :: (Feed (Float), Feed Node) -> NodeConstriction -> Unravelled (Maybe (Float), NodeConstriction)
+🧶set_font_size :: (Feed Float, Feed Node) -> Sensitivity Node -> Unravelled (Sensitivity Float, Sensitivity Node)
 🧶set_font_size _ request = orSnag (extract fontSize request)
 
-fontAnchor :: ShapeConstriction -> (Maybe (TextAnchor), ShapeConstriction)
-fontAnchor geometry = case geometry of
-  RequestText r -> (r.font.anchor, RequestText r { font.anchor = Nothing })
-  _ -> (Nothing, geometry)
+fontAnchor :: Sensitivity Shape -> (Sensitivity TextAnchor, Sensitivity Shape)
+fontAnchor = ofFont (\r -> (r.anchor, r { anchor = anything }))
 
-🧶set_text_anchor :: (Feed (TextAnchor), Feed Node) -> NodeConstriction -> Unravelled (Maybe (TextAnchor), NodeConstriction)
+🧶set_text_anchor :: (Feed TextAnchor, Feed Node) -> Sensitivity Node -> Unravelled (Sensitivity TextAnchor, Sensitivity Node)
 🧶set_text_anchor _ request = orSnag (extract fontAnchor request)
 
-fontBaseline :: ShapeConstriction -> (Maybe (DominantBaseline), ShapeConstriction)
-fontBaseline geometry = case geometry of
-  RequestText r -> (r.font.baseline, RequestText r { font.baseline = Nothing })
-  _ -> (Nothing, geometry)
+fontBaseline :: Sensitivity Shape -> (Sensitivity DominantBaseline, Sensitivity Shape)
+fontBaseline = ofFont (\r -> (r.baseline, r { baseline = anything }))
 
-🧶set_dominant_baseline :: (Feed (DominantBaseline), Feed Node) -> NodeConstriction -> Unravelled (Maybe (DominantBaseline), NodeConstriction)
+🧶set_dominant_baseline :: (Feed DominantBaseline, Feed Node) -> Sensitivity Node -> Unravelled (Sensitivity DominantBaseline, Sensitivity Node)
 🧶set_dominant_baseline _ request = orSnag (extract fontBaseline request)
 
-🧶set_no_fill :: Node -> NodeConstriction -> Unravelled NodeConstriction
+🧶set_no_fill :: Node -> Sensitivity Node -> Unravelled (Sensitivity Node)
 🧶set_no_fill _ request = case extract fillPaint request of
-  Just (Nothing, rest) -> Unravel rest
-  Just (Just NoPaint, rest) -> Unravel rest
+  Just (Sensitivity.Types.Paint.Any, rest) -> Unravel rest
+  Just (Sensitivity.Types.Paint.NoPaint, rest) -> Unravel rest
   _ -> Snag
 
-🧶set_no_stroke :: Node -> NodeConstriction -> Unravelled NodeConstriction
+🧶set_no_stroke :: Node -> Sensitivity Node -> Unravelled (Sensitivity Node)
 🧶set_no_stroke _ request = case extract strokePaint request of
-  Just (Nothing, rest) -> Unravel rest
-  Just (Just NoPaint, rest) -> Unravel rest
+  Just (Sensitivity.Types.Paint.Any, rest) -> Unravel rest
+  Just (Sensitivity.Types.Paint.NoPaint, rest) -> Unravel rest
   _ -> Snag
 
 -- Common setters affect this node only, unlike recursive style setters.
-commonRequest :: NodeConstriction -> CommonConstriction
+commonRequest :: Sensitivity Node -> Sensitivity Common
 commonRequest request = case request of
-  ShapeNodeRequest common _ -> common
-  ContainerNodeRequest c -> c.common
-  AnyNode -> anyCommon
+  Sensitivity.Types.Node.ShapeNode common _ -> openCommon common
+  Sensitivity.Types.Node.ContainerNode c -> openCommon (openContainer c).common
+  Sensitivity.Types.Node.Any -> anyCommon
 
-withCommon :: CommonConstriction -> NodeConstriction -> NodeConstriction
+withCommon :: Sensitivity Common -> Sensitivity Node -> Sensitivity Node
 withCommon common request = case request of
-  ShapeNodeRequest _ shape -> ShapeNodeRequest common shape
-  ContainerNodeRequest c -> ContainerNodeRequest c { common = common }
-  AnyNode -> AnyNode
+  Sensitivity.Types.Node.ShapeNode _ shape -> Sensitivity.Types.Node.ShapeNode common shape
+  Sensitivity.Types.Node.ContainerNode c -> Sensitivity.Types.Node.ContainerNode (openContainer c) { common = common }
+  Sensitivity.Types.Node.Any -> request
 
-🧶set_id :: (Feed Id, Feed Node) -> NodeConstriction -> Unravelled (Maybe Id, NodeConstriction)
+🧶set_id :: (Feed Id, Feed Node) -> Sensitivity Node -> Unravelled (Sensitivity Id, Sensitivity Node)
 🧶set_id _ request =
   let r = commonRequest request in
   case r.id of
-    Just Nothing -> Snag
-    Just (Just value) -> Unravel (Just value, withCommon r { id = Nothing } request)
-    Nothing -> Unravel (Nothing, request)
+    Sensitivity.Prelude.Maybe.Nothing -> Snag
+    Sensitivity.Prelude.Maybe.Just value -> Unravel (value, withCommon r { id = anything } request)
+    Sensitivity.Prelude.Maybe.Any -> Unravel (anything, request)
 
-🧶set_opacity :: (Feed Float, Feed Node) -> NodeConstriction -> Unravelled (Maybe Float, NodeConstriction)
+🧶set_opacity :: (Feed Float, Feed Node) -> Sensitivity Node -> Unravelled (Sensitivity Float, Sensitivity Node)
 🧶set_opacity _ request =
   let r = commonRequest request in
-  Unravel (r.opacity, withCommon r { opacity = Nothing } request)
+  Unravel (r.opacity, withCommon r { opacity = anything } request)
 
-🧶set_visible :: (Feed Bool, Feed Node) -> NodeConstriction -> Unravelled (Maybe Bool, NodeConstriction)
+🧶set_visible :: (Feed Bool, Feed Node) -> Sensitivity Node -> Unravelled (Sensitivity Bool, Sensitivity Node)
 🧶set_visible _ request =
   let r = commonRequest request in
-  Unravel (r.visible, withCommon r { visible = Nothing } request)
+  Unravel (r.visible, withCommon r { visible = anything } request)
 
-🧶set_transform :: (Feed Transform, Feed Node) -> NodeConstriction -> Unravelled (ListConstriction (Maybe TransformOp), NodeConstriction)
+🧶set_transform :: (Feed Transform, Feed Node) -> Sensitivity Node -> Unravelled (ListConstriction (Sensitivity TransformOp), Sensitivity Node)
 🧶set_transform _ request =
   let r = commonRequest request in
-  Unravel (exactList r.transform, withCommon r { transform = Nothing } request)
+  Unravel (listRequest r.transform, withCommon r { transform = anything } request)
 
-🧶set_closed :: (Feed Bool, Feed Node) -> NodeConstriction -> Unravelled (Maybe Bool, NodeConstriction)
+🧶set_closed :: (Feed Bool, Feed Node) -> Sensitivity Node -> Unravelled (Sensitivity Bool, Sensitivity Node)
 🧶set_closed _ request = orSnag (extract takeClosed request)
 
-takeClosed :: ShapeConstriction -> (Maybe Bool, ShapeConstriction)
+takeClosed :: Sensitivity Shape -> (Sensitivity Bool, Sensitivity Shape)
 takeClosed geometry = case geometry of
-  RequestPolyline r -> (r.closed, RequestPolyline r { closed = Nothing })
-  _ -> (Nothing, geometry)
+  Sensitivity.Types.Shape.PolylineShape wanted ->
+    let r = openPolyline wanted in (r.closed, Sensitivity.Types.Shape.PolylineShape r { closed = anything })
+  _ -> (anything, geometry)
 
-🧶set_optional_id :: (Feed (Maybe Id), Feed Node) -> NodeConstriction -> Unravelled (Maybe (Maybe Id), NodeConstriction)
+🧶set_optional_id :: (Feed (Maybe Id), Feed Node) -> Sensitivity Node -> Unravelled (Sensitivity (Maybe Id), Sensitivity Node)
 🧶set_optional_id _ request =
   let r = commonRequest request in
-  Unravel (r.id, withCommon r { id = Nothing } request)
+  Unravel (r.id, withCommon r { id = anything } request)
 
-🧶add_transform :: (Feed TransformOp, Feed Node) -> NodeConstriction -> Unravelled (Maybe TransformOp, NodeConstriction)
+🧶add_transform :: (Feed TransformOp, Feed Node) -> Sensitivity Node -> Unravelled (Sensitivity TransformOp, Sensitivity Node)
 🧶add_transform _ request =
   let r = commonRequest request in
-  case r.transform of
-    Nothing -> Unravel (Nothing, request)
-    Just [] -> Snag
-    Just (operation : rest) -> Unravel (Just operation, withCommon r { transform = Just rest } request)
+  case listRequest r.transform of
+    AnyRemainder -> Unravel (anything, request)
+    ExactEnd -> Snag
+    Prepend operation rest -> Unravel (operation, withCommon r { transform = Sensitivity.List rest } request)
 
-🧶set_optional_view_box :: (Feed (Maybe ViewBox), Feed Container) -> ContainerConstriction -> Unravelled (Maybe (Maybe ViewBox), ContainerConstriction)
-🧶set_optional_view_box _ request = case request.kind of
-  ViewportKind r -> Unravel (r.viewBox, request { kind = ViewportKind r { viewBox = Nothing } })
-  _ -> Unravel (Nothing, request)
+🧶set_optional_view_box :: (Feed (Maybe ViewBox), Feed Container) -> Sensitivity Container -> Unravelled (Sensitivity (Maybe ViewBox), Sensitivity Container)
+🧶set_optional_view_box _ request = Unravel (viewBoxRequest request)

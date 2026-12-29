@@ -80,7 +80,7 @@ impl ProjectSnapshot {
             })
         };
         // Every clause of a marked function, wherever the mark is written.
-        let belayed = functions()
+        let belayed: Vec<Span> = functions()
             .filter(|(_, f)| {
                 functions().any(|(_, marked)| {
                     marked.name == f.name && marked.annotations.iter().any(|a| a.key == "belay")
@@ -90,6 +90,11 @@ impl ProjectSnapshot {
                 start: span.start.min(f.body.span.start),
                 end: span.end.max(f.body.span.end),
             })
+            // The instance of the derived data family that the compiler
+            // generates for a data type has the span of the `data`
+            // declaration. No expression of the source is there, so no edit
+            // changes a generated body.
+            .chain(graph.entry().program.canonical.requests.types().iter().map(|ty| ty.span))
             .collect();
         Ok(Self {
             belayed,

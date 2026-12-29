@@ -47,7 +47,14 @@ impl Compiler<'_, '_> {
             self.declarations.push_str(&format!("{guard} :: {} -> Bool\n{guard} {} = case {scrutinee_name} {} of\n{choices}  _ -> False\n", self.input.source(), self.symbol, self.symbol));
             // Pattern bindings must not shadow the generated input/current/request
             // names. Match only in the guard and use wildcard bindings here.
-            code.push_str(&format!("  {} -> do\n    (candidate, guard) <- {} input current request\n    pure (candidate, \\value -> {guard} value && guard value && fits request ({forward} value))\n", syntax::pattern(&erase_bindings(&pattern.node), &site.module), child.unravel));
+            code.push_str(&format!(
+                "  {} ->\n{}",
+                syntax::pattern(&erase_bindings(&pattern.node), &site.module),
+                indent(&indent(&self.pass(
+                    &format!("{} input current request", child.unravel),
+                    &format!("{guard} value && fits request ({forward} value)")
+                )))
+            ));
         }
         code.push_str("  _ -> Nothing");
         Ok(code)

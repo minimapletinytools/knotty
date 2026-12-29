@@ -1245,7 +1245,7 @@ fn anchor_mode(
 
 /// The limits of the session that evaluates a scene. Large drawings need more
 /// than the CLI's default budget.
-fn render_limits() -> Limits {
+pub(crate) fn render_limits() -> Limits {
     Limits {
         steps: 2_000_000_000,
         heap_entries: 50_000_000,
@@ -1383,6 +1383,7 @@ fn exports(source: &str, renderer: SvgRenderer) -> (EntryExtension, Exports) {
             EntryExtension {
                 imports: vec![(vec!["Types".into()], alias)],
                 suffix,
+                generated: Vec::new(),
             },
             Exports {
                 scene,
@@ -1404,6 +1405,7 @@ fn exports(source: &str, renderer: SvgRenderer) -> (EntryExtension, Exports) {
         EntryExtension {
             imports: vec![(vec!["Scene".into()], alias)],
             suffix,
+            generated: Vec::new(),
         },
         Exports {
             scene,
@@ -1469,8 +1471,8 @@ mod tests {
                         &original.snapshot,
                         "radius",
                         &Request {
-                            expression: "Just 14".into(),
-                            type_name: "Maybe Float".into(),
+                            expression: "Sensitivity.Float (Just 14)".into(),
+                            type_name: "Sensitivity Float".into(),
                         },
                         drawing.roots(),
                         EditLimits::default(),
@@ -1904,8 +1906,8 @@ scene_value document = JsonArray [JsonNull, case document.kind of
                     &drawing.last_good().unwrap().snapshot,
                     "radius",
                     &Request {
-                        expression: format!("Just {value}"),
-                        type_name: "Maybe Float".into(),
+                        expression: format!("Sensitivity.Float (Just {value})"),
+                        type_name: "Sensitivity Float".into(),
                     },
                     drawing.roots(),
                     EditLimits::default(),

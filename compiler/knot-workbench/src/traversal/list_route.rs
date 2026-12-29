@@ -30,7 +30,6 @@ impl Walker<'_> {
             || site.locked
             || site.fixed
             || self.has_candidate_values()
-            || !self.adapters.is_empty()
             || !self.editable(site)
         {
             return Ok(false);
@@ -48,7 +47,7 @@ impl Walker<'_> {
         };
         if list != "List"
             || constraint != "ListConstriction"
-            || field_requests::payload(head).is_some()
+            || maybe_requests::payload(head).is_some()
         {
             return Ok(false);
         }
@@ -58,7 +57,7 @@ impl Walker<'_> {
         // A pinned argument contributes a separate validation obligation.
         if elements
             .iter()
-            .any(|item| self.is_pinned(&site.child(item), 0))
+            .any(|item| self.is_pinned(&site.child(item)))
         {
             return Ok(false);
         }

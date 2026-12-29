@@ -1,5 +1,6 @@
 //! Compile a declared callback-body reverse contract into ordinary checked Knot.
-//! Generated helpers return candidates plus guards, never source patches.
+//! Generated helpers return a request or a candidate with the check that the
+//! final candidate passes, and never source patches (see `Answer`).
 use super::*;
 mod aggregates;
 mod branches;
@@ -8,7 +9,10 @@ mod lenses;
 mod multi;
 
 /// `contract` is a type witness taking the actual callback and outer request.
-/// Generated companions return one Maybe request per ordinary input. The witness value is never executed.
+/// The witness value is never executed. Its type gives the request that the
+/// generated companion returns for an input of the type `a`: `Sensitivity a`
+/// or `Maybe a` (`Answer`). The contract of a callback of several arguments
+/// names the same one of the two for every argument.
 #[derive(Clone, Debug)]
 pub struct CallbackBody {
     pub function: GlobalName,
@@ -19,8 +23,50 @@ pub(super) struct GeneratedBody {
     pub factory: String,
     pub declarations: String,
 }
+/// What a generated companion returns for its input, which the type of its
+/// contract decides. The engine gives a callback with no contract a companion
+/// that answers `Request` (`knot_checker`, `default_callback_requests`).
+///
+/// | Answer | Contract | `current`, which the helper of a node takes and returns | An input that the body returns or projects |
+/// | --- | --- | --- | --- |
+/// | `Request` | `Sensitivity a` | the request for the input so far and the requests that the nodes collect (`Compiler::carried`) | the helper puts the request of the node in `current` at the part that the body projects, or collects it where the part holds the request of an earlier node (`Compiler::requested_input`) |
+/// | `Value` | `Maybe a` | the candidate value of the input so far | the helper writes the value that `Walker::candidate_policy` chooses over that part of `current` |
+///
+/// The helper of a node returns, with `current`, the check that the final
+/// candidate passes: the body takes the same `if` and `case` branches for the
+/// candidate, and the value of the node for the candidate fits the request of
+/// the node. A companion that answers `Value` has the final candidate. A
+/// companion that answers `Request` makes it: it combines the collected
+/// requests into the request that it returns (`Compiler::combined`) and
+/// calls `materialize` with that request and `Just` of the input, which gives
+/// the value that the input takes when the edit changes nothing else. The
+/// companion snags where `materialize` returns `Nothing`, where the candidate
+/// fails a check, and where the result of the callback for the candidate
+/// does not fit the request for the result. The source walker holds the
+/// branches of a lambda against the values that the whole edit ends with
+/// (`Walker::retain_callback_branches`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Answer {
+    Request,
+    Value,
+}
+impl Answer {
+    /// The answer that a companion gives for one input of the type `input`
+    /// when its contract returns `request` for it, or `None` for a contract
+    /// that the engine generates no companion for.
+    pub(super) fn of_contract(input: &Ty, request: &Ty) -> Option<Self> {
+        if request == &optional(input.clone()) {
+            Some(Self::Value)
+        } else if request == &constructor_rules::sensitivity_of(input) {
+            Some(Self::Request)
+        } else {
+            None
+        }
+    }
+}
 struct Compiler<'w, 's> {
     walker: &'w mut Walker<'s>,
+    answer: Answer,
     input: Ty,
     ambient: String,
     prefix: String,
@@ -29,6 +75,17 @@ struct Compiler<'w, 's> {
     nodes: usize,
     multi: Option<multi::Inputs>,
     dependencies: BTreeMap<String, Vec<usize>>,
+    /// The path of each node so far that puts a request on the input of a
+    /// companion that answers `Request`, without the steps that match a
+    /// pattern on the whole value.
+    landings: Vec<Vec<ProjectionKind>>,
+    /// True if a node so far adds a closing function to `current`
+    /// (`Compiler::carried`).
+    closing: bool,
+    /// True where a node puts a request on the input that can add an element
+    /// with an open part to a list: the value of the node reaches a list, and
+    /// the request is not a `Maybe`, which holds a whole value.
+    grows: bool,
 }
 struct Node {
     forward: String,
@@ -59,12 +116,13 @@ impl Walker<'_> {
         callback: &Site,
         output_request: &Ty,
         ambient: &str,
+        answer: Answer,
     ) -> Result<GeneratedBody, EditError> {
         if self.body_depth >= 8 {
             return out_of_budget("callback body compilation exceeded 8 nested companions");
         }
         self.body_depth += 1;
-        let result = self.compile_body(callback, output_request, ambient);
+        let result = self.compile_body(callback, output_request, ambient, answer);
         self.body_depth -= 1;
         result
     }
@@ -73,14 +131,18 @@ impl Walker<'_> {
         callback: &Site,
         output_request: &Ty,
         ambient: &str,
+        answer: Answer,
     ) -> Result<GeneratedBody, EditError> {
         if matches!(&callback.ty, Some(Ty::Function(_, output)) if matches!(**output, Ty::Function(..)))
         {
-            return self.compile_multi_body(callback, output_request, ambient);
+            return self.compile_multi_body(callback, output_request, ambient, answer);
         }
         let Some(Ty::Function(input, output)) = &callback.ty else {
             return unsupported("body companion needs a unary callback");
         };
+        if answer == Answer::Request {
+            self.takes_requests(std::slice::from_ref(&**input))?;
+        }
         let mut prefix = format!("twineBody{}x{}", self.visits, self.scopes.len());
         while self
             .snapshot
@@ -132,10 +194,12 @@ impl Walker<'_> {
             scope,
             locked: true,
             fixed: false,
+            whole: Whole::No,
             ty: Some(*output.clone()),
         };
         let mut compiler = Compiler {
             walker: self,
+            answer,
             input: *input.clone(),
             ambient: ambient.into(),
             prefix,
@@ -144,13 +208,48 @@ impl Walker<'_> {
             nodes: 0,
             multi: None,
             dependencies: BTreeMap::new(),
+            landings: Vec::new(),
+            closing: false,
+            grows: false,
         };
         let root = compiler.emit(application, output_request)?;
         // The solve stays in Maybe; the factory lifts it into a rule's answer.
         let outer = format!("{}Factory", compiler.prefix);
         let factory = format!("{outer}Solve");
-        compiler.declarations.push_str(&format!("{outer} :: ({} -> {}) -> {} -> {} -> Unravelled (Maybe {})\n{outer} actual input request = orSnag ({factory} actual input request)\n", input.source(), output.source(), Ty::feed(input).source(), output_request.source(), input.source()));
-        compiler.declarations.push_str(&format!("{factory} :: ({} -> {}) -> {} -> {} -> Maybe (Maybe {})\n{factory} actual input request = if fits request (actual input.value) then Just Nothing else do\n  (candidate, guard) <- {} input input.value request\n  if guard candidate && fits request (actual candidate) && pinAllows input (Just candidate) then Just (Just candidate) else Nothing\n", input.source(), output.source(), Ty::feed(input).source(), output_request.source(), input.source(), root.unravel));
+        let (forward, feed, asked) = (
+            format!("({} -> {})", input.source(), output.source()),
+            Ty::feed(input).source(),
+            output_request.source(),
+        );
+        let open = match answer {
+            Answer::Value => None,
+            // `takes_requests` refused each type that has no open request.
+            Answer::Request => Some(
+                (compiler.walker.sensitivity_requests().open)(input)
+                    .ok_or_else(|| EditError::Internal("open request of a callback input".into()))?,
+            ),
+        };
+        let combine = match answer {
+            Answer::Value => String::new(),
+            Answer::Request => compiler.combined()?,
+        };
+        let candidate = match answer {
+            Answer::Value => String::new(),
+            Answer::Request => compiler.materialize_requests(input, "wanted", "input.value")?,
+        };
+        let (answered, solve) = match answer {
+            Answer::Value => (
+                optional(*input.clone()),
+                format!("if fits request (actual input.value) then Just Nothing else do\n  (candidate, guard) <- {} input input.value request\n  if guard candidate && fits request (actual candidate) && pinAllows input (Just candidate) then Just (Just candidate) else Nothing\n", root.unravel),
+            ),
+            Answer::Request => (
+                constructor_rules::sensitivity_of(input),
+                format!("if fits request (actual input.value) then Just {open} else do\n  (asked, guard) <- {} input {} request\n  wanted <- {combine} input.value asked\n  candidate <- {candidate}\n  if guard candidate && fits request (actual candidate) && pinAllows input wanted then Just wanted else Nothing\n", root.unravel, Compiler::nothing_asked(open.as_ref().unwrap()), open = open.as_ref().unwrap()),
+            ),
+        };
+        let answered = answered.source();
+        compiler.declarations.push_str(&format!("{outer} :: {forward} -> {feed} -> {asked} -> Unravelled {answered}\n{outer} actual input request = orSnag ({factory} actual input request)\n"));
+        compiler.declarations.push_str(&format!("{factory} :: {forward} -> {feed} -> {asked} -> Maybe {answered}\n{factory} actual input request = {solve}"));
         // Check every generated signature/evidence before any reverse execution.
         compiler.walker.probes.declarations = ambient.into();
         compiler.walker.probes.check(&compiler.declarations)?;
@@ -158,6 +257,22 @@ impl Walker<'_> {
             factory: outer,
             declarations: compiler.declarations,
         })
+    }
+    /// Returns the error `Unsupported` where one of `inputs`, the types of the
+    /// arguments of a callback, has no `Sensitivity` instance
+    /// (`sensitivity_problem`). A companion that answers `Request` calls the
+    /// instances of these types and of their parts, and an explicit contract
+    /// can name `Sensitivity a` for a type that has none.
+    fn takes_requests(&self, inputs: &[Ty]) -> Result<(), EditError> {
+        for input in inputs {
+            if let Some(problem) = self.sensitivity_problem(input) {
+                return unsupported(&format!(
+                    "a companion returns a Sensitivity request only for a type with a Sensitivity instance, and the argument type {} has none: {problem}",
+                    input.display()
+                ));
+            }
+        }
+        Ok(())
     }
     pub(super) fn pin_typed_policy_expression(
         &mut self,
@@ -190,11 +305,84 @@ impl Walker<'_> {
             scope: 0,
             locked: true,
             fixed: true,
+            whole: Whole::No,
             ty: Some(ty.clone()),
         })
     }
 }
 impl Compiler<'_, '_> {
+    /// The type of the value that `current` holds the request for in a
+    /// companion that answers `Request`: the input, or the tuple of the
+    /// arguments of a callback of several.
+    fn requested(&self) -> Ty {
+        match &self.multi {
+            None => self.input.clone(),
+            Some(inputs) => Ty::Tuple(inputs.types.clone()),
+        }
+    }
+    /// The type of `current`, which the helper of a node takes. In a
+    /// companion that answers `Value` it is the candidate value of the input
+    /// so far. In a companion that answers `Request` it is a tuple of three,
+    /// for the value of the type `v` that `requested` gives the type of:
+    ///
+    /// | Element | Type | Holds |
+    /// | --- | --- | --- |
+    /// | the request so far | `Sensitivity v` | the request of each node at the part that the node is, where no earlier node put a request at that part |
+    /// | the collected requests | `List (v -> Maybe (Sensitivity v))` | for each node, latest first, a function that takes the value of the input and returns the request of the node as a request for the whole value, with every other part open |
+    /// | the closing functions | `List (v -> Sensitivity v -> Maybe (Sensitivity v))` | for each node that found the request of an earlier node at its part, a function that takes a value and a request and puts `exactly` of the part of the value at that part of the request |
+    ///
+    /// `Compiler::combined` declares the function that returns the request
+    /// for the input from the three.
+    fn carried(&self) -> Ty {
+        if self.answer == Answer::Value {
+            return self.input.clone();
+        }
+        let value = self.requested();
+        let request = constructor_rules::sensitivity_of(&value);
+        let list = |element: Ty| Ty::Named("List".into(), vec![element]);
+        let function = |from: Ty, to: Ty| Ty::Function(Box::new(from), Box::new(to));
+        Ty::Tuple(vec![
+            request.clone(),
+            list(function(value.clone(), optional(request.clone()))),
+            list(function(
+                value,
+                function(request.clone(), optional(request)),
+            )),
+        ])
+    }
+    /// The expression for `current` of a companion that answers `Request`
+    /// before any node has a request: `open`, the open request of the value,
+    /// and no collected request.
+    fn nothing_asked(open: &str) -> String {
+        format!("({open}, [], [])")
+    }
+    /// The type of what the helper of a node returns in `Maybe`: `current`,
+    /// and the check that the final candidate passes.
+    fn returned(&self) -> Ty {
+        Ty::Tuple(vec![
+            self.carried(),
+            Ty::Function(
+                Box::new(self.input.clone()),
+                Box::new(Ty::Named("Bool".into(), vec![])),
+            ),
+        ])
+    }
+    /// The expression for a node that asks nothing more of the input: it
+    /// returns `current`. `check` is the condition on `value`, the final
+    /// candidate.
+    fn keep(&self, check: &str) -> String {
+        format!("Just (current, \\value -> {check})")
+    }
+    /// The last statements of a `do` block of a node that returns what
+    /// `call`, the call of the helper of a node below it, returns. `check`
+    /// is a further condition on `value`, the final candidate.
+    fn then(&self, call: &str, check: &str) -> String {
+        format!("(candidate, guard) <- {call}\npure (candidate, \\value -> guard value && {check})")
+    }
+    /// The expression of a node that returns what `call` returns. See `then`.
+    fn pass(&self, call: &str, check: &str) -> String {
+        format!("do\n{}", indent(&self.then(call, check)))
+    }
     // Type queries inspect original callback expressions, not the executable
     // helpers emitted so far. Their environment needs only the enclosing
     // context and the concrete callback input. Including `declarations` here
@@ -294,40 +482,33 @@ impl Compiler<'_, '_> {
         out_of_budget("callback projection dependency exceeded 128 levels")
     }
     fn emit(&mut self, site: Site, request: &Ty) -> Result<Node, EditError> {
-        if field_requests::payload(request).is_some() {
-            return self.field(site, request);
+        if maybe_requests::payload(request).is_some() {
+            return self.maybe_request(site, request);
         }
         self.nodes += 1;
         self.walker.body_nodes += 1;
         if self.walker.body_nodes > 128 {
             return out_of_budget("callback body compilation exceeded 128 nodes");
         }
+        // The request keeps `Site::whole` where a name leads to another site.
+        let whole = site.whole;
         let mut site = self.walker.resolve_local(site)?;
+        site.whole = whole;
         let forward = format!("{}Forward{}", self.prefix, self.nodes);
         let unravel = format!("{}Unravel{}", self.prefix, self.nodes);
         let (value, depends) = self.forward(&site, &forward)?;
         site.ty = Some(value.clone());
-        let result = Ty::Tuple(vec![
-            self.input.clone(),
-            Ty::Function(
-                Box::new(self.input.clone()),
-                Box::new(Ty::Named("Bool".into(), vec![])),
-            ),
-        ]);
+        let fitting = format!("fits request ({forward} value)");
         let body = if !depends {
-            format!("if fits request ({forward} input.value) then Just (current, \\candidate -> fits request ({forward} candidate)) else Nothing")
-        } else if let Some((expression, output)) = self.walker.adapter_policy(&value, request) {
-            self.translated(&site, &forward, expression, request, output)?
+            format!(
+                "if fits request ({forward} input.value) then {} else Nothing",
+                self.keep(&fitting)
+            )
         } else if site.projections.is_empty()
             && site.module.is_empty()
             && matches!(&site.expr.node, CExpr::Var(Ref::TopLevel(name)) if name == &self.symbol)
         {
-            let selector = self.walker.candidate_policy(&value, request);
-            self.walker.pin_typed_policy_expression(
-                &selector,
-                &candidates::policy_type(&value, request, value.clone()),
-            )?;
-            format!("if fits request current then Just (current, \\value -> fits request value) else\n  do\n    candidate <- ({selector}) input request\n    pure (candidate, \\value -> fits request value)")
+            self.returned_input(&value, request, &forward, whole)?
         } else if !site.projections.is_empty() || self.multi_root(&site).is_some() {
             self.projected_input(&site, request, &forward)?
         } else {
@@ -354,7 +535,18 @@ impl Compiler<'_, '_> {
                     let mut no = site.child(no);
                     no.ty = site.ty.clone();
                     let no = self.emit(no, request)?;
-                    format!("if {name} {} then\n  do\n    (candidate, guard) <- {} input current request\n    pure (candidate, \\value -> {name} value && guard value && fits request ({forward} value))\nelse\n  do\n    (candidate, guard) <- {} input current request\n    pure (candidate, \\value -> not ({name} value) && guard value && fits request ({forward} value))", self.current_value(), yes.unravel, no.unravel)
+                    format!(
+                        "if {name} {} then\n{}else\n{}",
+                        self.current_value(),
+                        indent(&self.pass(
+                            &format!("{} input current request", yes.unravel),
+                            &format!("{name} value && {fitting}")
+                        )),
+                        indent(&self.pass(
+                            &format!("{} input current request", no.unravel),
+                            &format!("not ({name} value) && {fitting}")
+                        ))
+                    )
                 }
                 CExpr::Case(scrutinee, arms) => {
                     self.case_body(&site, scrutinee, arms, request, &forward)?
@@ -369,7 +561,7 @@ impl Compiler<'_, '_> {
                 CExpr::Tuple(_) => {
                     let (children, rule, input) =
                         self.walker.default_product_rule(&site, request)?;
-                    self.unravel_apply(&rule, children, input, &forward)?
+                    self.unravel_apply(&rule, children, input, &forward, None)?
                 }
                 CExpr::Record(_, _) | CExpr::RecordUpdate(_, _) => {
                     let (constructor, fields) = self.walker.record_fields(&site)?;
@@ -418,13 +610,18 @@ impl Compiler<'_, '_> {
         };
         // Match the source walker's no-op semantics while retaining a guard for
         // siblings that may subsequently change this same input.
-        let body = format!("if fits request ({forward} {}) then Just (current, \\value -> fits request ({forward} value)) else\n{}", self.current_value(), indent(&body));
+        let body = format!(
+            "if fits request ({forward} {}) then {} else\n{}",
+            self.current_value(),
+            self.keep(&fitting),
+            indent(&body)
+        );
         self.declarations.push_str(&format!(
             "{unravel} :: {} -> {} -> {} -> {}\n{unravel} input current request =\n{}",
             Ty::feed(&self.input).source(),
-            self.input.source(),
+            self.carried().source(),
             request.source(),
-            optional(result).source(),
+            optional(self.returned()).source(),
             indent(&body)
         ));
         Ok(Node {
@@ -458,7 +655,7 @@ impl Compiler<'_, '_> {
                 .iter()
                 .any(|p| p.function == call.name)
         {
-            return self.higher_order(call, request, forward);
+            return self.higher_order(site, call, request, forward);
         }
         if call.rules.is_empty() {
             if definition.params.len() != call.args.len() {
@@ -486,29 +683,128 @@ impl Compiler<'_, '_> {
                 scope,
                 locked: true,
                 fixed: false,
+                whole: site.whole,
                 ty: Some(call.output),
             };
             let child = self.emit(body, request)?;
-            return Ok(format!("do\n  (candidate, guard) <- {} input current request\n  pure (candidate, \\value -> guard value && fits request ({forward} value))", child.unravel));
+            return Ok(self.pass(
+                &format!("{} input current request", child.unravel),
+                &format!("fits request ({forward} value)"),
+            ));
         }
-        let (selected, input_requests) = call.select()?;
+        // A call whose unravels do not take the type of the request converts
+        // the request once, as a call in source does (`conversions.rs`).
+        let mut call = call;
+        let (selected, input_requests, conversion) = match call.try_select()? {
+            Some((selected, input_requests)) => (selected, input_requests, None),
+            None => match call.convert()? {
+                Some(converted) => (converted.rule, converted.input.clone(), Some(converted)),
+                None if self.walker.names_plain_value(request, &call.output) => {
+                    let asked = optional(request.clone());
+                    return self.asked_again(site, &asked, "Just (Just request)", forward);
+                }
+                None => {
+                    let (selected, input_requests) = call.select()?;
+                    (selected, input_requests, None)
+                }
+            },
+        };
         let mut selected_rule = call.rules[selected].clone();
         selected_rule.ty = Some(candidates::written_rule_type(
             call.args.iter().map(|arg| arg.ty.clone().unwrap()),
-            request,
+            conversion.as_ref().map_or(request, |converted| &converted.request),
             input_requests.clone(),
             call.shape().1,
         ));
         self.walker.pin_source_dependencies(selected_rule)?;
         let rule = call.with_feeds(&self.walker.source(&call.rules[selected])?);
-        self.unravel_apply(&rule, call.args, input_requests, forward)
+        let converter = conversion.map(|converted| {
+            self.converter(converted.conversion, request, &converted.request, forward)
+        });
+        let passed = match converter {
+            None => call.passes_request(selected, site.whole),
+            Some(_) => vec![],
+        };
+        for (i, arg) in call.args.iter_mut().enumerate() {
+            arg.whole = passed.get(i).copied().unwrap_or(Whole::No);
+        }
+        self.unravel_apply(&rule, call.args, input_requests, forward, converter)
     }
+    /// Declare the function that converts a request of the type `request` to
+    /// `Maybe` of one of the type `converted` with the method of
+    /// `conversion`, and return its name. `forward` is the name of the
+    /// function that gives the value of the node.
+    ///
+    /// The signature of the function states both types, because neither the
+    /// method nor the unravel that takes its result has to determine the
+    /// second: `toSensitivity` of a `Maybe Float` is a `Sensitivity b` for
+    /// each `b` with an instance, and `🧶fromIntegral` takes a `Sensitivity
+    /// b` for each `b`.
+    fn converter(
+        &mut self,
+        conversion: knot_checker::annotation::unravel::Conversion,
+        request: &Ty,
+        converted: &Ty,
+        forward: &str,
+    ) -> String {
+        let name = format!("{forward}Convert");
+        self.declarations.push_str(&format!(
+            "{name} :: {} -> {}\n{name} request = Prelude.{} request\n",
+            request.source(),
+            optional(converted.clone()).source(),
+            conversion.method()
+        ));
+        name
+    }
+    /// The expression for the node `site` that converts its request with
+    /// `conversion`, an expression over `request` that gives `Maybe` of a
+    /// request of the type `asked`, and sends the result to the same node.
+    /// `forward` is the name of the function that gives the value of the
+    /// node.
+    pub(super) fn asked_again(
+        &mut self,
+        site: &Site,
+        asked: &Ty,
+        conversion: &str,
+        forward: &str,
+    ) -> Result<String, EditError> {
+        let child = self.emit(site.clone(), asked)?;
+        Ok(format!(
+            "do\n  converted <- {conversion}\n  (candidate, guard) <- {} input current converted\n  pure (candidate, \\value -> guard value && fits request ({forward} value))",
+            child.unravel
+        ))
+    }
+    /// The expression for a node that is the input itself, whose type is
+    /// `value`: it answers `request` with the input.
+    fn returned_input(
+        &mut self,
+        value: &Ty,
+        request: &Ty,
+        forward: &str,
+        whole: Whole,
+    ) -> Result<String, EditError> {
+        if self.answer == Answer::Request {
+            return self.requested_input(&[], value, value, request, forward, "input.value", whole);
+        }
+        let selector = self.walker.candidate_policy(value, request)?;
+        self.walker.pin_typed_policy_expression(
+            &selector,
+            &candidates::policy_type(value, request, value.clone()),
+        )?;
+        Ok(format!("if fits request current then Just (current, \\value -> fits request value) else\n  do\n    candidate <- ({selector}) input request\n    pure (candidate, \\value -> fits request value)"))
+    }
+    /// The expression for a node that calls the unravel `rule` with the nodes
+    /// `args` as its inputs. `input_requests` is the type of the requests that
+    /// the unravel returns. `converter` is the function that converts the
+    /// request of the node for the unravel (`Compiler::converter`), or `None`
+    /// where the unravel takes the request as it is.
     fn unravel_apply(
         &mut self,
         rule: &str,
         args: Vec<Site>,
         input_requests: Ty,
         forward: &str,
+        converter: Option<String>,
     ) -> Result<String, EditError> {
         let types = if args.len() == 1 {
             vec![input_requests]
@@ -541,9 +837,14 @@ impl Compiler<'_, '_> {
             .map(|i| format!("part{i}"))
             .collect::<Vec<_>>();
         // Generated code cannot replace the callback's shared body, so a
-        // rule's Splice is a failure here, as Snag is.
+        // rule's Splice is a failure here, as Snag is. A conversion that
+        // answers `Nothing` is a failure too.
+        let (converted, asked) = match converter {
+            Some(converter) => (format!("  converted <- {converter} request\n"), "converted"),
+            None => (String::new(), "request"),
+        };
         let mut body = format!(
-            "do\n  {} <- unravelledToMaybe ((\n{}  ) {} request)\n",
+            "do\n{converted}  {} <- unravelledToMaybe ((\n{}  ) {} {asked})\n",
             group(&requests),
             indent(&indent(rule)),
             group(&states)
@@ -554,18 +855,16 @@ impl Compiler<'_, '_> {
             } else {
                 format!("candidate{}", i - 1)
             };
-            body.push_str(&format!(
-                "  (candidate{i}, guard{i}) <- {} input {previous} part{i}\n",
-                child.unravel
-            ));
+            let call = format!("{} input {previous} part{i}", child.unravel);
+            body.push_str(&format!("  (candidate{i}, guard{i}) <- {call}\n"));
         }
+        let last = children.len() - 1;
         let guards = (0..children.len())
             .map(|i| format!("guard{i} value"))
             .collect::<Vec<_>>()
             .join(" && ");
         body.push_str(&format!(
-            "  pure (candidate{}, \\value -> {guards} && fits request ({forward} value))",
-            children.len() - 1
+            "  pure (candidate{last}, \\value -> {guards} && fits request ({forward} value))"
         ));
         Ok(body)
     }

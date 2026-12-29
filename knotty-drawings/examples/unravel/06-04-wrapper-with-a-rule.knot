@@ -11,7 +11,7 @@ import Types
 import DrawingUnravel
 import Constrictions
 
-type Nodes = ListConstriction NodeConstriction
+type Nodes = ListConstriction (Sensitivity Node)
 
 factor :: Float
 factor = 1.0
@@ -22,12 +22,12 @@ scaled k nodes = map (map_circle (\c -> c { r = c.r * k })) nodes
 
 -- A new radius on any circle becomes a new factor. The radius is then taken
 -- out of the request, so the circles themselves are left alone.
-🧶scaled :: (Feed Float, Feed (List Node)) -> Nodes -> Unravelled (Maybe Float, Nodes)
+🧶scaled :: (Feed Float, Feed (List Node)) -> Nodes -> Unravelled (Sensitivity Float, Nodes)
 🧶scaled (_, nodes) request =
     let
         walk values wanted = case (wanted, values) of
-            (AnyRemainder, _) -> Just (Nothing, AnyRemainder)
-            (ExactEnd, []) -> Just (Nothing, ExactEnd)
+            (AnyRemainder, _) -> Just (anything, AnyRemainder)
+            (ExactEnd, []) -> Just (anything, ExactEnd)
             (Prepend head tail, node : rest) -> do
                 (next, residual) <- scaledRequest node head
                 (others, more) <- walk rest tail
@@ -36,17 +36,18 @@ scaled k nodes = map (map_circle (\c -> c { r = c.r * k })) nodes
             _ -> Nothing
     in orSnag (walk nodes.value request)
 
-scaledRequest :: Node -> NodeConstriction -> Maybe (Maybe Float, NodeConstriction)
+scaledRequest :: Node -> Sensitivity Node -> Maybe (Sensitivity Float, Sensitivity Node)
 scaledRequest node request = case (request, node) of
-    (ShapeNodeRequest common (RequestCircle wanted), ShapeNode _ (CircleShape original)) ->
+    (Sensitivity.Types.Node.ShapeNode common (Sensitivity.Types.Shape.CircleShape circleRequest), ShapeNode _ (CircleShape original)) ->
+        let wanted = openCircle circleRequest in
         case wanted.r of
-            Just radius ->
+            Sensitivity.Float (Just radius) ->
                 Just
-                    ( Just (radius / original.r)
-                    , ShapeNodeRequest common (RequestCircle wanted { r = Nothing })
+                    ( exactly (radius / original.r)
+                    , Sensitivity.Types.Node.ShapeNode common (Sensitivity.Types.Shape.CircleShape wanted { r = anything })
                     )
-            Nothing -> Just (Nothing, request)
-    _ -> Just (Nothing, request)
+            _ -> Just (anything, request)
+    _ -> Just (anything, request)
 
 program = svg 240 160
     (scaled factor

@@ -5,6 +5,9 @@ use super::*;
 pub(super) enum Focus {
     Direct(Site),
     Computed(Site),
+    /// An earlier pass pinned a source value that holds the projected part,
+    /// so a request for the part is a snag.
+    Pinned,
 }
 
 #[derive(Clone)]
@@ -28,16 +31,31 @@ pub(super) enum ProjectionKind {
 pub(super) struct Projection {
     pub kind: ProjectionKind,
     pub input: Option<Ty>,
+    /// The name that a pattern gives the part, on the last projection of the
+    /// part. `None` for a part that no pattern names.
+    pub name: Option<String>,
 }
+/// The maximum number of names, definitions and parts that
+/// `Walker::projected_pin` follows. It reports an input as pinned at the
+/// limit.
+const MAX_PIN_STEPS: usize = 1024;
 impl Site {
     pub fn projected(&self, kind: ProjectionKind, output: Option<Ty>) -> Self {
         let mut next = self.clone();
         next.projections.push(Projection {
             kind,
             input: self.ty.clone(),
+            name: None,
         });
         next.ty = output;
         next
+    }
+    /// The site as a pattern binds it to `name`.
+    fn named(mut self, name: &str) -> Self {
+        if let Some(last) = self.projections.last_mut() {
+            last.name = Some(name.into());
+        }
+        self
     }
 }
 /// The same projection expression is used against original and candidate source.
@@ -98,9 +116,7 @@ pub(super) fn render(
 impl Walker<'_> {
     pub(super) fn visit_site(&mut self) -> Result<(), EditError> {
         self.visits += 1;
-        if self.too_deep.get() {
-            return out_of_budget(TOO_DEEP);
-        }
+        self.walks.check()?;
         if self.visits > self.probes.limits.traversal.source_sites {
             return out_of_budget("source traversal exceeded its site budget");
         }
@@ -153,10 +169,10 @@ impl Walker<'_> {
     fn bind_parts(&mut self, pattern: &CPattern, value: Site, scope: usize, module: &[String]) {
         match pattern {
             CPattern::Var(name) => {
-                self.scopes[scope].insert(name.clone(), value);
+                self.scopes[scope].insert(name.clone(), value.named(name));
             }
             CPattern::As(p, name) => {
-                self.scopes[scope].insert(name.clone(), value.clone());
+                self.scopes[scope].insert(name.clone(), value.clone().named(name));
                 self.bind_parts(&p.node, value, scope, module);
             }
             CPattern::Tuple(parts) => {
@@ -187,7 +203,9 @@ impl Walker<'_> {
                         .and_then(|ty| self.probes.records().field_type(ty, name));
                     self.scopes[scope].insert(
                         name.clone(),
-                        value.projected(ProjectionKind::Field(name.clone()), ty),
+                        value
+                            .projected(ProjectionKind::Field(name.clone()), ty)
+                            .named(name),
                     );
                 }
             }
@@ -301,6 +319,8 @@ impl Walker<'_> {
         match self.focus_projection_mode(site, true)? {
             Focus::Direct(site) => Ok(site),
             Focus::Computed(_) => unsupported("computed callable needs a source companion"),
+            // Only a focus that is not read-only looks at pins.
+            Focus::Pinned => Err(EditError::Internal("pinned callable".into())),
         }
     }
     fn focus_projection_mode(
@@ -315,6 +335,7 @@ impl Walker<'_> {
         let mut focused = self.focus_step(site, &first.kind, read_only)?;
         let found = match &mut focused {
             Focus::Direct(s) | Focus::Computed(s) => s,
+            Focus::Pinned => return Ok(focused),
         };
         found.projections.extend(rest);
         found.ty = output;
@@ -337,11 +358,12 @@ impl Walker<'_> {
                 return unsupported("captured callback value is pinned");
             }
             if !read_only && self.solver_pinned(&site) {
-                return Err(EditError::ValidationFailed);
+                return Ok(Focus::Pinned);
             }
             if !site.projections.is_empty() {
                 match self.focus_projection_mode(site, read_only)? {
                     Focus::Direct(found) => site = found,
+                    Focus::Pinned => return Ok(Focus::Pinned),
                     Focus::Computed(found) => {
                         return Ok(Focus::Computed(found.projected(projection.clone(), None)))
                     }
@@ -398,29 +420,40 @@ impl Walker<'_> {
             };
         }
     }
-    pub(super) fn projected_pin(&self, site: &Site, depth: usize) -> bool {
-        if depth > 128 {
-            self.too_deep.set(true);
-            return true;
-        }
+    pub(super) fn projected_pin(
+        &self,
+        site: &Site,
+        depth: usize,
+        seen: &mut callbacks::PinWalk,
+    ) -> bool {
         if site.fixed {
             return true;
         }
         let mut base = site.clone();
-        let projections = std::mem::take(&mut base.projections);
-        for projection in projections {
+        // The parts still to follow, the outermost first.
+        let mut parts = std::collections::VecDeque::from(std::mem::take(&mut base.projections));
+        // Definitions such as `(a, b) = (b, a)` lead back to themselves.
+        let mut steps = MAX_PIN_STEPS;
+        'parts: while let Some(projection) = parts.pop_front() {
             if matches!(projection.kind, ProjectionKind::Match { .. }) {
                 continue;
             }
             // Pin classification must not evaluate unused arguments. Follow
             // static fields when possible; otherwise use the aggregate's fixed
             // source capability. The checked update still validates siblings.
-            for _ in 0..128 {
-                if base.fixed || self.solver_pinned(&base) {
+            loop {
+                if steps == 0 || base.fixed || self.solver_pinned(&base) {
                     return true;
                 }
+                steps -= 1;
+                // The name stands for a part of another value: follow that
+                // part first.
                 if !base.projections.is_empty() {
-                    return true;
+                    parts.push_front(projection);
+                    for outer in std::mem::take(&mut base.projections).into_iter().rev() {
+                        parts.push_front(outer);
+                    }
+                    continue 'parts;
                 }
                 if let CExpr::Var(Ref::Local(n)) = &base.expr.node {
                     let Some(next) = self.scopes[base.scope].get(n) else {
@@ -461,11 +494,11 @@ impl Walker<'_> {
                 }
             }
             let Some(next) = direct(self.probes.records(), &base, &projection.kind) else {
-                return self.is_pinned(&base, depth + 1);
+                return self.walk_pins(&base, depth + 1, seen);
             };
             base = next;
         }
-        self.is_pinned(&base, depth + 1)
+        self.walk_pins(&base, depth + 1, seen)
     }
 }
 /// Structural source metadata only; no constraint values or library policies.

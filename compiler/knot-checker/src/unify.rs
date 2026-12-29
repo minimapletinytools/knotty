@@ -230,33 +230,6 @@ mod tests {
     }
 
     #[test]
-    fn sensitivity_unifies_by_unifying_its_argument_like_any_other_generic() {
-        // Per the type-checker plan's "stub Sensitivity" note: Sensitivity a
-        // ~ Sensitivity Int unifies (a := Int), with no special-casing beyond
-        // the ordinary App rule -- no introspection into `a`'s own shape.
-        let mut sub = Substitution::new();
-        let a = sub.fresh_unbound();
-        let sens_a = app1(&mut sub, "Sensitivity", a);
-        let int_ty = app0(&mut sub, "Int");
-        let sens_int = app1(&mut sub, "Sensitivity", int_ty);
-        assert!(unify(&mut sub, sens_a, sens_int).is_ok());
-        assert_eq!(sub.resolve_structure(a), sub.resolve_structure(int_ty));
-    }
-
-    #[test]
-    fn sensitivity_of_different_concrete_types_do_not_unify() {
-        let mut sub = Substitution::new();
-        let int_ty = app0(&mut sub, "Int");
-        let float_ty = app0(&mut sub, "Float");
-        let sens_int = app1(&mut sub, "Sensitivity", int_ty);
-        let sens_float = app1(&mut sub, "Sensitivity", float_ty);
-        assert!(matches!(
-            unify(&mut sub, sens_int, sens_float),
-            Err(UnifyError::Mismatch { .. })
-        ));
-    }
-
-    #[test]
     fn function_types_unify_argument_and_return_independently() {
         let mut sub = Substitution::new();
         let a1 = sub.fresh_unbound();

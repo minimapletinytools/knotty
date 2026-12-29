@@ -7,13 +7,21 @@ use knot_checker::{
     program::{DictExpr, EvidenceSite, ResolvedReference, TypedProgram},
 };
 
+/// The definitions that one walk of `is_pinned` has visited.
+#[derive(Default)]
+pub(super) struct PinWalk {
+    pinned: source_walks::Definitions,
+    /// The definitions that `all_decided` has visited for this walk.
+    decided: source_walks::Definitions,
+}
+
 impl Walker<'_> {
     pub(super) fn retain_argument_pins(&mut self, args: &[Site]) -> Result<Vec<bool>, EditError> {
         // Rules cannot waive pins by returning an unconstrained request. Keep
         // the original pinned value as a separate final validation obligation.
         let pins = args
             .iter()
-            .map(|a| self.is_pinned(a, 0))
+            .map(|a| self.is_pinned(a))
             .collect::<Vec<_>>();
         for arg in args.iter().zip(&pins).filter_map(|(a, p)| p.then_some(a)) {
             // An empty synthetic construction has no editable fields or source
@@ -29,51 +37,69 @@ impl Walker<'_> {
                     continue;
                 }
             }
+            // A value that no request can name stays as it is where nothing
+            // that it reads changes.
+            if let Some(ty) = &arg.ty {
+                if self.incomparable(ty)?.is_some() {
+                    // A pass that pins an input has decided each source value
+                    // that the input reads.
+                    if !self.stepping {
+                        self.pin_source_dependencies(arg.clone())?;
+                    }
+                    continue;
+                }
+            }
             let (request, ty) = if let Some(value) = self.solver_pin_value(arg)? {
-                let reference = self.probes.reference(&value)?;
-                let ty = Ty::Named("Maybe".into(), vec![Ty::from_value(value.value_type())]);
-                self.probes.declarations.clear();
-                self.probes
-                    .evaluate_lazy(&format!("Just {reference}"), Some(&ty))?
+                self.exact_request(&value)?
             } else {
                 let (source, helpers) = self.render_site_typed(arg, "twinePinType")?;
                 self.probes.declarations = helpers;
-                let ty = arg
-                    .ty
-                    .as_ref()
-                    .map(|t| Ty::Named("Maybe".into(), vec![t.clone()]));
-                let (request, ty) = self
-                    .probes
-                    .evaluate_lazy(&format!("Just (\n{}\n)", indent(&source)), ty.as_ref())?;
-                (request, ty)
+                match &arg.ty {
+                    Some(ty) => {
+                        let request = self.exact_type(ty);
+                        let source = self.exactly(ty, &format!("(\n{}\n)", indent(&source)));
+                        self.probes.evaluate_lazy(&source, Some(&request))?
+                    }
+                    None => {
+                        let (value, _) = self.probes.evaluate_lazy(&source, None)?;
+                        self.exact_request(&value)?
+                    }
+                }
             };
             self.obligations.push((arg.clone(), request, ty));
         }
         Ok(pins)
     }
 
-    pub(super) fn is_pinned(&self, s: &Site, depth: usize) -> bool {
-        if depth > 128 {
-            self.too_deep.set(true);
+    /// Whether the input `s` of an unravel takes no request.
+    pub(super) fn is_pinned(&self, s: &Site) -> bool {
+        self.walk_pins(s, 0, &mut PinWalk::default())
+    }
+    /// Return false if an expression in `s` takes a request. A definition that
+    /// `seen` contains gives true: the walk has checked it, and returns false
+    /// as soon as one check does.
+    pub(super) fn walk_pins(&self, s: &Site, depth: usize, seen: &mut PinWalk) -> bool {
+        if !self.walk_expression(depth) {
             return true;
         }
         if s.fixed || self.solver_pinned(s) || self.snag_pinned(s) {
             return true;
         }
         if !s.projections.is_empty() {
-            return self.projected_pin(s, depth + 1);
+            return self.projected_pin(s, depth + 1, seen);
         }
         if let CExpr::Var(Ref::Local(n)) = &s.expr.node {
-            return self.scopes[s.scope]
-                .get(n)
-                .is_none_or(|a| self.is_pinned(a, depth + 1));
+            return !seen.pinned.enter_local(s, n)
+                || self.scopes[s.scope]
+                    .get(n)
+                    .is_none_or(|a| self.walk_pins(a, depth + 1, seen));
         }
         if !s.locked && self.editable(s) {
             // Solving in passes: an input is pinned once every source value
             // it depends on has been decided.
-            return self.stepping && self.all_decided(s, depth + 1);
+            return self.stepping && self.all_decided(s, depth + 1, &mut seen.decided);
         }
-        let pinned = |e: &Spanned<CExpr>| self.is_pinned(&s.child(e), depth + 1);
+        let mut pinned = |e: &Spanned<CExpr>| self.walk_pins(&s.child(e), depth + 1, seen);
         match &s.expr.node {
             CExpr::App(a, b) | CExpr::BinOp(_, a, b) => pinned(a) && pinned(b),
             CExpr::Annotated(_, e)
@@ -104,7 +130,8 @@ impl Walker<'_> {
                 self.definition(&name).is_none_or(|f| {
                     !f.params.is_empty()
                         || !self.own(&name, &f)
-                        || self.is_pinned(
+                        || !seen.pinned.enter_global(s, &name)
+                        || self.walk_pins(
                             &Site {
                                 expr: Arc::new(f.body),
                                 module: name.module,
@@ -112,6 +139,7 @@ impl Walker<'_> {
                                 ..s.clone()
                             },
                             depth + 1,
+                            seen,
                         )
                 })
             }
@@ -146,6 +174,9 @@ impl Walker<'_> {
                         next.ty = s.ty.clone();
                     }
                     next.fixed |= s.fixed;
+                    // Pin the input that uses the name when a request for the
+                    // bound expression snags.
+                    next.input = s.input.clone();
                     s = next;
                 }
                 _ => return Ok(s),
@@ -261,6 +292,7 @@ impl Walker<'_> {
                                 scope: 0,
                                 locked: fun.locked,
                                 fixed: fun.fixed,
+                                whole: Whole::No,
                                 ty: fun.ty,
                             };
                             continue;
@@ -403,36 +435,28 @@ impl Walker<'_> {
         else {
             return unsupported("selected callable needs a concrete instance dictionary");
         };
-        for program in self
-            .snapshot
-            .graph
-            .modules
-            .iter()
-            .map(|m| m.program.as_ref())
-            .chain(self.bundled.iter())
-        {
-            if let Some(instance) = program
+        let found = self.find_declaration(head, |program| {
+            let instance = program
                 .instances
                 .iter()
-                .find(|i| &i.interface == interface && &i.head == head)
-            {
-                if let CDecl::Instance(decl) = &program.canonical.decls[instance.declaration].node {
-                    if let Some(f) = decl.methods.iter().find(|f| f.name == *method) {
-                        return Ok((
-                            GlobalName {
-                                module: program.canonical.name.clone(),
-                                name: method.clone(),
-                            },
-                            f.clone(),
-                        ));
-                    }
-                }
-            }
+                .find(|i| &i.interface == interface && &i.head == head)?;
+            let CDecl::Instance(decl) = &program.canonical.decls[instance.declaration].node else {
+                return None;
+            };
+            let f = decl.methods.iter().find(|f| f.name == *method)?;
+            let name = GlobalName {
+                module: program.canonical.name.clone(),
+                name: method.clone(),
+            };
+            Some((name, f.clone()))
+        });
+        match found {
+            Some(found) => Ok(found),
+            None => unsupported(&format!(
+                "no reverse rule on the selected method dictionary for {}",
+                method
+            )),
         }
-        unsupported(&format!(
-            "no reverse rule on the selected method dictionary for {}",
-            method
-        ))
     }
     pub(super) fn fix_captures(&mut self, s: Site) -> Result<Site, EditError> {
         let mut s = self.resolve_local(s)?;
@@ -449,5 +473,206 @@ impl Walker<'_> {
         s.scope = scope;
         s.locked = true;
         Ok(s)
+    }
+}
+
+/// The span of each expression that `traced_call` builds. No source text has
+/// this span, so a candidate has no patch for such an expression.
+const BUILT: knot_syntax::span::Span = knot_syntax::span::Span {
+    start: u32::MAX,
+    end: u32::MAX,
+};
+
+fn built(node: CExpr) -> Spanned<CExpr> {
+    Spanned::new(BUILT, node)
+}
+
+/// The expression `a ++ b ++ ..` for the lists `parts`, or `None` for no
+/// part.
+fn appended(parts: Vec<Spanned<CExpr>>) -> Option<Spanned<CExpr>> {
+    parts.into_iter().reduce(|all, next| {
+        built(CExpr::BinOp(Ref::Builtin("++".into()), Arc::new(all), Arc::new(next)))
+    })
+}
+
+/// The expression for the list that holds `False` `index` times and then
+/// `True`: the entry of a branch trace for the branch `index`.
+fn taken(index: usize) -> Spanned<CExpr> {
+    let flag = |name: &str| built(CExpr::Ctor(Ref::Builtin(name.into())));
+    let mut flags = vec![flag("False"); index];
+    flags.push(flag("True"));
+    built(CExpr::List(flags))
+}
+
+/// The expression for the branch trace of `expr`: the `List Bool` that holds
+/// an entry (`taken`) for each `if` and `case` that the evaluation of `expr`
+/// goes through, in the order of the source. Returns `None` where `expr` has
+/// no `if` and no `case`. The trace leaves out a lambda and a `do` block in
+/// `expr`, and the body of a function that `expr` calls.
+///
+/// | `expr` | Trace |
+/// | --- | --- |
+/// | `if c then y else n` | the trace of `c`, then `if c then [True] ++ y' else [False, True] ++ n'`, with `y'` and `n'` the traces of `y` and `n` |
+/// | `case s of p0 -> b0; ..` | the trace of `s`, then the same `case` with the entry for the arm and its trace in each arm |
+/// | `l && r`, `l \|\| r` | the trace of `l`, then the trace of `r` where the operator evaluates `r` |
+/// | `let bs in b` | the same `let` around the traces of the bound expressions and of `b` |
+/// | any other | the traces of its parts |
+fn branch_trace(expr: &Spanned<CExpr>) -> Option<Spanned<CExpr>> {
+    let of = |parts: &[&Spanned<CExpr>]| {
+        appended(parts.iter().filter_map(|part| branch_trace(part)).collect())
+    };
+    let after = |first: &Spanned<CExpr>, rest: Spanned<CExpr>| {
+        appended(branch_trace(first).into_iter().chain([rest]).collect())
+    };
+    let empty = || built(CExpr::List(vec![]));
+    match &expr.node {
+        CExpr::If(condition, yes, no) => {
+            let arm = |index: usize, body: &Spanned<CExpr>| {
+                Arc::new(
+                    appended(std::iter::once(taken(index)).chain(branch_trace(body)).collect())
+                        .unwrap(),
+                )
+            };
+            after(condition, built(CExpr::If(condition.clone(), arm(0, yes), arm(1, no))))
+        }
+        CExpr::Case(scrutinee, arms) => {
+            let arms = arms
+                .iter()
+                .enumerate()
+                .map(|(index, (pattern, body))| {
+                    let trace =
+                        appended(std::iter::once(taken(index)).chain(branch_trace(body)).collect());
+                    (pattern.clone(), trace.unwrap())
+                })
+                .collect();
+            after(scrutinee, built(CExpr::Case(scrutinee.clone(), arms)))
+        }
+        CExpr::BinOp(Ref::Builtin(op), left, right) if op == "&&" || op == "||" => {
+            let Some(right) = branch_trace(right) else {
+                return branch_trace(left);
+            };
+            let (yes, no) = if op == "&&" { (right, empty()) } else { (empty(), right) };
+            after(left, built(CExpr::If(left.clone(), Arc::new(yes), Arc::new(no))))
+        }
+        CExpr::Let(bindings, body) => {
+            let mut parts: Vec<&Spanned<CExpr>> = bindings.iter().map(|(_, bound)| bound).collect();
+            parts.push(body);
+            Some(built(CExpr::Let(bindings.clone(), Arc::new(of(&parts)?))))
+        }
+        CExpr::App(a, b) | CExpr::BinOp(_, a, b) => of(&[a, b]),
+        CExpr::Negate(e)
+        | CExpr::Section(_, _, e)
+        | CExpr::FieldAccess(e, _)
+        | CExpr::Annotated(_, e) => branch_trace(e),
+        CExpr::List(parts) | CExpr::Tuple(parts) => of(&parts.iter().collect::<Vec<_>>()),
+        CExpr::Record(_, fields) => of(&fields.iter().map(|(_, e)| e).collect::<Vec<_>>()),
+        CExpr::RecordUpdate(base, fields) => {
+            let mut parts: Vec<&Spanned<CExpr>> = vec![base];
+            parts.extend(fields.iter().map(|(_, e)| e));
+            of(&parts)
+        }
+        _ => None,
+    }
+}
+
+/// The call `expr` with each argument that is a lambda with a branch trace
+/// replaced by the lambda that returns the trace (`branch_trace`). Returns
+/// `None` where the call has no such argument. The function reads through
+/// `|>` and `$` to the call that they apply.
+fn traced_call(expr: &Spanned<CExpr>) -> Option<Spanned<CExpr>> {
+    match &expr.node {
+        CExpr::App(function, argument) => {
+            let traced = match &argument.node {
+                CExpr::Lambda(parameters, body) => branch_trace(body)
+                    .map(|trace| built(CExpr::Lambda(parameters.clone(), Arc::new(trace)))),
+                _ => None,
+            };
+            let function_traced = traced_call(function);
+            if traced.is_none() && function_traced.is_none() {
+                return None;
+            }
+            Some(built(CExpr::App(
+                function_traced.map_or_else(|| function.clone(), Arc::new),
+                traced.map_or_else(|| argument.clone(), Arc::new),
+            )))
+        }
+        CExpr::BinOp(Ref::Builtin(op), left, right) if op == "|>" => Some(built(CExpr::BinOp(
+            Ref::Builtin(op.clone()),
+            left.clone(),
+            Arc::new(traced_call(right)?),
+        ))),
+        CExpr::BinOp(Ref::Builtin(op), left, right) if op == "$" => Some(built(CExpr::BinOp(
+            Ref::Builtin(op.clone()),
+            Arc::new(traced_call(left)?),
+            right.clone(),
+        ))),
+        _ => None,
+    }
+}
+
+impl Walker<'_> {
+    /// Keep as a guard of the edit that each lambda that the call at `site`
+    /// takes as a callback goes through the same `if` and `case` branches
+    /// for every input that the call gives it. `output` is the type of the
+    /// call. The companion of a callback answers for the branches that its
+    /// body takes for the current input, and checks them against the input
+    /// alone; this guard holds them against the values that the edit ends
+    /// with, as `Walker::condition` does for an `if` in source.
+    ///
+    /// The guard compares the value of the call with each such lambda
+    /// replaced by the lambda that returns its branch trace (`traced_call`).
+    /// Where that value is a list, as for `map`, the guard compares the
+    /// elements that the list has before and after the edit, so an edit that
+    /// adds an element at the end or removes one there keeps the guard.
+    /// The function keeps no guard for a call that:
+    ///
+    /// | Call | Reason |
+    /// | --- | --- |
+    /// | has no lambda with an `if` or `case` as an argument | nothing to compare |
+    /// | does not check with the replaced lambdas, as `filter` does not | the function fixes the type of the result of the callback |
+    /// | has the type `output` with the replaced lambdas, as `sortOn` has | its value holds no trace |
+    /// | fails when it runs with the replaced lambdas | the trace evaluates a condition that the call does not |
+    pub(super) fn retain_callback_branches(
+        &mut self,
+        site: &Site,
+        output: &Ty,
+    ) -> Result<(), EditError> {
+        if !site.projections.is_empty() {
+            return Ok(());
+        }
+        let Some(traced) = traced_call(&site.expr) else {
+            return Ok(());
+        };
+        let traced = Site {
+            expr: Arc::new(traced),
+            ty: None,
+            recipe: None,
+            via: None,
+            input: None,
+            ..site.clone()
+        };
+        let skipped = |error: &EditError| {
+            matches!(error, EditError::Check(_) | EditError::Runtime(_) | EditError::Unsupported(_))
+        };
+        let evaluated = self.current_declaration(&traced).and_then(|declarations| {
+            self.probes.declarations = declarations;
+            let (trace, ty) = self.probes.evaluate("current", None)?;
+            let original = trace.source()?;
+            let predicate = match &ty {
+                Ty::Named(name, _) if name == "List" => {
+                    format!("Prelude.and (Prelude.zipWith (==) current {original})")
+                }
+                _ => format!("current == {original}"),
+            };
+            let holds = ty != *output && self.probes.boolean(&predicate)?;
+            Ok(holds.then_some(predicate))
+        });
+        match evaluated {
+            Ok(Some(predicate)) => self.guards.push((traced, predicate)),
+            Ok(None) => {}
+            Err(error) if skipped(&error) => {}
+            Err(error) => return Err(error),
+        }
+        Ok(())
     }
 }

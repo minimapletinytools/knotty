@@ -14,13 +14,44 @@ use crate::unravel::LiteralPatch;
 use std::sync::Mutex;
 
 /// What a request says about lashing. No lasher names means never lash.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Lashing {
     /// The lashers the application is willing to use, by name, in the order
     /// to try them. One that makes a value is used to write a new element.
     pub lashers: Vec<String>,
-    /// The cleats it is willing to lash onto, by name. `None` is any cleat.
-    pub cleats: Option<Vec<String>>,
+    /// Patterns for the names of the cleats it is willing to lash onto. A
+    /// cleat is used if any pattern matches its name. `*` in a pattern
+    /// matches any text, and every other character matches itself. An
+    /// unnamed cleat has the name `""`. The default is the one pattern `""`:
+    /// a cleat with a name is used only by a request that asks for it.
+    pub cleats: Vec<String>,
+}
+impl Default for Lashing {
+    fn default() -> Self {
+        Self {
+            lashers: vec![],
+            cleats: vec![String::new()],
+        }
+    }
+}
+
+/// True if `pattern` matches the whole of `name`: see [`Lashing::cleats`].
+fn matches_name(pattern: &str, name: &str) -> bool {
+    let Some((start, rest)) = pattern.split_once('*') else {
+        return pattern == name;
+    };
+    let Some(mut name) = name.strip_prefix(start) else {
+        return false;
+    };
+    let mut parts = rest.split('*').collect::<Vec<_>>();
+    let end = parts.pop().unwrap_or_default();
+    for part in parts {
+        let Some(at) = name.find(part) else {
+            return false;
+        };
+        name = &name[at + part.len()..];
+    }
+    name.ends_with(end)
 }
 
 /// A cleat a lasher could go after, in entry-file coordinates.
@@ -36,8 +67,8 @@ pub(super) type Slot<T> = Arc<Mutex<Option<T>>>;
 /// Stops a traversal at the first cleat the request reaches.
 #[derive(Clone, Default)]
 pub(super) struct Halt {
-    /// The cleat names to stop at; `None` is any.
-    pub names: Option<Vec<String>>,
+    /// The cleats to stop at: see [`Lashing::cleats`].
+    pub cleats: Vec<String>,
     /// Stop at a cleat. Off, the lashed cleats are still kept.
     pub lash: bool,
     /// Cleats already tried where no lasher was kept.
@@ -103,12 +134,13 @@ impl Walker<'_> {
             return Ok(());
         };
         if halt.kept.contains(&site.expr.span) {
+            self.lasher_passed = true;
             return Err(EditError::RuleFailed);
         }
         if !halt.lash
             || !self.lashable(site)
             || halt.skip.contains(&site.expr.span)
-            || halt.names.as_ref().is_some_and(|names| !names.contains(&name))
+            || !halt.cleats.iter().any(|pattern| matches_name(pattern, &name))
         {
             return Ok(());
         }
@@ -142,7 +174,7 @@ impl Walker<'_> {
             let input = site
                 .input
                 .clone()
-                .filter(|input| !self.snag_pins.contains(&input.0));
+                .filter(|input| !self.snag_pinned_input(&input.0));
             // The argument was marked inside the innermost call: it is nearer.
             if let Some(input) = input.as_ref().filter(|input| input.1 >= depth) {
                 return self.pin_next(&input.0);
@@ -176,7 +208,18 @@ impl Walker<'_> {
 
     /// The rule argument at `site` snagged in an earlier attempt.
     pub(super) fn snag_pinned(&self, site: &Site) -> bool {
-        !self.snag_pins.is_empty() && self.snag_pins.contains(&input_key(site))
+        !self.snag_pins.is_empty() && self.snag_pinned_input(&input_key(site))
+    }
+
+    /// `input`, or the whole value that it is a part of, snagged in an earlier
+    /// attempt.
+    pub(super) fn snag_pinned_input(&self, input: &Input) -> bool {
+        self.snag_pins.contains(input)
+            || (input.part.is_some()
+                && self.snag_pins.contains(&Input {
+                    part: None,
+                    ..input.clone()
+                }))
     }
 
     /// Remember the first list literal that is given a new element: the end
@@ -203,7 +246,12 @@ impl Walker<'_> {
 }
 
 pub(super) fn input_key(site: &Site) -> Input {
-    (site.module.clone(), site.expr.span.start, site.expr.span.end)
+    Input {
+        module: site.module.clone(),
+        start: site.expr.span.start,
+        end: site.expr.span.end,
+        part: site.projections.last().and_then(|part| part.name.clone()),
+    }
 }
 
 /// The expression at `site` runs on to the right as far as it can.
@@ -445,7 +493,7 @@ impl SourceEditor {
         runs: &std::cell::Cell<usize>,
     ) -> Result<SourceEdit, EditError> {
         let mut halt = Halt {
-            names: self.lashing.cleats.clone(),
+            cleats: self.lashing.cleats.clone(),
             lash: true,
             skip,
             kept: kept.to_vec(),

@@ -160,7 +160,7 @@ impl Session {
             .map(|(g, e)| (g.clone(), *e))
             .collect::<Vec<_>>();
         next.globals
-            .retain(|global, _| next.program.globals.contains_key(global));
+            .retain(|global| next.program.globals.contains_key(global));
         for (global, expression) in globals {
             if let Some(thunk) = next.globals.get(&global).copied() {
                 if self.program.globals.get(&global) != Some(&expression) {

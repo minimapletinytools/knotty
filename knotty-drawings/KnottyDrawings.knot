@@ -188,8 +188,9 @@ text :: Float -> Float -> String -> Node
 text x y content =
     shape (TextShape Text { x = x, y = y, content = content, font = defaultFont, fill = defaultFill, stroke = defaultStroke })
 
--- Not a cleat: a setter lashed onto a group would answer a request for one
--- child by changing them all.
+-- A cleat for transforms only: any other setter lashed onto a group would
+-- answer a request for one child by changing them all.
+@cleat("transform")
 @unravel(DrawingUnravel.🧶group)
 group :: List Node -> Node
 group children = ContainerNode Container { kind = Group, common = defaultCommon, children = children }
@@ -448,6 +449,7 @@ set_id nodeId = map_common (\common -> common { id = Just nodeId })
 set_transform :: Transform -> Node -> Node
 set_transform transform = map_common (\common -> common { transform = transform })
 
+@lasher("transform")
 @unravel(DrawingUnravel.🧶add_transform)
 add_transform :: TransformOp -> Node -> Node
 add_transform operation = map_common (\common -> common { transform = operation : common.transform })

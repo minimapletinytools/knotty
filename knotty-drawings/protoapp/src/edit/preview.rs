@@ -17,6 +17,10 @@ pub enum PreviewRequest {
         session: String,
         snapshot: String,
         key: String,
+        /// How to write the move of a group: the `route` that the check of
+        /// its geometry answered.
+        #[serde(default)]
+        route: Option<group_move::Route>,
     },
     /// A drawing control. `index` picks the whip; `key` is the selected object, if any.
     BeginWhip {
@@ -65,8 +69,20 @@ pub(super) struct PropertyPreview {
 enum PreviewTarget {
     Property(String),
     Geometry,
+    GroupMove(group_move::Group, group_move::Route),
     /// Sets the control's own binding; the request never passes through `program`.
     Whip(crate::whips::Slider),
+}
+
+fn group_of(drawing: &Drawing, snapshot: &str, key: &str) -> Result<group_move::Group, String> {
+    let render = drawing.check_snapshot(snapshot)?;
+    let node = crate::find_node(&render.scene, key).ok_or("Unknown scene element.")?;
+    if node["kind"] != "group" {
+        return Err("This selection is not a group.".into());
+    }
+    let key = render.source_key(key)?;
+    let frames = geometry::frames(render, &key)?;
+    Ok(group_move::Group { key, node: node.clone(), frames })
 }
 
 impl Editor {
@@ -111,6 +127,7 @@ impl Editor {
                 session,
                 snapshot,
                 key,
+                route: None,
             } => self.preview_begin(
                 drawing,
                 session,
@@ -119,6 +136,15 @@ impl Editor {
                 PreviewTarget::Geometry,
                 path,
             ),
+            PreviewRequest::BeginGeometry {
+                session,
+                snapshot,
+                key,
+                route: Some(route),
+            } => group_of(drawing, &snapshot, &key).and_then(|group| {
+                let target = PreviewTarget::GroupMove(group, route);
+                self.preview_begin(drawing, session, snapshot, key, target, None)
+            }),
             PreviewRequest::BeginWhip {
                 session,
                 snapshot,
@@ -328,6 +354,10 @@ impl Editor {
                 &preview.frames,
                 self.reuse_path_queries,
             )?,
+            PreviewTarget::GroupMove(group, route) => {
+                let (dx, dy) = geometry::group_offset(value)?;
+                (group.request(*route, dx, dy)?, None)
+            }
         };
         let phase = Instant::now();
         if self.engine.is_none() {
@@ -397,6 +427,7 @@ impl Editor {
         let phase = Instant::now();
         let lashing = match &preview.target {
             PreviewTarget::Property(field) => crate::edit::lashing(&[field]),
+            PreviewTarget::GroupMove(_, route) => route.lashing(),
             _ => Default::default(),
         };
         self.engine.as_mut().unwrap().set_lashing(lashing);

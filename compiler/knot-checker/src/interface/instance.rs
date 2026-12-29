@@ -7,6 +7,7 @@
 //! `reduce` is just the residual-obligation view of that same evidence tree.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use knot_canonical::ast::{CConstraint, CDecl, CType, Ref};
 use knot_syntax::span::Spanned;
@@ -38,11 +39,77 @@ pub struct InstanceEntry {
 #[derive(Debug, Default, Clone)]
 pub struct InstanceTable {
     entries: HashMap<(String, Ref), InstanceEntry>,
+    /// The data families in scope. A class instance on a family application
+    /// is selected by the family's arguments, not by the family alone.
+    families: HashSet<Ref>,
+    /// The instances of the derived data family that the compiler generates
+    /// (`crate::request`). The table has no entry for the class instance of
+    /// one: `resolve_relation` reads it from here.
+    pub(crate) requests: crate::request::RequestScope,
+    /// The keys of the relation instances among `entries`, in the order in
+    /// which the table took them: a module's own in the order of their
+    /// declaration, and imported ones module by module.
+    declared: Vec<(String, Ref)>,
+    /// The table that this table extends, such as the Prelude's under the
+    /// table of a module. A lookup that finds nothing here continues there,
+    /// so a check shares the instances it did not declare and copies none.
+    base: Option<Arc<InstanceTable>>,
 }
 
 impl InstanceTable {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Returns this table extended over `base`: it answers for its own
+    /// entries and families and for those of `base`. It takes the generated
+    /// instances of `base` if it has none of its own.
+    pub fn over(mut self, base: Arc<InstanceTable>) -> Self {
+        assert!(self.base.is_none(), "the table already extends another");
+        if self.requests.is_empty() {
+            self.requests = base.requests.clone();
+        }
+        self.base = Some(base);
+        self
+    }
+
+    /// An iterator over this table and then each table under it, nearest
+    /// first.
+    fn layers(&self) -> impl Iterator<Item = &InstanceTable> {
+        std::iter::successors(Some(self), |table| table.base.as_deref())
+    }
+
+    /// An iterator over the relation instances of `interface` in every layer,
+    /// each with its dictionary's head.
+    fn relations<'a>(
+        &'a self,
+        interface: &'a str,
+    ) -> impl Iterator<Item = (&'a Ref, &'a RelationInstance)> {
+        self.layers()
+            .flat_map(|table| &table.entries)
+            .filter_map(move |((name, head), entry)| {
+                let relation = entry.relation.as_ref().filter(|_| name == interface)?;
+                Some((head, relation))
+            })
+    }
+
+    /// The relation instances of `interface` in the order of their
+    /// declaration: those of the table that this table extends come first,
+    /// then the instances that this table imported, module by module, then
+    /// its own.
+    pub fn relations_in_order(&self, interface: &str) -> Vec<&RelationInstance> {
+        let mut layers: Vec<_> = self.layers().collect();
+        layers.reverse();
+        layers
+            .into_iter()
+            .flat_map(|table| {
+                table
+                    .declared
+                    .iter()
+                    .filter(move |(name, _)| name == interface)
+                    .filter_map(|key| table.entries.get(key)?.relation.as_ref())
+            })
+            .collect()
     }
 
     pub(crate) fn import_entries(
@@ -65,8 +132,11 @@ impl InstanceTable {
                 });
                 continue;
             }
-            if let std::collections::hash_map::Entry::Vacant(slot) = self.entries.entry(key) {
-                slot.insert(entry.clone());
+            if self.layers().all(|table| !table.entries.contains_key(&key)) {
+                if entry.relation.is_some() {
+                    self.declared.push(key.clone());
+                }
+                self.entries.insert(key, entry.clone());
             } else {
                 errors.push(TypeError {
                     span: knot_syntax::span::Span::new(0, 0),
@@ -94,8 +164,12 @@ impl InstanceTable {
         kind: InstanceKind,
     ) {
         let context = ordered_context(&targets, &context);
+        let key = (interface.to_string(), head);
+        if !self.entries.contains_key(&key) {
+            self.declared.push(key.clone());
+        }
         self.entries.insert(
-            (interface.into(), head),
+            key,
             InstanceEntry {
                 kind,
                 requires: Vec::new(),
@@ -105,13 +179,17 @@ impl InstanceTable {
     }
 
     fn overlaps(&self, interface: &str, targets: &[CType]) -> bool {
-        self.entries.iter().any(|((name, _), entry)| {
-            name == interface
-                && entry
-                    .relation
-                    .as_ref()
-                    .is_some_and(|r| relation::overlaps(&r.targets, targets))
-        })
+        self.relations(interface)
+            .any(|(_, r)| relation::overlaps(&r.targets, targets))
+    }
+
+    /// Records that `family` is a data family.
+    pub fn declare_family(&mut self, family: Ref) {
+        self.families.insert(family);
+    }
+
+    pub fn is_family(&self, r: &Ref) -> bool {
+        self.layers().any(|table| table.families.contains(r))
     }
 
     pub fn has_instance(&self, interface: &str, head: &Ref) -> bool {
@@ -125,7 +203,8 @@ impl InstanceTable {
     }
 
     fn entry(&self, interface: &str, head: &Ref) -> Option<&InstanceEntry> {
-        self.entries.get(&(interface.to_string(), head.clone()))
+        let key = (interface.to_string(), head.clone());
+        self.layers().find_map(|table| table.entries.get(&key))
     }
 
     pub fn insert_builtin(&mut self, interface: &str, head: Ref, requires: Vec<(usize, String)>) {
@@ -137,13 +216,6 @@ impl InstanceTable {
                 relation: None,
             },
         );
-    }
-
-    /// Coherence has already been checked when user declarations are merged.
-    pub fn merge_from(&mut self, other: InstanceTable) {
-        for (key, entry) in other.entries {
-            self.entries.entry(key).or_insert(entry);
-        }
     }
 
     fn insert_declared_unchecked(
@@ -174,7 +246,7 @@ pub(crate) fn instance_requires(
     for (pos, arg) in args.iter().enumerate() {
         if let CType::Var(name) = arg {
             for c in constraints {
-                if c.type_vars == [name.clone()] && !requires.contains(&(pos, c.interface.clone()))
+                if c.args == [CType::Var(name.clone())] && !requires.contains(&(pos, c.interface.clone()))
                 {
                     requires.push((pos, c.interface.clone()));
                 }
@@ -208,8 +280,8 @@ fn instance_head(
     }
     if constraints
         .iter()
-        .flat_map(|c| &c.type_vars)
-        .any(|v| !vars.contains(v))
+        .flat_map(|c| c.mentioned_vars())
+        .any(|v| !vars.iter().any(|known| known == v))
     {
         return Err(TypeErrorKind::UnsupportedInstanceHead {
             reason: "every instance-context variable must occur in the instance head".to_string(),
@@ -260,7 +332,11 @@ fn derive_instances<'a>(
                 // Already reported as UnknownInterface during canonicalization.
                 continue;
             }
-            let reason = if !DERIVABLE_INTERFACES.contains(&interface.as_str()) {
+            let reason = if knot_canonical::derived::is_sensitive(interface) {
+                Some(format!(
+                    "the compiler generates the {interface} instance of every data type with a Sensitivity instance, so remove it from the deriving clause"
+                ))
+            } else if !DERIVABLE_INTERFACES.contains(&interface.as_str()) {
                 Some(format!(
                     "{interface} cannot be derived automatically -- write the instance by hand"
                 ))
@@ -313,11 +389,10 @@ fn infer_derived_requirements(
     derivations: &[Derivation],
     accepted: &[bool],
     table: &mut InstanceTable,
-    builtins: &InstanceTable,
+    builtins: &Arc<InstanceTable>,
     errors: &mut Vec<TypeError>,
 ) {
-    let mut working = table.clone();
-    working.merge_from(builtins.clone());
+    let mut working = table.clone().over(builtins.clone());
     let no_given = HashMap::new();
     let mut sub = Substitution::new();
     let mut failures: Vec<Option<String>> = vec![None; derivations.len()];
@@ -400,11 +475,20 @@ fn infer_derived_requirements(
     }
 }
 
+/// Builds the table of the instances that `decls` declare and derive, and
+/// checks them against those and the instances of `builtins`. The table it
+/// returns holds the module's own instances only: `InstanceTable::over` puts
+/// it over `builtins`.
 pub fn build_instance_table(
     decls: &[Spanned<CDecl>],
-    builtins: &InstanceTable,
+    builtins: &Arc<InstanceTable>,
 ) -> (InstanceTable, Vec<TypeError>) {
     let mut table = InstanceTable::new();
+    for d in decls {
+        if let CDecl::DataFamily(name, _) = &d.node {
+            table.declare_family(Ref::TopLevel(name.clone()));
+        }
+    }
     let mut errors = Vec::new();
     let mut declared = Vec::new();
     let mut relations = Vec::new();
@@ -422,13 +506,38 @@ pub fn build_instance_table(
         if inst.targets.len() != expected {
             continue;
         } // kind checker reports arity
-        if expected > 1 || inst.constraints.iter().any(|c| c.type_vars.len() > 1) {
-            let validation = if expected == 1 {
+        let families = table.families.clone();
+        let is_family = |r: &Ref| families.contains(r) || builtins.is_family(r);
+        // An instance on a data family application is matched as a pattern,
+        // as a binary instance is: `Eq (F Int)` and `Eq (F Float)` differ only
+        // in the family's argument.
+        let on_family =
+            matches!(inst.targets.as_slice(), [CType::Named(head, _)] if is_family(head));
+        if expected > 1 || on_family || inst.constraints.iter().any(|c| {
+            c.args.len() > 1 || c.args.iter().any(|a| !matches!(a, CType::Var(_)))
+        }) {
+            // A unary instance on a family application takes what a data
+            // instance head takes, as a unary instance on any other type takes
+            // one constructor applied to distinct type variables.
+            let family_head = match inst.targets.as_slice() {
+                [CType::Named(_, args)] if on_family && expected == 1 => {
+                    crate::family::unsupported_head(args)
+                }
+                _ => None,
+            };
+            let validation = if let Some(reason) = family_head {
+                Err(TypeErrorKind::UnsupportedInstanceHead {
+                    reason: format!(
+                        "an instance on a data family application takes the arguments of a \
+                         data instance head: {reason}"
+                    ),
+                })
+            } else if expected == 1 && !on_family {
                 instance_head(&inst.interface, &inst.targets[0], &inst.constraints)
                     .map(|_| ())
-                    .and_then(|_| relation::validate(&inst.targets, &inst.constraints))
+                    .and_then(|_| relation::validate(&inst.targets, &inst.constraints, &is_family))
             } else {
-                relation::validate(&inst.targets, &inst.constraints)
+                relation::validate(&inst.targets, &inst.constraints, &is_family)
             };
             if let Err(kind) = validation {
                 errors.push(TypeError { span: d.span, kind });
@@ -440,12 +549,10 @@ pub fn build_instance_table(
                 || table.overlaps(&inst.interface, &inst.targets)
                 || builtins.overlaps(&inst.interface, &inst.targets)
             {
-                errors.push(TypeError {
-                    span: d.span,
-                    kind: TypeErrorKind::DuplicateInstance {
-                        interface: inst.interface.clone(),
-                    },
-                });
+                let kind = TypeErrorKind::DuplicateInstance {
+                    interface: inst.interface.clone(),
+                };
+                errors.push(TypeError { span: d.span, kind });
             } else {
                 table.insert_relation(
                     &inst.interface,
@@ -513,8 +620,7 @@ pub fn build_instance_table(
         builtins,
         &mut errors,
     );
-    let mut working = table.clone();
-    working.merge_from(builtins.clone());
+    let working = table.clone().over(builtins.clone());
     // A unary instance may itself require a binary relation. Its superclass
     // proof must use that whole context just as its method bodies do.
     for (inst, span) in relations {
@@ -531,7 +637,11 @@ pub fn build_instance_table(
         let target = crate::predicate::pack(&mut sub, targets);
         let mut given: HashMap<TypeVarId, HashSet<String>> = HashMap::new();
         for c in &inst.constraints {
-            let args = c.type_vars.iter().map(|v| vars[v]).collect();
+            let args = c
+                .args
+                .iter()
+                .map(|a| crate::constrain::decl::instantiate_rigid(&mut sub, a, &mut vars))
+                .collect();
             given
                 .entry(crate::predicate::pack(&mut sub, args))
                 .or_default()
@@ -612,9 +722,13 @@ pub enum Residual {
 pub enum ReduceError {
     /// No instance provides `interface` for `ty`.
     NoInstance { interface: String, ty: TypeVarId },
+    /// The data type `ty` has no instance of the derived data family, so the
+    /// compiler generates no instance of `interface` for it. `reason` says
+    /// why it has none.
+    NoDerivedInstance { interface: String, ty: TypeVarId, reason: String },
     /// A rigid variable was asked for an interface its signature (or
     /// instance context) doesn't grant.
-    NotGiven { interface: String },
+    NotGiven { interface: String, ty: TypeVarId },
 }
 
 /// A proof tree used by both checking and elaboration. Residual leaves are
@@ -707,16 +821,17 @@ pub fn resolve(
         interface: interface.to_string(),
         ty: root,
     };
-    let given_root = if given.contains_key(&root) {
-        Some(root)
-    } else {
-        given
-            .keys()
-            .copied()
-            .filter(|v| crate::predicate::same(sub, *v, root))
-            .min()
-    };
-    if let Some(given_root) = given_root {
+    // Two contexts of one signature can relate the same types through
+    // different interfaces, e.g. `FromSensitivity (Maybe a) a` and
+    // `ToSensitivity (Maybe a) a`. Each is a given under its own key, so the
+    // search reads every key that holds these types, in a fixed order.
+    let mut given_roots: Vec<_> = given
+        .keys()
+        .copied()
+        .filter(|v| *v == root || crate::predicate::same(sub, *v, root))
+        .collect();
+    given_roots.sort_by_key(|v| (*v != root, *v));
+    for given_root in given_roots {
         let givens = &given[&given_root];
         // Prefer the exact parameter, then deterministic superclass paths.
         let mut sources: Vec<_> = givens.iter().collect();
@@ -740,6 +855,7 @@ pub fn resolve(
     if sub.is_rigid(root) {
         return Err(ReduceError::NotGiven {
             interface: interface.to_string(),
+            ty: root,
         });
     }
     let residual = |obligation| {
@@ -761,16 +877,40 @@ pub fn resolve(
     match structure {
         Structure::Predicate(args) => resolve_relation(sub, table, given, interface, root, &args),
         Structure::App(head, args) | Structure::Ctor(head, args) => {
-            let entry = table.entry(interface, &head).ok_or_else(no_instance)?;
-            if entry.relation.is_some() {
-                return resolve_relation(sub, table, given, interface, root, &[root]);
-            }
+            let generated;
+            let requires = match table.entry(interface, &head) {
+                Some(entry) if entry.relation.is_some() => {
+                    return resolve_relation(sub, table, given, interface, root, &[root])
+                }
+                Some(entry) => &entry.requires,
+                // The instances on a data family application are patterns.
+                None if table.is_family(&head) => {
+                    return resolve_relation(sub, table, given, interface, root, &[root])
+                }
+                // The table has no entry for the instance that the compiler
+                // generates for a data type: the type's declaration gives it.
+                None => match table.requests.sensitive_instance(interface, &head) {
+                    Some(Ok(requires)) => {
+                        generated = requires;
+                        &generated
+                    }
+                    Some(Err(reason)) => {
+                        return Err(ReduceError::NoDerivedInstance {
+                            interface: interface.to_string(),
+                            ty: root,
+                            reason,
+                        })
+                    }
+                    None => return Err(no_instance()),
+                },
+            };
             let mut evidence = Vec::new();
-            for (pos, req) in &entry.requires {
+            for (pos, req) in requires {
                 // A malformed type can reach here after kind checking failed.
                 let arg = args.get(*pos).ok_or_else(no_instance)?;
                 evidence.push(resolve(sub, table, given, req, *arg)?);
             }
+            let head = knot_canonical::derived::sensitive_dictionary(interface, &head).unwrap_or(head);
             Ok(Evidence::Instance {
                 dictionary: Dictionary {
                     interface: interface.to_string(),
@@ -797,6 +937,13 @@ pub fn resolve(
         Structure::Unit if is_structural(interface) => {
             structural(StructuralShape::Unit, Vec::new())
         }
+        // The Prelude declares the instance of a tuple or of `()` as a
+        // pattern, as it declares an instance on a family application.
+        Structure::Unit | Structure::Tuple(_)
+            if knot_canonical::derived::is_sensitive(interface) =>
+        {
+            resolve_relation(sub, table, given, interface, root, &[root])
+        }
         Structure::Unit | Structure::Fn(..) | Structure::Tuple(_) => {
             Err(no_instance())
         }
@@ -811,19 +958,33 @@ fn resolve_relation(
     ty: TypeVarId,
     args: &[TypeVarId],
 ) -> Result<Evidence, ReduceError> {
-    for ((name, head), entry) in &table.entries {
-        if name != interface {
+    // One outline of the arguments rules out most heads without a walk of
+    // the substitution for each: a program has one `Constriction` instance
+    // for each of its data types.
+    let outlines: Vec<_> = args.iter().map(|&a| relation::outline(sub, a, 3)).collect();
+    // The class instance of a generated instance of the derived data family
+    // is no entry of the table: the data type's declaration gives it.
+    let generated = table.requests.class_instance(sub, interface, args);
+    let generated = generated.as_ref().map(|i| (&i.head, &i.targets, &i.context));
+    let declared = table
+        .relations(interface)
+        .map(|(head, relation)| (head, &relation.targets, &relation.context));
+    for (head, targets, context) in generated.into_iter().chain(declared) {
+        if targets.len() != outlines.len()
+            || !targets.iter().zip(&outlines).all(|(p, o)| relation::admits(p, o))
+        {
             continue;
         }
-        let Some(relation) = &entry.relation else {
-            continue;
-        };
-        let Some(vars) = relation::matches(sub, &relation.targets, args) else {
+        let Some(vars) = relation::matches(sub, targets, args) else {
             continue;
         };
         let mut evidence = Vec::new();
-        for c in &relation.context {
-            let args = c.type_vars.iter().map(|v| vars[v]).collect();
+        for c in context {
+            let args = c
+                .args
+                .iter()
+                .map(|a| relation::instantiate(sub, a, &vars))
+                .collect();
             let obligation = crate::predicate::pack(sub, args);
             evidence.push(resolve(sub, table, given, &c.interface, obligation)?);
         }
@@ -929,7 +1090,17 @@ pub fn reduce_error_kind(sub: &mut Substitution, e: ReduceError) -> TypeErrorKin
             interface,
             ty: crate::print::print_type(sub, ty),
         },
-        ReduceError::NotGiven { interface } => TypeErrorKind::NoInstanceForRigid { interface },
+        ReduceError::NoDerivedInstance { interface, ty, reason } => {
+            TypeErrorKind::NoDerivedInstance {
+                interface,
+                ty: crate::print::print_type(sub, ty),
+                reason,
+            }
+        }
+        ReduceError::NotGiven { interface, ty } => TypeErrorKind::NoInstanceForRigid {
+            interface,
+            ty: crate::print::print_type(sub, ty),
+        },
     }
 }
 
@@ -1020,7 +1191,7 @@ mod tests {
         let cs = decls(
             "data Shape\n  = Circle Float\n  | Rectangle Float Float\n  deriving (Eq, Ord, Show)\n",
         );
-        let (table, errors) = build_instance_table(&cs, &builtins);
+        let (table, errors) = build_instance_table(&cs, &Arc::new(builtins));
         assert!(errors.is_empty(), "{errors:?}");
         let shape = Ref::TopLevel("Shape".to_string());
         assert!(table.has_instance("Eq", &shape));
@@ -1031,7 +1202,7 @@ mod tests {
     #[test]
     fn a_generic_adt_derives_a_positional_requirement_for_each_parameter_used() {
         let cs = decls("data Box a = Box a\n  deriving (Eq)\n");
-        let (table, errors) = build_instance_table(&cs, &InstanceTable::new());
+        let (table, errors) = build_instance_table(&cs, &Default::default());
         assert!(errors.is_empty(), "{errors:?}");
         let entry = table
             .entry("Eq", &Ref::TopLevel("Box".to_string()))
@@ -1042,7 +1213,7 @@ mod tests {
     #[test]
     fn a_recursive_adt_can_derive_show_via_a_canonical_self_reference() {
         let cs = decls("data Tree a\n  = Leaf\n  | Node (Tree a) a (Tree a)\n  deriving (Show)\n");
-        let (table, errors) = build_instance_table(&cs, &InstanceTable::new());
+        let (table, errors) = build_instance_table(&cs, &Default::default());
         assert!(errors.is_empty(), "{errors:?}");
         let entry = table
             .entry("Show", &Ref::TopLevel("Tree".to_string()))
@@ -1056,7 +1227,7 @@ mod tests {
         builtins.insert_builtin("Semigroup", Ref::Builtin("String".to_string()), vec![]);
         builtins.insert_builtin("Monoid", Ref::Builtin("String".to_string()), vec![]);
         let cs = decls("data Wrapper = Wrap String\n  deriving (Semigroup, Monoid)\n");
-        let (table, errors) = build_instance_table(&cs, &builtins);
+        let (table, errors) = build_instance_table(&cs, &Arc::new(builtins));
         assert!(errors.is_empty(), "{errors:?}");
         let wrapper = Ref::TopLevel("Wrapper".to_string());
         assert!(table.has_instance("Semigroup", &wrapper));
@@ -1068,7 +1239,7 @@ mod tests {
         // There's no sane `<>` between two different constructors of a sum
         // type.
         let cs = decls("data Shape\n  = Circle Float\n  | Square Float\n  deriving (Semigroup)\n");
-        let (_table, errors) = build_instance_table(&cs, &InstanceTable::new());
+        let (_table, errors) = build_instance_table(&cs, &Default::default());
         assert!(errors.iter().any(|e| matches!(
             &e.kind,
             TypeErrorKind::CannotDeriveInterface { interface, type_name, .. }
@@ -1084,15 +1255,15 @@ mod tests {
         let mut builtins = InstanceTable::new();
         builtins.insert_builtin("Num", Ref::Builtin("Int".to_string()), vec![]);
         let cs = decls("data MyNum = MyNum Int\n  deriving (Num)\n");
-        let (_table, errors) = build_instance_table(&cs, &builtins);
+        let (_table, errors) = build_instance_table(&cs, &Arc::new(builtins));
         assert!(errors.iter().any(|e| matches!(
             &e.kind,
             TypeErrorKind::CannotDeriveInterface { interface, .. } if interface == "Num"
         )));
     }
 
-    fn prelude_table() -> InstanceTable {
-        crate::prelude::seed(&mut Substitution::new()).1
+    fn prelude_table() -> Arc<InstanceTable> {
+        Arc::new(crate::prelude::seed(&mut Substitution::new()).1)
     }
 
     fn derived_requires(src: &str, interface: &str, type_name: &str) -> Vec<(usize, String)> {
@@ -1220,7 +1391,7 @@ mod tests {
     #[test]
     fn deriving_with_a_concrete_field_that_has_no_instance_is_rejected() {
         let cs = decls("data Weird = Weird Int\n  deriving (Semigroup)\n");
-        let (_table, errors) = build_instance_table(&cs, &InstanceTable::new());
+        let (_table, errors) = build_instance_table(&cs, &Default::default());
         assert!(errors.iter().any(|e| matches!(
             &e.kind,
             TypeErrorKind::CannotDeriveInterface { interface, .. } if interface == "Semigroup"
@@ -1230,7 +1401,7 @@ mod tests {
     #[test]
     fn deriving_eq_on_a_unit_field_is_accepted() {
         let cs = decls("data Event = Clicked ()\n  deriving (Eq)\n");
-        let (table, errors) = build_instance_table(&cs, &InstanceTable::new());
+        let (table, errors) = build_instance_table(&cs, &Default::default());
         assert!(errors.is_empty(), "{errors:?}");
         assert!(table.has_instance("Eq", &Ref::TopLevel("Event".to_string())));
     }
@@ -1240,7 +1411,7 @@ mod tests {
         // Unit only derives Eq/Ord/Show structurally, never Semigroup/Monoid
         // -- matches check_instance's own existing asymmetry for Unit.
         let cs = decls("data Event = Clicked ()\n  deriving (Semigroup)\n");
-        let (_table, errors) = build_instance_table(&cs, &InstanceTable::new());
+        let (_table, errors) = build_instance_table(&cs, &Default::default());
         assert!(errors.iter().any(|e| matches!(
             &e.kind,
             TypeErrorKind::CannotDeriveInterface { interface, .. } if interface == "Semigroup"
@@ -1254,7 +1425,7 @@ mod tests {
              instance Eq Shape where\n  (==) a b = True\n\
              instance Ord Shape where\n  compare a b = EQ\n",
         );
-        let (table, errors) = build_instance_table(&cs, &InstanceTable::new());
+        let (table, errors) = build_instance_table(&cs, &Default::default());
         assert!(errors.is_empty(), "{errors:?}");
         assert!(table.has_instance("Eq", &Ref::TopLevel("Shape".to_string())));
         assert!(table.has_instance("Ord", &Ref::TopLevel("Shape".to_string())));
@@ -1263,7 +1434,7 @@ mod tests {
     #[test]
     fn declaring_ord_without_eq_first_is_a_missing_superclass_error() {
         let cs = decls("data Shape = Circle Float\ninstance Ord Shape where\n  compare a b = EQ\n");
-        let (_table, errors) = build_instance_table(&cs, &InstanceTable::new());
+        let (_table, errors) = build_instance_table(&cs, &Default::default());
         assert!(errors.iter().any(|e| matches!(
             &e.kind,
             TypeErrorKind::MissingSuperclassInstance { interface, superclass }
@@ -1283,7 +1454,7 @@ mod tests {
              instance Ord Shape where\n  compare a b = EQ\n\
              instance Eq Shape where\n  (==) a b = True\n",
         );
-        let (table, errors) = build_instance_table(&cs, &InstanceTable::new());
+        let (table, errors) = build_instance_table(&cs, &Default::default());
         assert!(errors.is_empty(), "{errors:?}");
         assert!(table.has_instance("Eq", &Ref::TopLevel("Shape".to_string())));
         assert!(table.has_instance("Ord", &Ref::TopLevel("Shape".to_string())));
@@ -1301,7 +1472,7 @@ mod tests {
              instance Ord Shape where\n  compare a b = EQ\n\
              instance Ord Shape where\n  compare a b = EQ\n",
         );
-        let (_table, errors) = build_instance_table(&cs, &InstanceTable::new());
+        let (_table, errors) = build_instance_table(&cs, &Default::default());
         let duplicates = errors
             .iter()
             .filter(|e| matches!(&e.kind, TypeErrorKind::DuplicateInstance { .. }))
@@ -1321,7 +1492,7 @@ mod tests {
              instance Eq Shape where\n  (==) a b = True\n\
              instance Eq Shape where\n  (==) a b = False\n",
         );
-        let (_table, errors) = build_instance_table(&cs, &InstanceTable::new());
+        let (_table, errors) = build_instance_table(&cs, &Default::default());
         assert!(errors
             .iter()
             .any(|e| matches!(&e.kind, TypeErrorKind::DuplicateInstance { interface } if interface == "Eq")));
@@ -1331,14 +1502,14 @@ mod tests {
     fn redeclaring_an_instance_a_builtin_type_already_has_is_a_duplicate_error() {
         // Task #40: build_instance_table's own coherence pass used to only
         // ever see a module's own declared instances, not the builtin
-        // table it gets merged with only afterward (InstanceTable::
-        // merge_from) -- so `instance Eq Int where ...` type-checked as if
+        // table it is put over only afterward (InstanceTable::over) -- so
+        // `instance Eq Int where ...` type-checked as if
         // Int had no Eq instance yet at all. Now `builtins` is consulted
         // too.
         let mut builtins = InstanceTable::new();
         builtins.insert_builtin("Eq", Ref::Builtin("Int".to_string()), vec![]);
         let cs = decls("instance Eq Int where\n  (==) a b = False\n");
-        let (table, errors) = build_instance_table(&cs, &builtins);
+        let (table, errors) = build_instance_table(&cs, &Arc::new(builtins));
         assert!(errors
             .iter()
             .any(|e| matches!(&e.kind, TypeErrorKind::DuplicateInstance { interface } if interface == "Eq")));
@@ -1354,7 +1525,7 @@ mod tests {
         let mut builtins = InstanceTable::new();
         builtins.insert_builtin("Eq", Ref::Builtin("Int".to_string()), vec![]);
         let cs = decls("instance Semigroup Int where\n  (<>) a b = a\n");
-        let (table, errors) = build_instance_table(&cs, &builtins);
+        let (table, errors) = build_instance_table(&cs, &Arc::new(builtins));
         assert!(errors.is_empty(), "{errors:?}");
         assert!(table.has_instance("Semigroup", &Ref::Builtin("Int".to_string())));
     }
@@ -1607,7 +1778,7 @@ mod tests {
             "data Box a = Box a\n\
              instance Eq a => Eq (Box a) where\n  (==) x y = True\n",
         );
-        let (table, errors) = build_instance_table(&cs, &InstanceTable::new());
+        let (table, errors) = build_instance_table(&cs, &Default::default());
         assert!(errors.is_empty(), "{errors:?}");
 
         let mut sub = Substitution::new();
@@ -1700,7 +1871,7 @@ mod tests {
              instance Eq a => Eq (Box a) where\n  (==) (Box x) (Box y) = x < y\n",
         );
         assert!(
-            has(&errors, "NoInstanceForRigid { interface: \"Ord\""),
+            has(&errors, "NoInstanceForRigid { interface: \"Ord\", ty: \"a\" }"),
             "{errors:?}"
         );
     }

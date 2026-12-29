@@ -22,11 +22,25 @@ pub enum Type {
     Unit,
 }
 
-/// e.g. `Ord a` in `Ord a => a -> a -> a`.
+/// A constraint of a context: `Ord a` in `Ord a => a -> a -> a`, or
+/// `Constriction (Sensitivity a) a` in an instance context. A signature's
+/// context takes type variables only; an instance context also takes a type
+/// constructor applied to types (spec §10.7).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Constraint {
     pub interface: String,
-    pub type_vars: Vec<String>,
+    /// One type per parameter of the interface.
+    pub args: Vec<Type>,
+}
+
+impl Constraint {
+    /// The constraint `interface v1 v2 ...` on the type variables `vars`.
+    pub fn on_vars(interface: &str, vars: &[String]) -> Self {
+        Constraint {
+            interface: interface.to_string(),
+            args: vars.iter().cloned().map(Type::Var).collect(),
+        }
+    }
 }
 
 /// A full `::` signature: an optional constraint list plus the type itself.
