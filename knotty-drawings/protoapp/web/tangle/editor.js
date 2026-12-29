@@ -17,7 +17,7 @@ let rootItem,
   layouts = [],
   wires = [],
   ports = new Map();
-let sourceBytes, inspected = null;
+let sourceBytes, inspected = null, hoveredRope;
 const decoder = new TextDecoder();
 const details = new WeakMap();
 const functionDetails = new WeakMap();
@@ -47,7 +47,7 @@ function updateButtons() {
 
 function hint() {
   updateButtons();
-  if (storyMode) status('Hover an eyelet to inspect its type and ropes.');
+  if (storyMode) status('Hover an eyelet to inspect its type, or a rope to follow it.');
   else if (host && changes.size && staleGraph()) status('Drawing changed. Discard edits to load the current graph.', true);
   else if (selected !== null) status('Choose an input socket for ' + ports.get(selected).name + '.');
   else if (changes.size)
@@ -136,9 +136,7 @@ function inspect(mark) {
   inspected = mark;
   const tip = $('port-tip');
   tip.hidden = !mark;
-  for (const wire of connections) {
-    wire.path?.classList.toggle('inspected-wire', touchesInspected(wire));
-  }
+  highlightRopes();
   if (!mark) return;
   mark.classList.add('inspected');
   conditionalPeers.get(mark)?.classList.add('inspected');
@@ -298,6 +296,18 @@ function bindOutput(p, control) {
   }
 }
 
+const bindsNames = shape => !!(shape.bindings.length || shape.aliases || shape.children.some(bindsNames));
+
+// Write a pattern as Knot source. Parenthesize an argument that has arguments of its own.
+function patternText(shape, argument = false) {
+  const { label, children } = shape;
+  if (!children.length) return label;
+  if (/^\(,*\)$/.test(label)) return '(' + children.map(child => patternText(child)).join(', ') + ')';
+  const text = label === ':' ? patternText(children[0], true) + ' : ' + patternText(children[1])
+    : [label, ...children.map(child => patternText(child, true))].join(' ');
+  return argument ? '(' + text + ')' : text;
+}
+
 // A pattern consumes one value and exposes each checked binding on its inner side.
 function bobbin(input, local) {
   const pill = el('div', 'bobbin');
@@ -357,6 +367,8 @@ function bobbin(input, local) {
     return named(child, box);
   }
   function draw(shape, group) {
+    // A pattern with no names has no eyelets to line up, so it fits on one line.
+    if (shape.children.length && !bindsNames(shape)) shape = { ...shape, label: patternText(shape), children: [] };
     if (shape.label === ':' && shape.children.length === 2) {
       const rows = el('div', 'pattern-parts pattern-chain');
       const items = spine(shape);
@@ -407,7 +419,8 @@ function boxed(scope, name, outerSource, armOwner = null, explicitBlock = false,
   const chevron = el('span', 'chevron', patternArm ? '▴' : '⌄');
   toggle.append(chevron);
   if (patternArm) {
-    header.append(el('strong', '', name));
+    // The arm's bobbin shows the pattern, so the header holds only captures and warnings.
+    box.classList.add('pattern-arm');
     toggle.classList.add('pattern-toggle');
   } else {
     toggle.append(document.createTextNode(name));
@@ -1291,7 +1304,8 @@ function namedDefinition(scope, binding, outerSource) {
 function render() {
   inspect(null);
   const board = $('board');
-  board.replaceChildren($('wires'));
+  hoveredRope = undefined;
+  board.replaceChildren($('wires'), $('lifted-ropes'));
   layouts = [];
   wires = [];
   ports = new Map();
@@ -1302,7 +1316,6 @@ function render() {
   rootItem.frame = { canvas: board, nodes: [rootItem], padding: [24, 24] };
   movable(rootItem, graph);
   board.append(rootItem.box);
-  stackNodes();
   resize();
 }
 
@@ -1415,6 +1428,7 @@ function resize() {
   rootItem.frame.bounds = placeNodes(rootItem.frame);
   tuckPorts(links);
   board.style.translate = '';
+  hoveredRope = undefined;
   connections = [...captures.values(), ...ordinary];
   markUnusedBindings();
   const w = board.offsetWidth,
@@ -1454,46 +1468,40 @@ function sizeViewport(scale) {
   $('extent').style.height = board.offsetHeight * scale + 'px';
 }
 
-// Number the nodes in document order and leave a level free above each one for ropes.
-// A scope box gets a number but no z-index of its own: a z-index would lift its background
-// above ropes that belong to its contents.
-const NODES = '.knot, .slub-chain, .bobbin, .scope-box';
-let nodeOrder = new Map();
-function stackNodes() {
-  nodeOrder = new Map();
-  let z = 2;
-  for (const node of $('board').querySelectorAll(NODES)) {
-    nodeOrder.set(node, z);
-    if (!node.matches('.scope-box')) node.style.zIndex = z;
-    z += 2;
-  }
-}
-
-// Draw each rope just above the higher of the two nodes it joins.
 function drawWires(connections) {
-  const layers = new Map();
-  function layerAt(z) {
-    if (!layers.has(z)) {
-      const layer = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-      layer.style.zIndex = z;
-      layers.set(z, layer);
-    }
-    return layers.get(z);
-  }
-  const level = mark => nodeOrder.get(mark.closest(NODES));
+  const svg = $('wires');
+  svg.replaceChildren(svg.querySelector('defs'));
   const board = $('board').getBoundingClientRect();
   const scale = board.width / $('board').offsetWidth;
   if (!scale) return;
-  const center = r => [
-    (r.left + r.width / 2 - board.left) / scale,
-    (r.top + r.height / 2 - board.top) / scale,
+  const center = (r, origin) => [
+    (r.left + r.width / 2 - origin.left) / scale,
+    (r.top + r.height / 2 - origin.top) / scale,
   ];
+  // A capture belongs behind the children of the scope it crosses, but above
+  // that scope's own background. Each scope has its own drawing surface.
+  for (const layer of $('board').querySelectorAll('.capture-ropes')) layer.replaceChildren();
   for (const wire of connections) {
+    wire.path = null;
     const start = wire.from;
     if (!start?.getClientRects().length || !wire.socket.getClientRects().length) continue;
     const entersCapture = wire.socket.classList.contains('capture-triangle');
-    let [x, y] = center(start.getBoundingClientRect());
-    let [u, v] = center(wire.socket.getBoundingClientRect());
+    const scope = entersCapture
+      ? wire.socket.closest('.scope-box').parentElement.closest('.scope-box')
+      : start.classList.contains('capture-triangle') && start.closest('.scope-box');
+    let layer = svg;
+    if (scope) {
+      layer = scope.querySelector(':scope > .capture-ropes');
+      if (!layer) {
+        layer = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+        layer.classList.add('capture-ropes');
+        layer.setAttribute('aria-hidden', 'true');
+        scope.prepend(layer);
+      }
+    }
+    const origin = scope ? layer.getBoundingClientRect() : board;
+    let [x, y] = center(start.getBoundingClientRect(), origin);
+    let [u, v] = center(wire.socket.getBoundingClientRect(), origin);
     // End at the edge of a marked eyelet, so the rope does not cover its symbol.
     const entersCall = wire.socket.classList.contains('callee-inlet');
     if (entersCall) v -= 8;
@@ -1516,7 +1524,7 @@ function drawWires(connections) {
     if (owner && owner.contains(wire.socket)) {
       // Leave the bottom diamond, then return above the target through the right gutter.
       const target = wire.socket.closest('.scope-box, .knot, .slub');
-      const right = Math.max(x, u, (target.getBoundingClientRect().right - board.left) / scale) + 12;
+      const right = Math.max(x, u, (target.getBoundingClientRect().right - origin.left) / scale) + 12;
       const bottom = y + 12, top = v - 14, r = 6;
       d = `M ${x} ${y} Q ${x} ${bottom} ${x+r} ${bottom} H ${right-r}
         Q ${right} ${bottom} ${right} ${bottom-r} V ${top+r}
@@ -1534,11 +1542,72 @@ function drawWires(connections) {
     if (wire.recursive) path.classList.add('rope-recursive');
     if (entersCall) path.setAttribute('marker-end', 'url(#call-tip)');
     if (start.classList.contains('definition-port') && parameter !== undefined) path.classList.add('definition-rope');
-    layerAt(Math.max(level(start), level(wire.socket)) + 1).append(path);
+    layer.append(path);
     wire.path = path;
-    if (touchesInspected(wire)) path.classList.add('inspected-wire');
   }
-  $('wires').replaceChildren($('rope-tips'), ...layers.values());
+  highlightRopes();
+}
+
+// Return the pieces of the rope that `wire` belongs to. A rope that enters boxes is one
+// piece per box: follow it back to its source, then on to each place it leads.
+function wholeRope(wire) {
+  for (let back; (back = connections.find(other => other.socket === wire.from
+    && wire.from.classList.contains('capture-triangle'))); ) wire = back;
+  const pieces = [wire];
+  for (const piece of pieces) {
+    if (piece.socket.classList.contains('capture-triangle'))
+      pieces.push(...connections.filter(other => other.from === piece.socket));
+  }
+  return pieces;
+}
+
+// Return the rope drawn under a point of the window, or undefined where a node covers it.
+function ropeAt(clientX, clientY) {
+  const stack = document.elementsFromPoint(clientX, clientY);
+  if (stack.some(node => node.closest('.knot, .slub-chain, .bobbin, button'))) return undefined;
+  const boxes = stack.filter(node => node.matches('.alternatives, .branch-arm'));
+  return connections.findLast(({ path }) => {
+    if (!path) return false;
+    // The opaque boxes inside a scope cover the captures that cross it.
+    const scope = path.ownerSVGElement.closest('.scope-box');
+    if (scope && boxes.some(box => box !== scope && scope.contains(box))) return false;
+    const { x, y } = new DOMPoint(clientX, clientY).matrixTransform(path.getScreenCTM().inverse());
+    const [left, top, right, bottom] = path.bounds ??= (({ x, y, width, height }) =>
+      [x - 5, y - 5, x + width + 5, y + height + 5])(path.getBBox());
+    if (x < left || x > right || y < top || y > bottom) return false;
+    const length = path.getTotalLength();
+    for (let at = 0; at <= length; at += 4) {
+      const point = path.getPointAtLength(at);
+      if (Math.hypot(point.x - x, point.y - y) < 5) return true;
+    }
+    return false;
+  });
+}
+
+// Colour the ropes of the hovered eyelet or the hovered rope, and copy them above every node.
+function highlightRopes() {
+  const hovered = new Set(hoveredRope ? wholeRope(hoveredRope) : []);
+  const board = $('board').getBoundingClientRect();
+  const scale = board.width / $('board').offsetWidth;
+  const copies = [];
+  for (const wire of connections) {
+    if (!wire.path) continue;
+    const lit = hovered.has(wire) || touchesInspected(wire);
+    wire.path.classList.toggle('inspected-wire', lit);
+    if (!lit) continue;
+    const copy = wire.path.cloneNode();
+    copy.classList.replace('inspected-wire', 'lifted-rope');
+    const origin = wire.path.ownerSVGElement.getBoundingClientRect();
+    copy.setAttribute('transform', `translate(${(origin.left - board.left) / scale} ${(origin.top - board.top) / scale})`);
+    copies.push(copy);
+  }
+  $('lifted-ropes').replaceChildren(...copies);
+}
+
+function hoverRope(wire) {
+  if (wire === hoveredRope) return;
+  hoveredRope = wire;
+  highlightRopes();
 }
 
 async function request(url, body) {
@@ -1824,6 +1893,10 @@ $('reload').onclick = () => run(load);
 $('board').addEventListener('pointerover', e => {
   if (!e.buttons && e.pointerType !== 'touch') inspect(eyeletAt(e.target));
 });
+$('board').addEventListener('pointermove', e => {
+  if (e.pointerType !== 'touch') hoverRope(e.buttons || inspected ? undefined : ropeAt(e.clientX, e.clientY));
+});
+$('board').addEventListener('pointerleave', () => hoverRope(undefined));
 $('board').addEventListener('pointerout', e => {
   if (!e.relatedTarget || !$('board').contains(e.relatedTarget)) inspect(null);
 });

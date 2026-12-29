@@ -156,7 +156,7 @@ aside {
 #board {
   transform-origin: 0 0;
 }
-#wires > svg {
+#wires, .capture-ropes, #lifted-ropes {
   position: absolute;
   inset: 0;
   width: 100%;
@@ -170,17 +170,20 @@ aside {
   --rope-recursion: #476686;
   --rope-active: #b8530e;
 }
-#wires path {
+/* #lifted-ropes holds copies of the hovered ropes, above every node. */
+#wires { z-index: 1; }
+#lifted-ropes { z-index: 4; }
+:is(#wires, .capture-ropes, #lifted-ropes) path {
   fill: none;
   stroke: var(--rope-ink);
   stroke-width: 1.5;
 }
-#wires .rope-capture {
+:is(#wires, .capture-ropes, #lifted-ropes) .rope-capture {
   stroke-linecap: round;
   stroke-dasharray: 0.1 3.5;
 }
-#wires .rope-recursive { stroke: var(--rope-recursion); }
-#wires :is(.inspected-wire, .lit-wire) {
+:is(#wires, .capture-ropes, #lifted-ropes) .rope-recursive { stroke: var(--rope-recursion); }
+:is(#wires, .capture-ropes, #lifted-ropes) :is(.inspected-wire, .lifted-rope, .lit-wire) {
   stroke: var(--rope-active);
   stroke-width: 2.4;
 }
@@ -282,7 +285,7 @@ aside {
   align-items: center;
 }
 .scope-box.collapsed > .scope-body > .scope-contents,
-.scope-box.collapsed > .scope-body > .inputs-boundary .bobbin:not(.scalar) .port,
+.scope-box.collapsed:not(.pattern-arm) > .scope-body > .inputs-boundary .bobbin:not(.scalar) .port,
 .scope-box.collapsed > .scope-body > .inputs-boundary .scalar .port .eyelet {
   display: none;
 }
@@ -650,9 +653,12 @@ footer {
   border: 1px solid #ab9985;
   background: #faf8f2;
 }
-.branch-arm > .scope-header strong {
-  font: 600 14px ui-monospace, monospace;
+.pattern-arm > .scope-header {
+  min-height: 14px;
+  padding-block: 0;
+  border-bottom: 0;
 }
+.pattern-arm > .scope-header > .match-warning { margin-top: 6px; }
 .pattern-toggle {
   display: block;
   margin: 0 auto 5px;
@@ -664,7 +670,6 @@ footer {
 .pattern-toggle .chevron { width: auto; color: #704f36; }
 .pattern-toggle[aria-expanded='false'] { background: #e9dcc8; border-color: #97795b; }
 .branch-arm.collapsed:has(> .pattern-toggle) > .scope-body { min-height: 20px; }
-.branch-arm.collapsed:has(> .pattern-toggle) > .scope-header { border-bottom: 0; }
 .condition-keyword {
   display: inline-flex;
   align-items: center;
@@ -900,9 +905,9 @@ footer {
   color: #334b3b;
   font: bold 8px/1 ui-monospace, monospace;
 }
-.collapsed > .scope-body > .inputs-boundary .pattern-as,
-.collapsed > .scope-body > .inputs-boundary .pattern-parts,
-.collapsed > .scope-body > .inputs-boundary .pattern-heading {
+.collapsed:not(.pattern-arm) > .scope-body > .inputs-boundary .pattern-as,
+.collapsed:not(.pattern-arm) > .scope-body > .inputs-boundary .pattern-parts,
+.collapsed:not(.pattern-arm) > .scope-body > .inputs-boundary .pattern-heading {
   display: none;
 }
 .adt-name::before {
