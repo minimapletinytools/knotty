@@ -97,7 +97,8 @@ async function checkLanternWaddle(page) {
 
   // The first chick and the scout wear the negative of the leader's yarn.
   const original = await source();
-  await chicks.first().locator("rect").first().click();
+  // Select the shape itself: a plain click selects the group that holds it.
+  await chicks.first().locator("rect").first().click({ modifiers: ["ControlOrMeta"] });
   await page.locator("#field-fill-paint").click();
   await page.locator(".paint-hex").fill("#c08040");
   await page.waitForFunction(() => document.querySelector("#lead-scarf").getAttribute("fill") === "rgb(63,127,191)");
@@ -119,7 +120,9 @@ async function checkLanternWaddle(page) {
       .matrixTransform(el.getScreenCTM());
     return { x: point.x, y: point.y };
   });
+  await page.keyboard.down("ControlOrMeta");
   await page.mouse.click(point.x, point.y);
+  await page.keyboard.up("ControlOrMeta");
   await page.locator("#field-r").click();
   await page.locator("dialog input").fill("16");
   await page.waitForFunction(() => Number(document.querySelector("#leader > circle:last-of-type").getAttribute("r")) === 14);

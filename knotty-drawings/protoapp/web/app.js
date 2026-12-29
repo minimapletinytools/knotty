@@ -325,7 +325,7 @@ function setupCanvas() {
       applyView();
       return;
     }
-    showHover(keyAt(event.target));
+    showHover(pick(keyAt(event.target), event.metaKey || event.ctrlKey));
   });
 
   const endPan = () => {
@@ -344,7 +344,15 @@ function setupCanvas() {
   canvas.addEventListener("click", (event) => {
     if (suppressCanvasClick) { suppressCanvasClick=false; return; }
     if (event.button !== 0 || spaceHeld || paintPicker || shapeTool) return;
-    select(keyAt(event.target));
+    select(pick(keyAt(event.target), event.metaKey || event.ctrlKey));
+  });
+  // The two clicks of a double-click have selected the group under the pointer. Step into it.
+  canvas.addEventListener("dblclick", (event) => {
+    if (event.button !== 0 || event.metaKey || event.ctrlKey || spaceHeld || paintPicker || shapeTool || geometryDrag) return;
+    const key = keyAt(event.target);
+    if (key === null || state.selected === null || !contains(state.selected, key)) return;
+    select(childToward(state.selected, key));
+    showHover(null);
   });
 
   // Keep the middle button from starting the browser's autoscroll.
@@ -361,6 +369,31 @@ function keyAt(target) {
   if (!element || !$("stage").contains(element)) return null;
   const key = element.getAttribute("data-key");
   return key === "" ? null : key;
+}
+
+function parentKey(key) {
+  return key.split(".").slice(0, -1).join(".");
+}
+
+// True if `key` is a descendant of `group`.
+function contains(group, key) {
+  return key !== group && (group === "" || key.startsWith(group + "."));
+}
+
+// The child of `group` that is `key` or holds it.
+function childToward(group, key) {
+  const depth = group === "" ? 0 : group.split(".").length;
+  return key.split(".").slice(0, depth + 1).join(".");
+}
+
+// The node that a click on the node `key` selects: the outermost group that holds it. While a
+// node inside a group is selected, a click in that group selects one of its other children
+// instead. `deep` selects the node itself.
+function pick(key, deep) {
+  if (key === null || deep) return key;
+  let scope = state.selected === null ? "" : parentKey(state.selected);
+  while (scope !== "" && !contains(scope, key)) scope = parentKey(scope);
+  return childToward(scope, key);
 }
 
 function placeBox(box, key) {
@@ -530,6 +563,7 @@ function scheduleGeometryCheck() {
   if (key === null || !snapshot || state.error || paintPicker || shapeTool) return;
   const node=findNode(key), element=elementFor(key);
   if (!node || !element || typeof element.getBBox!=="function") return;
+  if (node.kind === "group" && node.children.length) $("geometry-status").textContent="Double-click to select inside this group.";
   let model;
   try {
     model=CanvasGeometry.model(node,element.getBBox());
@@ -1468,7 +1502,8 @@ function setupControls() {
     } else if (event.key === "0") {
       actualSize();
     } else if (event.key === "Escape") {
-      select(null);
+      // Step out to the enclosing group. At the top level, clear the selection.
+      select((state.selected && parentKey(state.selected)) || null);
     }
   });
   document.addEventListener("keyup", (event) => {
