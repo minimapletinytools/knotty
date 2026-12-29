@@ -156,9 +156,11 @@ aside {
 #board {
   transform-origin: 0 0;
 }
-#wires {
+#wires > svg {
   position: absolute;
   inset: 0;
+  width: 100%;
+  height: 100%;
   overflow: visible;
   pointer-events: none;
 }
@@ -168,17 +170,17 @@ aside {
   --rope-recursion: #476686;
   --rope-active: #b8530e;
 }
-:is(#wires, .capture-ropes) path {
+#wires path {
   fill: none;
   stroke: var(--rope-ink);
   stroke-width: 1.5;
 }
-:is(#wires, .capture-ropes) .rope-capture {
+#wires .rope-capture {
   stroke-linecap: round;
   stroke-dasharray: 0.1 3.5;
 }
-:is(#wires, .capture-ropes) .rope-recursive { stroke: var(--rope-recursion); }
-:is(#wires, .capture-ropes) :is(.inspected-wire, .lit-wire) {
+#wires .rope-recursive { stroke: var(--rope-recursion); }
+#wires :is(.inspected-wire, .lit-wire) {
   stroke: var(--rope-active);
   stroke-width: 2.4;
 }
@@ -198,11 +200,6 @@ aside {
 }
 .move-handle:active {
   cursor: grabbing;
-}
-#wires {
-  z-index: 1;
-  width: 100%;
-  height: 100%;
 }
 .scope-box {
   width: max-content;
@@ -326,6 +323,18 @@ aside {
   border-color: #ba8884;
   color: #713d3b;
 }
+/* A literal or a name on its own: the node is the pill. The padding on the right is the drag grip. */
+.knot.bare {
+  min-width: 0;
+  border: 1px solid #83aa90;
+  border-radius: 14px;
+  background: #e3f6e8;
+  color: #1f4d2c;
+}
+.knot.bare.reference { border-color: #818d9e; background: #f6f8fa; color: #284c70; }
+.knot.bare > .knot-body { padding: 2px 14px 2px 0; }
+.knot.bare .input-row.nubbed { margin-left: 0; }
+.knot.bare :is(.inline-value, .literal) { border-color: transparent; background: transparent; }
 /* Two rows of operands on the left, the symbol beside them, the result on the right. */
 .knot.capsule {
   display: flex;
@@ -453,14 +462,6 @@ aside {
 .socket.over {
   background: #ffdfa7;
   outline: 2px solid #b47622;
-}
-.capture-ropes {
-  position: absolute;
-  inset: 0;
-  width: 100%;
-  height: 100%;
-  pointer-events: none;
-  overflow: visible;
 }
 .capture {
   align-self: flex-start;
@@ -670,6 +671,15 @@ footer {
   gap: 5px;
   margin-left: -17px;
   color: #714d31;
+}
+/* A later condition of an if chain. The negative margin reaches back over the padding of `.arms`. */
+.else-if {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  margin-left: -25px;
+  padding-left: 10px;
+  font: 600 13px ui-monospace, monospace;
 }
 .condition-gate .socket {
   padding: 0;

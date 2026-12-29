@@ -247,6 +247,10 @@ const leaf = (expr) => ['reference', 'number', 'value'].includes(expr.kind);
 const pinned = (expr) => expr.position !== undefined || expr.computed_position;
 const inline = (expr) => leaf(expr) && !pinned(expr) && !(expr.kind === 'value' && expr.open_inputs);
 
+// A literal or a name that stands alone, such as the 1 in `then 1`. It is drawn as one pill.
+const bare = (expr) => ['number', 'reference'].includes(expr.kind)
+  || (expr.kind === 'value' && /^["(]/.test(expr.label) && !expr.open_inputs);
+
 function endpoint(label, side, shape = 'round') {
   const row = el('span', 'rail-end ' + side, label);
   const mark = eyelet(shape);
@@ -295,7 +299,7 @@ function bindOutput(p, control) {
 }
 
 // A pattern consumes one value and exposes each checked binding on its inner side.
-function bobbin(input, local, inArm = false) {
+function bobbin(input, local) {
   const pill = el('div', 'bobbin');
   if (input.implicit) {
     pill.classList.add('scalar');
@@ -386,7 +390,7 @@ function bobbin(input, local, inArm = false) {
     draw(input.shape, core);
     pill.classList.add('aliased');
     pill.append(named(input.shape, core));
-  } else if (!inArm || input.parameters.length) draw(input.shape, pill);
+  } else draw(input.shape, pill);
   return { box: pill, inlet: trunk.mark };
 }
 
@@ -421,7 +425,7 @@ function boxed(scope, name, outerSource, armOwner = null, explicitBlock = false,
   if (patternArm) box.append(toggle);
   const local = new Map();
   const source = boundarySource(header, outerSource, local);
-  const patterns = scope.inputs.map(input => bobbin(input, local, !!armOwner));
+  const patterns = scope.inputs.map(input => bobbin(input, local));
   left.append(...patterns.map(p => p.box));
   const block = scope.body.kind;
   let roots;
@@ -517,6 +521,19 @@ function arrange(frame, captureSources, links) {
     const inputWidth = Math.max(0, ...values.map(b => b.width));
     const w = item.box.offsetWidth, h = item.box.offsetHeight;
     let x = values.length ? inputWidth + gapX : 0;
+    if (item.stacked) {
+      // Line each condition up with its own button, and push it down if the one above is in the way.
+      let next = -Infinity;
+      for (const branch of values) {
+        branch.x = inputWidth - branch.width;
+        branch.y = Math.max(next, offsetIn(item.gates.get(branch.item), item.box)[1] - branch.mid);
+        next = branch.y + branch.height + gapY;
+      }
+      const lift = Math.max(0, -(values[0]?.y ?? 0));
+      for (const branch of values) branch.y += lift;
+      return { item, branches, nodeX: x, nodeY: lift, mid: lift + h / 2,
+        width: x + w, height: Math.max(lift + h, next - gapY + lift) };
+    }
     // Inputs marked offRow sit below the consumer's row, clear of its definition port's rope.
     const lead = values[0] && !values[0].item.offRow;
     const mid = Math.max(h / 2, lead ? values[0].mid : 0);
@@ -835,23 +852,16 @@ function markUnusedBindings() {
   }
 }
 
-function alternatives(expr, canvas, sources) {
-  const box = el('section', 'scope-box alternatives ' + expr.kind);
-  box.setAttribute('aria-label', expr.kind + ' expression');
-  const header = el('div', 'scope-header');
-  const scrutinee = expr.inputs[0];
+// Draw `keyword`, with a button on each side, at the start of `header`, and rope
+// `scrutinee` into the left button. Return the right button.
+function condition(item, header, keyword, scrutinee, canvas, sources) {
   const gate = endpoint('', 'condition-gate');
   const inner = describe(eyelet('condition-inner'), scrutinee);
-  const keyword = el('span', 'condition-keyword');
-  keyword.append(gate.row, el('strong', '', expr.kind), inner);
-  header.append(keyword);
-  const rows = el('div', 'arms');
-  const result = expr.open_inputs ? functionOutput() : outputDot();
-  box.append(header, rows, result);
-  canvas.append(box);
-  const item = { box, out: result, children: [], definition: !!expr.open_inputs };
+  const label = el('span', 'condition-keyword');
+  label.append(gate.row, el('strong', '', keyword), inner);
+  header.append(label);
   if (inline(scrutinee)) {
-    const socket = field(scrutinee, expr.label, 0, '', sources);
+    const socket = field(scrutinee, keyword, 0, '', sources);
     if (scrutinee.kind === 'reference') {
       gate.row.replaceChildren(socket);
       gate.mark = socket.querySelector('.eyelet');
@@ -861,24 +871,64 @@ function alternatives(expr, canvas, sources) {
   } else {
     const subject = expression(scrutinee, canvas, sources);
     item.children.push(subject);
+    item.gates.set(subject, gate.mark);
     wires.push({ from: subject.out, socket: gate.mark });
   }
   if (!gate.mark.closest('button')) describe(gate.mark, scrutinee);
   for (const mark of [gate.mark, inner]) mark.classList.add('condition-button');
   conditionalPeers.set(gate.mark, inner);
   conditionalPeers.set(inner, gate.mark);
+  return inner;
+}
+
+// Return `expr` followed by each `if` that is the whole `else` branch of the one before it.
+// An `if` with its own position keeps its own box.
+function elseIfChain(expr) {
+  const chain = [expr];
+  while (expr.kind === 'if' && expr.arms[1].body.kind === 'if' && !pinned(expr.arms[1].body)) {
+    expr = expr.arms[1].body;
+    chain.push(expr);
+  }
+  return chain;
+}
+
+// Draw a `case`, or a whole `if … else if … else` chain, as one box of arms.
+function alternatives(expr, canvas, sources) {
+  const box = el('section', 'scope-box alternatives ' + expr.kind);
+  box.setAttribute('aria-label', expr.kind + ' expression');
+  const header = el('div', 'scope-header');
+  const rows = el('div', 'arms');
+  const result = expr.open_inputs ? functionOutput() : outputDot();
+  box.append(header, rows, result);
+  canvas.append(box);
+  const item = { box, out: result, children: [], definition: !!expr.open_inputs, gates: new Map() };
+  const inner = condition(item, header, expr.kind, expr.inputs[0], canvas, sources);
   if (expr.kind === 'case') header.append(el('span', '', 'of'));
   if (expr.incomplete) header.append(el('span', 'match-warning', '⚠ Incomplete match'));
   const armSource = boundarySource(header, sources, new Map());
-  expr.arms.forEach((scope, i) => {
-    const name = expr.kind === 'case' ? scope.inputs[0].pattern : ['then', 'else'][i];
+  function addArm(scope, name) {
     const arm = boxed(scope, name, armSource, item);
     arm.box.classList.add('branch-arm');
     if (scope.unreachable) arm.box.querySelector('.scope-header').append(el('span', 'match-warning', '⚠ Unreachable arm'));
     rows.append(arm.box);
     if (arm.inlet) wires.push({ from: inner, socket: arm.inlet, kind: 'pattern' });
     wires.push({ from: arm.out, socket: result, kind: 'merge' });
+  }
+  if (expr.kind === 'case') {
+    for (const scope of expr.arms) addArm(scope, scope.inputs[0].pattern);
+    return item;
+  }
+  const chain = elseIfChain(expr);
+  chain.forEach((step, i) => {
+    if (i) {
+      const row = el('div', 'else-if');
+      rows.append(row);
+      condition(item, row, 'else if', step.inputs[0], canvas, sources);
+    }
+    addArm(step.arms[0], 'then');
   });
+  addArm(chain.at(-1).arms[1], 'else');
+  item.stacked = chain.length > 1;
   return item;
 }
 
@@ -1019,8 +1069,10 @@ function makeExpression(expr, canvas, sources, forwarded = []) {
     case 'callsite': label = base.inputs[0].kind === 'reference' ? base.inputs[0].label : '<inline>'; break;
     case 'source': label = 'Source'; break;
   }
+  const pill = bare(base);
   const title = expressionName(el('div', 'knot-label', label), base);
-  knot.append(title);
+  if (pill) knot.classList.add('bare');
+  else knot.append(title);
   let args = base.inputs;
   if (base.kind === 'callsite') {
     const [callee, ...operands] = args;
@@ -1077,7 +1129,7 @@ function makeExpression(expr, canvas, sources, forwarded = []) {
       rail.append(inlet.row);
     }
     rail.append(el('pre', 'fold', base.label));
-  } else if (base.kind === 'number' || base.kind === 'reference') add(base, 0, '');
+  } else if (pill) add(base, 0, base.kind === 'reference' ? label : '');
   else
     args.forEach((arg, i) =>
       add(arg, i, base.labels?.[i] || (base.kind === 'list' ? String(i + 1) : '')),
@@ -1250,6 +1302,7 @@ function render() {
   rootItem.frame = { canvas: board, nodes: [rootItem], padding: [24, 24] };
   movable(rootItem, graph);
   board.append(rootItem.box);
+  stackNodes();
   resize();
 }
 
@@ -1401,46 +1454,58 @@ function sizeViewport(scale) {
   $('extent').style.height = board.offsetHeight * scale + 'px';
 }
 
+// Number the nodes in document order and leave a level free above each one for ropes.
+// A scope box gets a number but no z-index of its own: a z-index would lift its background
+// above ropes that belong to its contents.
+const NODES = '.knot, .slub-chain, .bobbin, .scope-box';
+let nodeOrder = new Map();
+function stackNodes() {
+  nodeOrder = new Map();
+  let z = 2;
+  for (const node of $('board').querySelectorAll(NODES)) {
+    nodeOrder.set(node, z);
+    if (!node.matches('.scope-box')) node.style.zIndex = z;
+    z += 2;
+  }
+}
+
+// Draw each rope just above the higher of the two nodes it joins.
 function drawWires(connections) {
-  const svg = $('wires');
-  svg.replaceChildren(svg.querySelector('defs'));
+  const layers = new Map();
+  function layerAt(z) {
+    if (!layers.has(z)) {
+      const layer = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+      layer.style.zIndex = z;
+      layers.set(z, layer);
+    }
+    return layers.get(z);
+  }
+  const level = mark => nodeOrder.get(mark.closest(NODES));
   const board = $('board').getBoundingClientRect();
   const scale = board.width / $('board').offsetWidth;
   if (!scale) return;
-  const center = (r, origin) => [
-    (r.left + r.width / 2 - origin.left) / scale,
-    (r.top + r.height / 2 - origin.top) / scale,
+  const center = r => [
+    (r.left + r.width / 2 - board.left) / scale,
+    (r.top + r.height / 2 - board.top) / scale,
   ];
-  // A capture belongs behind the children of the scope it crosses, but above
-  // that scope's own background. Each scope has its own drawing surface.
-  for (const layer of $('board').querySelectorAll('.capture-ropes')) layer.replaceChildren();
   for (const wire of connections) {
     const start = wire.from;
     if (!start?.getClientRects().length || !wire.socket.getClientRects().length) continue;
     const entersCapture = wire.socket.classList.contains('capture-triangle');
-    const scope = entersCapture
-      ? wire.socket.closest('.scope-box').parentElement.closest('.scope-box')
-      : start.classList.contains('capture-triangle') && start.closest('.scope-box');
-    let layer = svg;
-    if (scope) {
-      layer = scope.querySelector(':scope > .capture-ropes');
-      if (!layer) {
-        layer = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-        layer.classList.add('capture-ropes');
-        layer.setAttribute('aria-hidden', 'true');
-        scope.prepend(layer);
-      }
-    }
-    const origin = scope ? layer.getBoundingClientRect() : board;
-    const [x, y] = center(start.getBoundingClientRect(), origin);
-    const [u, v] = center(wire.socket.getBoundingClientRect(), origin);
+    let [x, y] = center(start.getBoundingClientRect());
+    let [u, v] = center(wire.socket.getBoundingClientRect());
+    // End at the edge of a marked eyelet, so the rope does not cover its symbol.
+    const entersCall = wire.socket.classList.contains('callee-inlet');
+    if (entersCall) v -= 8;
+    else if (wire.socket.classList.contains('bind-inlet')) u -= 13;
+    else if (wire.socket.classList.contains('condition-button')) u -= 7;
+    if (wire.kind === 'pattern') y += 7;
     const bend = Math.max(12, Math.abs(u - x) * 0.42);
     const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
     const verticalBend = Math.max(8, Math.abs(v - y) * 0.4);
     let exit = [x + bend, y];
     if (start.classList.contains('definition-port')) exit = [x, y + Math.min(24, verticalBend)];
     else if (start.classList.contains('capture-triangle')) exit = [x, y + verticalBend];
-    const entersCall = wire.socket.classList.contains('callee-inlet');
     const entersBottom = wire.socket.classList.contains('definition-port');
     // A pill's argument eyelet sits mid-chain, so its rope arrives vertically from its node's side.
     const entersPill = wire.socket.classList.contains('slub-inlet');
@@ -1451,7 +1516,7 @@ function drawWires(connections) {
     if (owner && owner.contains(wire.socket)) {
       // Leave the bottom diamond, then return above the target through the right gutter.
       const target = wire.socket.closest('.scope-box, .knot, .slub');
-      const right = Math.max(x, u, (target.getBoundingClientRect().right - origin.left) / scale) + 12;
+      const right = Math.max(x, u, (target.getBoundingClientRect().right - board.left) / scale) + 12;
       const bottom = y + 12, top = v - 14, r = 6;
       d = `M ${x} ${y} Q ${x} ${bottom} ${x+r} ${bottom} H ${right-r}
         Q ${right} ${bottom} ${right} ${bottom-r} V ${top+r}
@@ -1459,7 +1524,7 @@ function drawWires(connections) {
     }
     if (wire.kind === 'pattern') {
       const trunk = (wire.socket.closest('.arms').getBoundingClientRect().left - board.left) / scale + 7;
-      d = `M ${x} ${y} V ${y + 11} H ${trunk} V ${v} H ${u}`;
+      d = `M ${x} ${y} V ${y + 4} H ${trunk} V ${v} H ${u}`;
     }
     if (wire.kind) path.classList.add('rope-' + wire.kind);
     path.setAttribute('d', d);
@@ -1469,10 +1534,11 @@ function drawWires(connections) {
     if (wire.recursive) path.classList.add('rope-recursive');
     if (entersCall) path.setAttribute('marker-end', 'url(#call-tip)');
     if (start.classList.contains('definition-port') && parameter !== undefined) path.classList.add('definition-rope');
-    layer.append(path);
+    layerAt(Math.max(level(start), level(wire.socket)) + 1).append(path);
     wire.path = path;
     if (touchesInspected(wire)) path.classList.add('inspected-wire');
   }
+  $('wires').replaceChildren($('rope-tips'), ...layers.values());
 }
 
 async function request(url, body) {

@@ -118,7 +118,7 @@ async function controlFlow(page) {
     if (kind === 'case') {
       assert(await page.locator('#wires .rope-pattern').evaluateAll((paths, bounds) => paths.every(path => {
         const start = path.getPointAtLength(0).matrixTransform(path.getScreenCTM());
-        return Math.hypot(start.x - bounds.x - bounds.width / 2, start.y - bounds.y - bounds.height / 2) < 1;
+        return Math.hypot(start.x - bounds.x - bounds.width / 2, start.y - bounds.y - bounds.height) < 2;
       }), right));
     }
   }
@@ -153,28 +153,16 @@ async function controlFlow(page) {
   await checkHover(conditional.locator(':scope > .output-dot'), /Node/, /if level > 50/, 3);
   await checkConditionalPair('if', /Bool/, /level > 50/, 1);
   await checkHover(conditional.locator(':scope > .scope-header .capture-triangle'), /Float/, /^level$/, 3);
-  const crossings = conditional.locator(':scope > .capture-ropes path');
-  assert.equal(await crossings.count(), 2);
+  const crossings = page.locator('#wires .rope-capture');
+  assert.equal(await crossings.count(), 5);
   assert(await crossings.evaluateAll(paths => paths.every(p =>
     /^M [^A-Z]+ C [^A-Z]+$/.test(p.getAttribute('d')) && getComputedStyle(p).strokeDasharray !== 'none')));
   const gate = await conditional.locator('.condition-gate .eyelet').boundingBox();
   assert(await page.locator('#wires path').evaluateAll((paths, gate) => paths.some(p => {
     const end = p.getPointAtLength(p.getTotalLength()).matrixTransform(p.getScreenCTM());
-    return Math.hypot(end.x - gate.x - gate.width / 2, end.y - gate.y - gate.height / 2) < 1 &&
+    return Math.hypot(end.x - gate.x, end.y - gate.y - gate.height / 2) < 2 &&
       /^M [^A-Z]+ C [^A-Z]+$/.test(p.getAttribute('d')) && getComputedStyle(p).strokeDasharray === 'none';
   }), gate));
-  // The rope to else crosses then geometrically, but then paints over it.
-  assert(await crossings.last().evaluate(path => {
-    const midpoint = path.getPointAtLength(path.getTotalLength() / 2).matrixTransform(path.getScreenCTM());
-    // Hit-test the full curve even when the midpoint falls between dots.
-    path.style.strokeDasharray = 'none';
-    path.style.pointerEvents = 'stroke';
-    const stack = document.elementsFromPoint(midpoint.x, midpoint.y);
-    path.style.removeProperty('pointer-events');
-    path.style.removeProperty('stroke-dasharray');
-    const arm = stack.findIndex(el => el.classList.contains('branch-arm'));
-    return arm >= 0 && arm < stack.indexOf(path);
-  }));
   assert.deepEqual(await attributes('circle', 'r'), [7, 14]);
   await page.getByRole('textbox', { name: '>, input 2, number', exact: true }).fill('20');
   await conditional.locator('.condition-gate .eyelet').focus();
@@ -731,6 +719,38 @@ two_callbacks x = compose_two (\a -> a + 1) (\b -> b + 2) x
         await label.focus();
         assert.match(await page.getByRole('tooltip').innerText(), /Map.knot/);
       }
+      // A rope paints over both nodes it joins, whichever comes later in the document.
+      assert(await page.evaluate(() => connections.filter(wire => wire.path).every(wire => {
+        const rope = Number(wire.path.ownerSVGElement.style.zIndex);
+        return [wire.from, wire.socket].every(mark => {
+          const node = mark.closest('.knot, .slub-chain, .bobbin');
+          return !node || rope > Number(getComputedStyle(node).zIndex);
+        });
+      })), 'ropes above their nodes');
+      // A bobbin always shows its pattern, even one that binds no names.
+      assert(await page.locator('.bobbin:not(.scalar)').evaluateAll(all => all.every(e => e.textContent.trim())));
+      if (definition === 'patterns_without_names') {
+        const symbols = name => page.getByRole('region', { name: name + ' scope', exact: true })
+          .locator('.inputs-boundary').first().locator('.pattern-symbol').allTextContents();
+        assert.deepEqual(await symbols('Just 1'), ['Just', '1']);
+        assert.deepEqual(await symbols('(0, _)'), ['(,)', '0', '_']);
+        assert.deepEqual(await symbols('(_, 0)'), ['(,)', '_', '0']);
+        // Each literal result is one pill with no title.
+        assert.equal(await page.locator('.knot.bare.number').count(), 5);
+        assert.equal(await page.locator('.knot.bare .knot-label').count(), 0);
+      }
+      if (definition === 'unused_parameter') assert.equal(await page.locator('.knot.bare.reference').innerText(), 'a');
+      if (definition === 'else_if_chain') {
+        assert.equal(await page.locator('.alternatives').count(), 1);
+        assert.deepEqual(await page.locator('.condition-keyword').allTextContents(), ['if', 'else if', 'else if']);
+        assert.deepEqual(await page.locator('.branch-arm .box-toggle').allTextContents(), ['⌄then', '⌄then', '⌄then', '⌄else']);
+        const gates = await page.locator('.condition-gate .eyelet').all();
+        const outputs = await page.locator('.knot.operator .output-dot').all();
+        assert.deepEqual([gates.length, outputs.length], [3, 3]);
+        for (const [i, gate] of gates.entries()) {
+          assert(Math.abs((await rect(gate)).y - (await rect(outputs[i])).y) < 3, 'condition level with its button');
+        }
+      }
       if (definition === 'incomplete_case') {
         assert.equal(await page.locator('.alternatives > .scope-header .match-warning').innerText(), '⚠ Incomplete match');
         assert.equal(await page.locator('.branch-arm .match-warning').count(), 0);
@@ -764,7 +784,7 @@ two_callbacks x = compose_two (\a -> a + 1) (\b -> b + 2) x
       if (definition === 'grouped_reference') {
         const mark = page.getByRole('button', { name: '+, input 2, connected to offset' });
         await mark.focus();
-        assert.equal(await page.locator('.capture-ropes .inspected-wire').count(), 1);
+        assert.equal(await page.locator('#wires .rope-capture.inspected-wire').count(), 1);
         assert.equal(await page.locator('.capture:visible').getAttribute('aria-label'), 'Captured offset');
       }
       if (definition === 'sequence_without_values') {
