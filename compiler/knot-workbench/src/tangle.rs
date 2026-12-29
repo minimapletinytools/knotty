@@ -1,17 +1,19 @@
 //! A source-backed projection of one checked definition. Expression ids and parameter
 //! ports belong to their lexical box and are meaningful only in this snapshot.
 mod fallback;
+mod module;
+pub use module::{project_module, ModuleGraph};
 mod position;
 mod recursion;
 use position::{Patch, Placement};
 
 use crate::project::ProjectSnapshot;
-use knot_canonical::ast::{CAnnotation, CDecl, CPattern, Ref};
+use knot_canonical::ast::{CAnnotation, CDecl, CFnDef, CPattern, Ref};
 use knot_checker::{
     ast::{NodeId, TDoStmt, TExpr, TPattern, TypedExpr, TypedPattern},
     exhaustiveness::WarningKind,
     print::{print_scheme, Printer},
-    program::{BindingId, BindingInfo, EvidenceSite, ResolvedReference, TypedProgram},
+    program::{BindingId, BindingInfo, Definition, EvidenceSite, ResolvedReference, TypedProgram},
     solve::scheme_key,
     ty::Structure,
     var::{Substitution, TypeVarId},
@@ -277,6 +279,7 @@ struct Projection<'a> {
     types: Substitution,
     printer: Printer,
     source: &'a str,
+    file: &'a str,
     snapshot: &'a ProjectSnapshot,
     active: Vec<(BindingId, usize)>,
     port_names: Vec<String>,
@@ -375,12 +378,11 @@ impl Projection<'_> {
         if !matches!(self.types.head_normal(ty), Some(Structure::Fn(..))) {
             return None;
         }
-        let file = self.snapshot.entry_path().file_name()?.to_string_lossy();
         Some(Callable {
             name: binding.name.clone(),
             signature: print_scheme(&mut self.types, &binding.scheme),
             at_site: self.printer.ty(&mut self.types, ty),
-            origin: format!("Local binding · {file}"),
+            origin: format!("Local binding · {}", self.file),
         })
     }
 
@@ -758,23 +760,68 @@ impl Projection<'_> {
     }
 }
 
+/// A checked definition and the source file that declares it.
+struct Origin<'a> {
+    program: &'a TypedProgram,
+    source: &'a str,
+    /// The file name that tooltips show.
+    file: String,
+}
+
 pub fn project(snapshot: &ProjectSnapshot, name: &str) -> Result<Graph, String> {
-    let program = &snapshot.graph.entry().program;
-    let decl = program
+    let origin = Origin::entry(snapshot);
+    let (function, span) = origin
+        .program
         .canonical
         .decls
         .iter()
-        .find(|d| matches!(&d.node, CDecl::Fn(f) if f.name == name))
+        .find_map(|d| match &d.node {
+            CDecl::Fn(f) if f.name == name => Some((f, d.span)),
+            _ => None,
+        })
         .ok_or_else(|| format!("Unknown definition {name}."))?;
-    let CDecl::Fn(function) = &decl.node else {
-        unreachable!()
-    };
-    let original = snapshot
-        .entry_source(decl.span)
-        .ok_or("This definition has no editable source.")?;
-    let definition = program
+    let definition = origin
+        .program
         .definition(name)
         .ok_or("Missing checked definition.")?;
+    project_definition(snapshot, &origin, function, span, definition, vec![], None)
+}
+
+impl<'a> Origin<'a> {
+    fn entry(snapshot: &'a ProjectSnapshot) -> Self {
+        let path = snapshot.entry_path();
+        Self {
+            program: &snapshot.graph.entry().program,
+            source: &snapshot.sources()[path],
+            file: path
+                .file_name()
+                .map(|f| f.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+        }
+    }
+}
+
+/// Project one definition of `origin`. Ports are numbered after `port_names`, which holds
+/// the ports of the other definitions on the same canvas. `method_of` names the instance or
+/// class of a method, and is `None` for a top-level definition.
+fn project_definition(
+    snapshot: &ProjectSnapshot,
+    origin: &Origin,
+    function: &CFnDef,
+    span: Span,
+    definition: &Definition,
+    port_names: Vec<String>,
+    method_of: Option<&str>,
+) -> Result<Graph, String> {
+    let Origin {
+        program,
+        source,
+        file,
+    } = origin;
+    let name = function.name.as_str();
+    let original = source
+        .get(span.start as usize..span.end as usize)
+        .ok_or("This definition has no editable source.")?;
     let (patterns, body) = if function.params.is_empty() {
         (&[][..], &definition.body)
     } else if let TExpr::Lambda(patterns, inner) = &definition.body.node {
@@ -794,40 +841,51 @@ pub fn project(snapshot: &ProjectSnapshot, name: &str) -> Result<Graph, String> 
         program,
         types: program.substitution.clone(),
         printer: Printer::new(),
-        source: &snapshot.sources()[snapshot.entry_path()],
+        source,
+        file,
         snapshot,
         active: vec![],
-        port_names: vec![],
+        port_names,
     };
-    let definition_port = matches!(
+    let is_function = matches!(
         view.types.head_normal(definition.body.ty),
         Some(Structure::Fn(..))
-    )
-    .then(|| {
+    );
+    let definition_port = is_function.then(|| {
         let port = view.port_names.len();
         view.port_names.push(name.into());
         view.active.push((definition.binding, port));
         port
     });
-    let mut placement = Placement::new(decl.span);
+    let mut placement = Placement::new(span);
     placement.read(&function.annotations);
+    let ty = view.printer.ty(&mut view.types, definition.body.ty);
+    let callable = match method_of {
+        None => view.callable(
+            &Ref::TopLevel(name.into()),
+            definition.body.id,
+            definition.body.ty,
+        ),
+        Some(owner) => is_function.then(|| Callable {
+            name: name.into(),
+            signature: ty.clone(),
+            at_site: ty.clone(),
+            origin: format!("{owner} · {file}"),
+        }),
+    };
     Ok(Graph {
         recursive: view.recursion.bindings.contains(&definition.binding),
-        annotations: AnnotationLayer::from_checked(decl.span, &function.annotations, view.source)
+        annotations: AnnotationLayer::from_checked(span, &function.annotations, source)
             .into_iter()
             .collect(),
         placement,
         snapshot: snapshot.id().into(),
         module: program.canonical.name.join("."),
         definition: name.into(),
-        ty: view.printer.ty(&mut view.types, definition.body.ty),
+        ty,
         source: original.into(),
-        source_start: decl.span.start,
-        callable: view.callable(
-            &Ref::TopLevel(name.into()),
-            definition.body.id,
-            definition.body.ty,
-        ),
+        source_start: span.start,
+        callable,
         definition_port,
         scope: view.scope(patterns, body),
         port_names: view.port_names,

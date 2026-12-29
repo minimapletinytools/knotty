@@ -339,6 +339,8 @@ local_fn = do
     const embedded = page.frameLocator('#drawing-graph');
     const picker = embedded.getByRole('combobox', { name: 'Drawing definition' });
     await embedded.getByRole('region', { name: 'program scope', exact: true }).waitFor();
+    await picker.selectOption({ label: 'Whole module' });
+    await embedded.locator('.import-node').first().waitFor();
     await picker.selectOption('cafe_table');
     await embedded.getByRole('region', { name: 'cafe_table scope', exact: true }).waitFor();
     await page.getByRole('link', { name: 'Full editor' }).click();
@@ -653,11 +655,32 @@ two_callbacks x = compose_two (\a -> a + 1) (\b -> b + 2) x
       graphs.get('operators').source.replace('b * 3', 'b * "x"'));
     assert.equal(broken.ok, false);
     assert.equal(broken.line, 3);
+    // The module view: imports explain themselves, and defaults and functions open in place.
+    await page.goto(url + '/tangle/stories?definition=Garden');
+    await page.locator('.import-node').first().hover();
+    const importTip = await page.locator('#port-tip').textContent();
+    assert(importTip.includes('Finite maps with ordered keys') && importTip.includes('lookup :: '), importTip);
+    assert.deepEqual(await page.getByRole('region', { name: 'data Plot a', exact: true }).locator('.constructor-name').allTextContents(),
+      ['Empty', 'Planted', 'Shared']);
+    const equality = page.getByRole('region', { name: 'instance Eq Size', exact: true });
+    assert.equal(await equality.locator('.folded').textContent().then(t => t.includes('(default)')), true);
+    assert.equal(await equality.locator('.folded .scope-body').isVisible(), false);
+    await equality.getByRole('button', { name: 'Open /=', exact: true }).click();
+    assert.equal(await equality.locator('.folded').count(), 0);
+    const overlaps = await page.evaluate(() => {
+      const boxes = rootItems.map(item => item.box.getBoundingClientRect());
+      return boxes.some((a, i) => boxes.some((b, j) => i < j && a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom));
+    });
+    assert.equal(overlaps, false);
+    await page.goto(url + '/tangle?view=module');
+    await page.locator('.import-node').first().waitFor();
+    assert.equal(await page.locator('#save').isDisabled(), true);
     await page.goto(url + '/tangle/stories');
     assert(names.includes('nested captures'));
     for (const name of ['inferred swap', 'fixed length pattern', 'grouped numbers', 'qualified infix',
       'incomplete case', 'unreachable case']) assert(names.includes(name));
-    for (const name of names) {
+    // These checks are about one definition. The module view has its own above.
+    for (const name of names.filter(name => name !== 'Garden')) {
       await navigation.getByRole('link', { name, exact: true }).click();
       const definition = name.replaceAll(' ', '_');
       await page.waitForFunction(name => document.querySelector('#definition').textContent === name, definition);

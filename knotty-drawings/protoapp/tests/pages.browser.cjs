@@ -371,10 +371,13 @@ async function checkLanternWaddle(page) {
     assert(await page.locator("#properties-panel").isHidden());
     assert(await page.locator("#tree-panel").isHidden());
     assert((await page.locator("#source-editor").boundingBox()).height > 100);
+    await page.goto(base + "tangle/?definition=Garden");
+    await page.locator(".import-node").first().hover();
+    await page.locator("#port-tip", { hasText: "Finite maps with ordered keys" }).waitFor();
     await page.goto(base + "tangle/?definition=incomplete_case");
     await page.getByText("⚠ Incomplete match").waitFor();
     const stories = page.locator("#stories a");
-    assert.equal(await stories.count(), 95);
+    assert.equal(await stories.count(), 96);
     await stories.filter({ hasText: "unreachable case" }).click();
     await page.getByText("⚠ Unreachable arm").waitFor();
     // Wheel zooms about the cursor; the middle button pans.

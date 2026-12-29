@@ -1,25 +1,32 @@
 const $ = (id) => document.getElementById(id);
 const params = new URLSearchParams(location.search);
 let definition = params.get('definition');
+// The module view draws every declaration of the file. Its nodes cannot be edited.
+let wholeModule = params.get('view') === 'module';
+const MODULE_CHOICE = '<module>';
 const host = params.get('embed') === '1' && window.frameElement?.id === 'drawing-graph'
   ? window.parent.drawingGraphHost : null;
 const catalogUrl = document.documentElement.dataset.catalog;
 const storyMode = !host && (Boolean(catalogUrl) || location.pathname === '/tangle/stories');
 const changes = new Map();
+const readOnly = () => storyMode || graph?.kind === 'module';
 let graph,
   selected = null,
   busy = false,
   fitted = Boolean(host) || window.innerWidth >= 900,
   previewUrl,
   canUndo = false;
-let rootItem,
+let rootItems = [],
   connections = [],
   layouts = [],
   wires = [],
   ports = new Map();
-let sourceBytes, inspected = null, hoveredRope;
+// The text and first byte offset of the definition being drawn.
+let drawnSource, inspected = null, hoveredRope;
 const decoder = new TextDecoder();
 const details = new WeakMap();
+const detailSources = new WeakMap();
+const importDetails = new WeakMap();
 const functionDetails = new WeakMap();
 // The two buttons flanking a conditional keyword expose the same subject.
 const conditionalPeers = new WeakMap();
@@ -40,14 +47,15 @@ function status(message, error = false) {
 
 function updateButtons() {
   $('choose-definition').disabled = busy || changes.size > 0;
-  $('save').disabled = busy || !graph || (host && (!changes.size || staleGraph()));
+  $('save').disabled = busy || !graph || readOnly() || (host && (!changes.size || staleGraph()));
   $('undo').disabled = busy || (!canUndo && !changes.size);
   $('undo').textContent = changes.size ? 'Discard edits' : 'Undo';
 }
 
 function hint() {
   updateButtons();
-  if (storyMode) status('Hover an eyelet to inspect its type, or a rope to follow it.');
+  if (graph?.kind === 'module') status('Hover an import to see what it brings in. Click a name to open it.');
+  else if (storyMode) status('Hover an eyelet to inspect its type, or a rope to follow it.');
   else if (host && changes.size && staleGraph()) status('Drawing changed. Discard edits to load the current graph.', true);
   else if (selected !== null) status('Choose an input socket for ' + ports.get(selected).name + '.');
   else if (changes.size)
@@ -71,6 +79,7 @@ function eyelet(shape = 'round') {
 
 function describe(mark, value) {
   details.set(mark, value);
+  detailSources.set(mark, drawnSource);
   if (!mark.closest('button, .capture')) {
     mark.removeAttribute('aria-hidden');
     mark.setAttribute('role', 'img');
@@ -80,11 +89,11 @@ function describe(mark, value) {
   return mark;
 }
 
-function expressionText(value) {
+function expressionText(value, { bytes, start: first }) {
   if (!value.span) return value.label;
   // Knot spans count UTF-8 bytes. Replay pending literal and binding edits within this expression.
   const { start, end } = value.span;
-  const slice = (a, b) => decoder.decode(sourceBytes.subarray(a - graph.source_start, b - graph.source_start));
+  const slice = (a, b) => decoder.decode(bytes.subarray(a - first, b - first));
   const edits = [...changes.values()].filter(change => {
     const span = editedSpans.get(change);
     return span && span.start >= start && span.end <= end;
@@ -116,7 +125,7 @@ function expressionName(node, expr) {
 }
 
 function eyeletAt(target) {
-  return target.closest('.eyelet, .function-name') || target.closest('.rail-end, .port, .socket')?.querySelector('.eyelet');
+  return target.closest('.eyelet, .function-name, .import-node') || target.closest('.rail-end, .port, .socket')?.querySelector('.eyelet');
 }
 
 function touchesInspected(wire) {
@@ -141,14 +150,16 @@ function inspect(mark) {
   mark.classList.add('inspected');
   conditionalPeers.get(mark)?.classList.add('inspected');
   (mark.closest('button, .capture') || mark).setAttribute('aria-describedby', 'port-tip');
-  const value = details.get(mark.classList.contains('condition-inner') ? conditionalPeers.get(mark) : mark);
+  const subject = mark.classList.contains('condition-inner') ? conditionalPeers.get(mark) : mark;
+  const value = details.get(subject);
   const info = functionDetails.get(mark);
-  if (info) {
+  if (importDetails.has(mark)) tip.replaceChildren(...describeImport(importDetails.get(mark)));
+  else if (info) {
     tip.replaceChildren(el('strong', '', info.name + ' :: ' + info.signature));
     if (!mark.matches('.box-toggle, .port')) tip.append(el('code', '', 'At call site  ' + info.at_site));
     tip.append(el('small', '', info.origin));
   } else {
-    tip.replaceChildren(el('strong', '', value.ty), el('code', '', expressionText(value)));
+    tip.replaceChildren(el('strong', '', value.ty), el('code', '', expressionText(value, detailSources.get(subject))));
     if (mark.classList.contains('source-use')) tip.append(el('small', '', 'Used inside this source expression.'));
   }
   const rect = mark.getBoundingClientRect();
@@ -171,7 +182,7 @@ function field(expr, parentLabel, index, name, sources, onBind) {
     input.value = expr.label;
     input.setAttribute('aria-label', label + ', number');
     input.title = (name || label) + ' · ' + expr.ty;
-    if (storyMode) { input.readOnly = true; return input; }
+    if (readOnly()) { input.readOnly = true; return input; }
     input.oninput = () =>
       stage(
         expr,
@@ -224,7 +235,7 @@ function field(expr, parentLabel, index, name, sources, onBind) {
     commitEmbedded();
   }
   bind(expr.parameter);
-  if (storyMode) return socket;
+  if (readOnly()) return socket;
   socket.onclick = connect;
   socket.ondragover = (e) => {
     if (expr.visible.includes(selected)) {
@@ -280,8 +291,8 @@ function boundarySource(header, outerSource, local) {
 function bindOutput(p, control) {
   control.setAttribute('aria-label', 'Connect parameter ' + p.name);
   control.setAttribute('aria-pressed', 'false');
-  control.draggable = !storyMode;
-  if (!storyMode) control.onclick = () => selectPort(selected === p.port ? null : p.port);
+  control.draggable = !readOnly();
+  if (!readOnly()) control.onclick = () => selectPort(selected === p.port ? null : p.port);
   control.ondragstart = (e) => {
     e.dataTransfer.setData('text/plain', p.name);
     selectPort(p.port);
@@ -291,7 +302,7 @@ function bindOutput(p, control) {
   if (control.matches('.definition-port')) {
     control.setAttribute('role', 'button');
     control.onkeydown = e => {
-      if (!storyMode && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); control.click(); }
+      if (!readOnly() && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); control.click(); }
     };
   }
 }
@@ -1194,7 +1205,7 @@ function previewMove(item, dx, dy, scale) {
 function movable(item, expr) {
   const handle = item.box.querySelector(':scope > .scope-header, :scope > .knot-label') || item.box;
   item.position = expr.position;
-  if (storyMode) return;
+  if (readOnly()) return;
   if (expr.computed_position) {
     handle.title = 'This position is a Knot expression.';
     return;
@@ -1310,13 +1321,161 @@ function render() {
   wires = [];
   ports = new Map();
   selected = null;
-  rootItem = graph.definition_port === undefined ? definitionBox(graph.scope, graph.definition)
-    : namedDefinition(graph.scope, { name: graph.definition, port: graph.definition_port, ty: graph.ty, callable: graph.callable, recursive: graph.recursive });
-  markRecursive(rootItem.box, graph.recursive);
-  rootItem.frame = { canvas: board, nodes: [rootItem], padding: [24, 24] };
-  movable(rootItem, graph);
-  board.append(rootItem.box);
+  moduleWidth = null;
+  rootItems = graph.kind === 'module' ? moduleNodes(graph.nodes) : [drawDefinition(graph)];
+  const frame = { canvas: board, nodes: rootItems, padding: [24, 24] };
+  for (const item of rootItems) item.frame = frame;
+  if (graph.kind !== 'module') movable(rootItems[0], graph);
+  board.append(...rootItems.map(item => item.box));
   resize();
+}
+
+function drawDefinition(graph) {
+  drawnSource = { bytes: new TextEncoder().encode(graph.source), start: graph.source_start };
+  const item = graph.definition_port === undefined ? definitionBox(graph.scope, graph.definition)
+    : namedDefinition(graph.scope, { name: graph.definition, port: graph.definition_port, ty: graph.ty, callable: graph.callable, recursive: graph.recursive });
+  markRecursive(item.box, graph.recursive);
+  return item;
+}
+
+// A definition that shows only its title until it is opened. `note` follows the name.
+function foldedDefinition(graph, note) {
+  const item = drawDefinition(graph);
+  const { box } = item, toggle = box.querySelector(':scope > .scope-header > .box-toggle');
+  const summary = el('span', 'fold-note', note);
+  toggle.after(summary);
+  const fold = closed => {
+    box.classList.toggle('folded', closed);
+    toggle.setAttribute('aria-expanded', String(!closed));
+    toggle.setAttribute('aria-label', (closed ? 'Open ' : 'Close ') + graph.definition);
+    toggle.querySelector('.chevron').textContent = closed ? '›' : '⌄';
+  };
+  toggle.onclick = () => {
+    // Keep the scale, so that the node under the pointer does not move away.
+    const board = $('board');
+    zoom ??= board.getBoundingClientRect().width / board.offsetWidth;
+    fold(!box.classList.contains('folded'));
+    resize();
+  };
+  fold(true);
+  return item;
+}
+
+function moduleNodes(nodes) {
+  return nodes.map(node => {
+    if (node.kind === 'function') {
+      const item = foldedDefinition(node.graph, ':: ' + (node.graph.callable?.signature || node.graph.ty));
+      return Object.assign(item, { row: 'function' });
+    }
+    const draw = { import: importNode, data: dataNode, alias: aliasNode, instance: instanceNode }[node.kind];
+    return { box: draw(node), children: [], row: node.kind === 'alias' ? 'data' : node.kind };
+  });
+}
+
+function importNode(node) {
+  const box = el('div', 'module-node import-node', node.text);
+  box.tabIndex = 0;
+  importDetails.set(box, node);
+  return box;
+}
+
+const IMPORT_TIP_LINES = 12;
+function describeImport({ module, file, about, types, values }) {
+  const lines = [...types.map(ty => 'type ' + ty), ...values.map(v => v.name + ' :: ' + v.signature)];
+  const shown = lines.length > IMPORT_TIP_LINES + 1 ? lines.slice(0, IMPORT_TIP_LINES) : lines;
+  const list = el('div', 'import-names');
+  list.append(...shown.map(line => el('code', '', line)));
+  const parts = [el('strong', '', module)];
+  if (about) parts.push(el('p', '', about));
+  parts.push(list);
+  if (shown.length < lines.length) parts.push(el('small', '', 'and ' + (lines.length - shown.length) + ' more'));
+  if (file) parts.push(el('small', '', file));
+  return parts;
+}
+
+function moduleHeader(keyword, name) {
+  const header = el('div', 'module-heading');
+  header.append(el('span', 'module-keyword', keyword), el('span', 'module-name', name));
+  return header;
+}
+
+function dataNode({ keyword, head, constructors, deriving }) {
+  const box = el('section', 'module-node data-node');
+  box.setAttribute('aria-label', keyword + ' ' + head);
+  box.append(moduleHeader(keyword, head));
+  for (const { name, fields } of constructors) {
+    const section = el('div', 'constructor');
+    section.append(el('span', 'constructor-name adt-name', name));
+    const named = fields.some(field => field.name);
+    const list = el('div', named ? 'constructor-fields' : 'constructor-arguments');
+    for (const field of fields) {
+      if (named) list.append(el('span', 'field-name', field.name));
+      list.append(el('span', 'field-type', field.ty));
+    }
+    if (fields.length) section.append(list);
+    box.append(section);
+  }
+  if (deriving.length) box.append(el('div', 'deriving', 'deriving ' + deriving.join(', ')));
+  return box;
+}
+
+function aliasNode({ head, ty }) {
+  const box = el('section', 'module-node data-node');
+  box.append(moduleHeader('type', head), el('div', 'constructor alias', '= ' + ty));
+  return box;
+}
+
+function instanceNode({ head, context, methods }) {
+  const box = el('section', 'module-node instance-node');
+  box.setAttribute('aria-label', 'instance ' + head);
+  const header = moduleHeader('instance', head);
+  if (context) header.querySelector('.module-name').before(el('span', 'instance-context', context + ' =>'));
+  const body = el('div', 'instance-methods');
+  for (const { name, origin, graph } of methods) {
+    if (!graph) body.append(el('div', 'generated-method', name + ' (generated)'));
+    else body.append((origin === 'default' ? foldedDefinition(graph, '(default)') : drawDefinition(graph)).box);
+  }
+  box.append(header, body);
+  return box;
+}
+
+// Lay the nodes of a module out in rows: imports, then types, instances and functions. A row
+// wraps at `width`. Return the size of the result.
+function moduleRows(width) {
+  const gap = 24;
+  let top = gap, right = 0;
+  for (const row of ['import', 'data', 'instance', 'function']) {
+    let left = gap, height = 0;
+    for (const item of rootItems.filter(item => item.row === row)) {
+      if (left > gap && left + item.box.offsetWidth > width) {
+        top += height + gap;
+        left = gap;
+        height = 0;
+      }
+      item.at = [left, top];
+      left += item.box.offsetWidth + gap;
+      right = Math.max(right, left);
+      height = Math.max(height, item.box.offsetHeight);
+    }
+    if (height) top += height + gap * 1.5;
+  }
+  return [right, top];
+}
+
+// The width that shows the module largest in the viewport. Opening a node keeps the width, so
+// the nodes above it stay where they are.
+let moduleWidth = null;
+function arrangeModule() {
+  if (moduleWidth === null) {
+    const { clientWidth, clientHeight } = $('viewport');
+    let best = 0;
+    for (let width = 600; width <= 6000; width += 200) {
+      const [w, h] = moduleRows(width);
+      const scale = Math.min(1, clientWidth / w, clientHeight / h);
+      if (scale > best) [best, moduleWidth] = [scale, width];
+    }
+  }
+  moduleRows(moduleWidth ?? 1200);
 }
 
 // Once every box is placed, slide each capture anchor along its header to where
@@ -1404,7 +1563,7 @@ function untuckPorts() {
 
 function resize() {
   const board = $('board');
-  if (!rootItem) return;
+  if (!rootItems.length) return;
   untuckPorts();
   const captures = new Map();
   const ordinary = wires.map((wire) => ({
@@ -1423,9 +1582,14 @@ function resize() {
   const captureSources = new Set([...captures.values()].map(w => w.from.closest('.inputs-boundary')));
   const links = [...captures.values(), ...ordinary];
   for (const layout of layouts) arrange(layout, captureSources, links);
-  rootItem.auto = [24, 24];
-  rootItem.at = rootItem.position ?? rootItem.auto;
-  rootItem.frame.bounds = placeNodes(rootItem.frame);
+  if (graph.kind === 'module') arrangeModule();
+  else {
+    const [item] = rootItems;
+    item.auto = [24, 24];
+    item.at = item.position ?? item.auto;
+  }
+  const [{ frame }] = rootItems;
+  frame.bounds = placeNodes(frame);
   tuckPorts(links);
   board.style.translate = '';
   hoveredRope = undefined;
@@ -1694,7 +1858,6 @@ function describeStory(text) {
 function showStory(next, description) {
   describeStory(description);
   graph = next;
-  sourceBytes = new TextEncoder().encode(graph.source);
   render();
 }
 function editStory(text) {
@@ -1708,7 +1871,7 @@ function editStory(text) {
       if (sequence !== storySequence) return;
       if (!result.ok) {
         sourceView.markers(result.line ? [{ line: result.line, column: result.column, message: result.reason }] : []);
-        storyStatus(result.reason.replace(/^.*?tangle-stories\.knot:\s?/, 'Line '), true);
+        storyStatus(result.reason.replace(/^.*?tangle-[a-z]+\.knot:\s?/, 'Line '), true);
         return;
       }
       sourceView.markers([]);
@@ -1752,10 +1915,11 @@ async function load() {
   const query = new URLSearchParams();
   if (host) query.set('embed', '1');
   if (definition) query.set('definition', definition);
-  const asked = definition;
+  if (wholeModule) query.set('view', 'module');
+  const asked = definition, askedModule = wholeModule;
   const result = storyMode ? await loadStory() : await request('/api/tangle' + (query.size ? '?' + query : ''));
   // A definition picked while this was in flight wins; this answer is for the old one.
-  if (definition !== asked) return load();
+  if (definition !== asked || wholeModule !== askedModule) return load();
   if (storyMode) {
     storyOriginal = result;
     describeStory(result.description);
@@ -1764,12 +1928,11 @@ async function load() {
   if (graph?.definition !== result.graph.definition) zoom = null;
   graph = result.graph;
   if (host) {
-    definition = graph.definition;
+    if (!wholeModule) definition = graph.definition;
     const picker = $('choose-definition');
-    picker.replaceChildren(...result.definitions.map(name => new Option(name, name)));
-    picker.value = definition;
+    picker.replaceChildren(new Option('Whole module', MODULE_CHOICE), ...result.definitions.map(name => new Option(name, name)));
+    picker.value = wholeModule ? MODULE_CHOICE : definition;
   }
-  sourceBytes = new TextEncoder().encode(graph.source);
   canUndo = result.canUndo;
   changes.clear();
   $('module').textContent = storyMode ? 'Syntax storybook' : graph.module;
@@ -1778,7 +1941,7 @@ async function load() {
   const old = previewUrl;
   const image = $('preview');
   image.hidden = !result.preview;
-  $('preview-message').hidden = storyMode || !!result.preview;
+  $('preview-message').hidden = readOnly() || !!result.preview;
   if (result.preview) {
     previewUrl = URL.createObjectURL(new Blob([result.preview], { type: 'image/svg+xml' }));
     image.src = previewUrl;
@@ -1971,14 +2134,20 @@ if (storyMode) {
   $('stories').hidden = false;
   $('gallery-link').href = catalogUrl ? '../' : '/tangle';
   $('gallery-link').textContent = catalogUrl ? 'Demos' : 'Definition editor';
-  $('undo').hidden = $('save').hidden = $('preview-heading').hidden = true;
+  $('module-link').hidden = $('undo').hidden = $('save').hidden = $('preview-heading').hidden = true;
+}
+if (wholeModule) {
+  $('preview-heading').hidden = true;
+  $('module-link').href = '/tangle';
+  $('module-link').textContent = 'Definition view';
 }
 if (host) {
   document.body.classList.add('embedded');
   $('reload').textContent = 'Discard edits';
   $('choose-definition').hidden = false;
   $('choose-definition').onchange = event => {
-    definition = event.target.value;
+    wholeModule = event.target.value === MODULE_CHOICE;
+    if (!wholeModule) definition = event.target.value;
     run(load);
   };
   refreshDrawingGraph();

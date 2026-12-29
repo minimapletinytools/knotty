@@ -740,7 +740,7 @@ footer {
   color: #e1ebde;
 }
 
-#gallery-link {
+#gallery-link, #module-link {
   color: #e4f1df;
   align-self: center;
   margin-right: 6px;
@@ -765,7 +765,7 @@ footer {
 }
 #stories a:hover, #stories a:focus-visible { text-decoration: underline; }
 #stories [aria-current="page"] { background: #ddebd9; color: #154831; }
-.story-mode #preview-heading[hidden] { display: none; }
+#preview-heading[hidden] { display: none; }
 #story-about {
   margin: 0 0 16px;
   padding: 10px 12px;
@@ -1026,3 +1026,57 @@ footer {
 #wires .rope-discard { stroke: #8fa7b2; stroke-dasharray: 3 3; }
 .unused-binding, .unused-name { opacity: 0.55; }
 .unused-name { text-decoration: line-through dotted; }
+
+/* The module view: one node for each import and declaration. */
+#module-link[hidden] { display: none; }
+.module-node {
+  position: absolute;
+  width: max-content;
+  border: 1.5px solid #7b887c;
+  border-radius: 8px;
+  background: #fff;
+  color: #314139;
+  font: 13px/1.5 ui-monospace, monospace;
+}
+.import-node {
+  padding: 4px 12px;
+  border-radius: 999px;
+  border-color: #9a8f78;
+  background: #f7f1e3;
+  color: #5b4d2f;
+  cursor: help;
+}
+.import-node.inspected { box-shadow: 0 0 0 3px rgb(184 83 14 / 30%); }
+#port-tip p { margin: 3px 0 5px; color: #e1ebde; }
+#port-tip .import-names code { -webkit-line-clamp: 1; }
+.module-heading {
+  display: flex;
+  gap: 8px;
+  padding: 4px 12px;
+  border-bottom: 1px solid rgb(65 77 65 / 20%);
+  font-weight: 600;
+}
+.module-keyword, .instance-context { font-weight: 400; opacity: .7; }
+.data-node { min-width: 130px; border-color: #8b7fae; background: #fbfaff; }
+.data-node > .module-heading { background: #ebe6f7; border-radius: 6px 6px 0 0; color: #493c70; }
+.constructor { padding: 5px 12px; }
+.constructor + .constructor { border-top: 1px solid #d3cbe6; }
+.constructor-name { font-weight: 600; }
+.constructor-fields {
+  display: grid;
+  grid-template-columns: max-content max-content;
+  gap: 1px 14px;
+  padding: 2px 0 0 12px;
+}
+.constructor-arguments { display: inline-flex; gap: 6px; margin-left: 10px; }
+.constructor-arguments > .field-type { padding: 0 7px; border-radius: 999px; background: #efecf8; }
+.field-type { color: #6a5d93; }
+.deriving { padding: 2px 10px 4px 24px; text-align: right; font-size: 11px; font-style: italic; color: #7b7196; }
+.instance-node { border-color: #6f9a86; background: rgb(232 244 237 / 70%); border-radius: 12px; }
+.instance-node > .module-heading { color: #24553f; }
+.instance-methods { display: flex; flex-direction: column; align-items: flex-start; gap: 18px; padding: 12px 14px 18px; }
+.generated-method { padding: 3px 10px; color: #6b7a70; }
+.fold-note { font: 12px ui-monospace, monospace; color: #6c8196; padding-right: 4px; }
+.scope-box.folded > :is(.scope-body, .definition-port) { display: none; }
+.scope-box.folded > .scope-header { border-bottom: 0; }
+.scope-box.folded { border-style: solid; border-width: 1px; }

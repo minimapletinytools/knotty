@@ -1,0 +1,51 @@
+module Garden where
+
+import qualified Map as M
+import String (strip, justifyLeft)
+
+-- A plant is named by its Latin name.
+type Latin = String
+
+data Season = Spring | Summer | Autumn | Winter deriving (Eq, Ord, Show)
+
+data Plant = Plant { latin :: Latin, blooms :: Season, height :: Float } deriving Eq
+
+data Plot a
+    = Empty
+    | Planted a Int
+    | Shared (Plot a) (Plot a)
+
+data Size = Size Float
+
+instance Default Season where
+    default = Spring
+
+instance Eq Size where
+    (==) (Size a) (Size b) = abs (a - b) < 0.5
+
+instance Ord Size where
+    compare (Size a) (Size b) = if a < b then LT else if a > b then GT else EQ
+
+instance Functor Plot where
+    fmap f plot = case plot of
+        Empty -> Empty
+        Planted a n -> Planted (f a) n
+        Shared l r -> Shared (fmap f l) (fmap f r)
+
+instance Show a => Show (Plot a) where
+    show plot = case plot of
+        Empty -> "."
+        Planted a n -> show n <> " " <> show a
+        Shared l r -> show l <> " | " <> show r
+
+count :: Plot a -> Int
+count plot = case plot of
+    Empty -> 0
+    Planted _ n -> n
+    Shared l r -> count l + count r
+
+catalogue :: List Plant -> M.Map Latin Plant
+catalogue plants = M.fromList (map (\p -> (p.latin, p)) plants)
+
+label :: Plant -> String
+label plant = justifyLeft 12 " " (strip plant.latin)

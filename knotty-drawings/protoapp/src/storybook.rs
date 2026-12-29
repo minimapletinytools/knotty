@@ -13,9 +13,28 @@ pub fn catalog() -> &'static Value {
 const FILE: &str = "tangle-stories.knot";
 const STORIES: &str = include_str!("../../examples/tangle-stories.knot");
 
+/// A story that shows a whole module instead of one definition.
+struct ModuleStory {
+    module: &'static str,
+    file: &'static str,
+    source: &'static str,
+    description: &'static str,
+}
+
+const MODULE_STORIES: &[ModuleStory] = &[ModuleStory {
+    module: "Garden",
+    file: "tangle-module.knot",
+    source: include_str!("../../examples/tangle-module.knot"),
+    description: "A whole module: imports, data types, instances and functions. Hover an import to see what it brings in; open a (default) method or a function to see its definition.",
+}];
+
 fn load(source: String) -> Result<ProjectSnapshot, String> {
+    load_file(FILE, source)
+}
+
+fn load_file(file: &str, source: String) -> Result<ProjectSnapshot, String> {
     ProjectSnapshot::load(
-        Path::new(FILE),
+        Path::new(file),
         &[],
         &Default::default(),
         Some(source),
@@ -80,6 +99,9 @@ fn description(snapshot: &ProjectSnapshot, definition: &str) -> Result<Option<St
 /// project the story again. Nothing is saved: a reload restores the original.
 /// Errors inside the edited text carry a line and column relative to it.
 pub fn edit(definition: &str, source: &str) -> Value {
+    if let Some(story) = MODULE_STORIES.iter().find(|s| s.module == definition) {
+        return edit_module(story, source);
+    }
     let result = (|| -> Result<Value, (String, Option<(usize, usize)>)> {
         let spans = spans().as_ref().map_err(|e| (e.clone(), None))?;
         let &(start, end) = spans
@@ -91,7 +113,7 @@ pub fn edit(definition: &str, source: &str) -> Value {
         // The rest of the module checked before, so an error outside the edit
         // (say, a parser that gives up later) still belongs to it.
         let located = |reason: String| {
-            let at = position(&reason).map(|(line, column)| {
+            let at = position(FILE, &reason).map(|(line, column)| {
                 if line < first {
                     (1, 1)
                 } else if line >= first + lines {
@@ -113,6 +135,21 @@ pub fn edit(definition: &str, source: &str) -> Value {
     })
 }
 
+/// Check the edited text of a module story and project the module again.
+fn edit_module(story: &ModuleStory, source: &str) -> Value {
+    let graph = load_file(story.file, source.into())
+        .and_then(|snapshot| tangle::project_module(&snapshot));
+    match graph {
+        Ok(graph) => json!({ "ok": true, "graph": graph, "description": story.description }),
+        Err(reason) => match position(story.file, &reason) {
+            Some((line, column)) => {
+                json!({ "ok": false, "reason": reason, "line": line, "column": column })
+            }
+            None => json!({ "ok": false, "reason": reason }),
+        },
+    }
+}
+
 /// Request body for [`edit`].
 pub fn edit_request(body: &str) -> Value {
     #[derive(serde::Deserialize)]
@@ -127,8 +164,8 @@ pub fn edit_request(body: &str) -> Value {
 }
 
 /// "tangle-stories.knot:10:3: …" or "tangle-stories.knot: 10:3: …"
-fn position(reason: &str) -> Option<(usize, usize)> {
-    let rest = &reason[reason.find(FILE)? + FILE.len()..];
+fn position(file: &str, reason: &str) -> Option<(usize, usize)> {
+    let rest = &reason[reason.find(file)? + file.len()..];
     let mut parts = rest.strip_prefix(':')?.trim_start().splitn(3, ':');
     Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
 }
@@ -148,6 +185,14 @@ fn build() -> Result<Value, String> {
                 }));
             }
         }
+    }
+    for story in MODULE_STORIES {
+        let snapshot = load_file(story.file, story.source.into())?;
+        stories.push(json!({
+            "group": "Modules",
+            "description": story.description,
+            "graph": tangle::project_module(&snapshot)?,
+        }));
     }
     Ok(json!({ "stories": stories }))
 }
@@ -215,6 +260,40 @@ mod tests {
         sections.sort();
         assert_eq!(sections, ["section-left - 10", "section-right + 2"]);
     }
+    #[test]
+    fn a_module_story_has_a_node_for_each_declaration() {
+        let stories = catalog()["stories"].as_array().unwrap();
+        let graph = &stories.iter().find(|s| s["group"] == "Modules").unwrap()["graph"];
+        let nodes = graph["nodes"].as_array().unwrap();
+        let of = |kind: &str| nodes.iter().filter(|n| n["kind"] == kind).collect::<Vec<_>>();
+        let counts = ["import", "alias", "data", "instance", "function"].map(|k| of(k).len());
+        assert_eq!(counts, [2, 1, 4, 5, 3]);
+
+        // An import list limits what the import brings in.
+        let names = |n: &Value| n["values"].as_array().unwrap().iter()
+            .map(|v| v["name"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+        assert_eq!(names(of("import")[1]), ["strip", "justifyLeft"]);
+        assert!(names(of("import")[0]).contains(&"lookup".to_owned()));
+
+        let plant = of("data")[1];
+        assert_eq!(plant["constructors"][0]["fields"][1], json!({ "name": "blooms", "ty": "Season" }));
+        assert_eq!(plant["deriving"], json!(["Eq"]));
+
+        let equality = of("instance")[1];
+        assert_eq!(equality["head"], "Eq Size");
+        let [own, default] = [0, 1].map(|i| &equality["methods"][i]);
+        assert_eq!([&own["origin"], &default["origin"]], ["instance", "default"]);
+        assert_eq!(own["graph"]["source"], "(==) (Size a) (Size b) = abs (a - b) < 0.5");
+        assert_eq!(default["graph"]["source"], "(/=) x y = not (x == y)");
+        assert_eq!(default["graph"]["module"], "Prelude");
+
+        let source = graph["source"].as_str().unwrap();
+        assert_eq!(edit("Garden", source)["ok"], true);
+        let broken = edit("Garden", &source.replace("default = Spring", "default = 3"));
+        assert_eq!(broken["ok"], false);
+        assert_eq!(broken["line"], 21, "{broken}");
+    }
+
     #[test]
     fn stories_carry_an_optional_description_that_edits_can_change() {
         let stories = catalog()["stories"].as_array().unwrap();

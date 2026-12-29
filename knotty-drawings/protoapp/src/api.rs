@@ -20,6 +20,7 @@ pub(super) fn dispatch(
                 drawing,
                 editor,
                 name.as_deref(),
+                query_value(query, "view").as_deref() == Some("module"),
                 query_value(query, "embed").as_deref() == Some("1"),
             );
             match graph {
