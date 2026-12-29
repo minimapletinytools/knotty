@@ -32,7 +32,7 @@ pinAllows pinned candidate = case pinned of
   Just fixed -> candidate == fixed
 
 -- f's implementation and captures must be fixed. These helpers derive pins
--- from inputs only; the engine separately retains explicit output locks.
+-- from inputs only; the engine separately checks every request of the edit.
 pushforward1 :: (a -> b) -> EngineInput a -> EngineInput b
 pushforward1 f input = EngineInput
   { original = f input.original
