@@ -8,7 +8,7 @@
 //!
 //! | Type of the value | Request |
 //! | --- | --- |
-//! | a type with a `Sensitivity` instance | `exactly value` |
+//! | a type with a `Sensitivity` instance, whose values hold no function and no `IO` action | `exactly value` |
 //! | any other with an `Eq` instance, such as `Map.Map k v` or a tuple of four | `value`, through the instance `Eq t => Constriction t t` |
 //! | any other, such as a function | none: `Walker::exact_request` returns an error, and `Walker::retain_argument_pins` pins the source that the value reads |
 //!
@@ -60,12 +60,12 @@ impl Whole {
 }
 
 impl Walker<'_> {
-    /// True if `request` is the type `value` itself and the type has no
-    /// `Sensitivity` instance. An unravel of the program that takes `Maybe
-    /// value` takes such a request as `Just` of it: a program can declare no
-    /// conversion for the type.
+    /// True if `request` is the type `value` itself and no `Sensitivity`
+    /// request names one value of the type (`exactness_problem`). An unravel
+    /// of the program that takes `Maybe value` takes such a request as `Just`
+    /// of it.
     pub(super) fn names_plain_value(&self, request: &Ty, value: &Ty) -> bool {
-        request == value && self.sensitivity_problem(value).is_some()
+        request == value && self.exactness_problem(value).is_some()
     }
     /// `Just request` and its type, for the plain value `request` of the type
     /// `ty` (`names_plain_value`).
@@ -82,7 +82,7 @@ impl Walker<'_> {
     /// The type of the request for exactly one value of the type `value`. The
     /// table of this module gives the two forms.
     pub(super) fn exact_type(&self, value: &Ty) -> Ty {
-        match self.sensitivity_problem(value) {
+        match self.exactness_problem(value) {
             None => constructor_rules::sensitivity_of(value),
             Some(_) => value.clone(),
         }
@@ -91,7 +91,7 @@ impl Walker<'_> {
     /// a name or an expression in parentheses of the type `value`. Its type
     /// is `exact_type(value)`.
     pub(super) fn exactly(&self, value: &Ty, expression: &str) -> String {
-        match self.sensitivity_problem(value) {
+        match self.exactness_problem(value) {
             None => format!("(Prelude.exactly {expression})"),
             Some(_) => expression.to_owned(),
         }
@@ -104,7 +104,7 @@ impl Walker<'_> {
         value: &TypedValue,
     ) -> Result<(TypedValue, Ty), EditError> {
         let ty = Ty::from_value(value.value_type());
-        if self.sensitivity_problem(&ty).is_some() {
+        if self.exactness_problem(&ty).is_some() {
             return match self.incomparable(&ty)? {
                 None => Ok((value.clone(), ty)),
                 Some(reason) => unsupported(&reason),
@@ -117,10 +117,10 @@ impl Walker<'_> {
             .evaluate_lazy(&format!("Prelude.exactly {reference}"), Some(&request))
     }
     /// The reason that no request names one value of the type `ty`, or `None`
-    /// where one does: the type has neither a `Sensitivity` instance nor an
-    /// `Eq` instance.
+    /// where one does: the type has no `Eq` instance, and `exactly` does not
+    /// name one value of it (`exactness_problem`).
     pub(super) fn incomparable(&mut self, ty: &Ty) -> Result<Option<String>, EditError> {
-        let Some(problem) = self.sensitivity_problem(ty) else {
+        let Some(problem) = self.exactness_problem(ty) else {
             return Ok(None);
         };
         // No instance of `Eq` is for a function type.
@@ -130,7 +130,7 @@ impl Walker<'_> {
             })?;
         Ok((!comparable).then(|| {
             format!(
-                "the engine cannot keep a value of the type {} unchanged, because it cannot compare two values of the type: the type has no Eq instance and no Sensitivity instance ({problem})",
+                "the engine cannot keep a value of the type {} unchanged, because it cannot compare two values of the type: the type has no Eq instance, and {problem}",
                 ty.display()
             )
         }))
@@ -200,7 +200,14 @@ impl Walker<'_> {
         if !optional && !structural && request != value {
             return Ok(None);
         }
-        let instance = self.sensitivity_problem(value).is_none();
+        // A request that is already a `Sensitivity` request splits by the
+        // constructors of its instance. The engine builds any other with
+        // `exactly`, which has to name one value.
+        let instance = if structural {
+            self.sensitivity_problem(value).is_none()
+        } else {
+            self.exactness_problem(value).is_none()
+        };
         // The engine splits its own request for one whole value. A plain value
         // that the application sends replaces the whole expression.
         if structural != instance && !optional {

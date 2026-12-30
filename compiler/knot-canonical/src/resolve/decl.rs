@@ -55,12 +55,11 @@ pub fn resolve_library_module(module: &Module, is_prelude: bool) -> (CModule, Ve
     let mut env = Env::for_module(&module.imports, None);
     env.set_own_names_builtin(is_prelude);
     env.set_module(&module.name);
-    // The built-in environment holds the Prelude's requests; of the library
-    // modules, only the Prelude has any.
+    // The built-in environment holds the Prelude's requests.
     let derive = if is_prelude {
         Derive::Prelude
     } else {
-        Derive::Nothing
+        Derive::Analyse
     };
     resolve_module_in(module, env, None, derive)
 }
@@ -72,7 +71,6 @@ enum Derive {
     Analyse,
     /// The ones the built-in environment holds for the Prelude.
     Prelude,
-    Nothing,
 }
 
 /// Reports a module name, an imported module or an import alias that the
@@ -142,7 +140,6 @@ fn resolve_module_in(
             env.set_requests(requests.clone());
             requests
         }
-        Derive::Nothing => crate::derived::Requests::none(),
     };
     let mut decls: Vec<Spanned<CDecl>> = module
         .decls
@@ -237,10 +234,49 @@ fn derive_instances(
     if !types.iter().any(|d| matches!(d.node, CDecl::TypeDecl(..))) {
         return Requests::none();
     }
+    let keyed = if prelude::is_library(env.module()) {
+        view_as_entries(&mut types, decls)
+    } else {
+        Default::default()
+    };
     expand(&mut types, &mut ignored);
-    let requests = requests_of(types, &defaulted(decls), env.module(), env.registry());
+    let requests = requests_of(types, &defaulted(decls), &keyed, env.module(), env.registry());
     env.set_requests(requests.clone());
     requests
+}
+
+/// Replace the constructors of each type `T k v` of `types` that `decls` give
+/// an `instance Keyed T` by the one constructor `Entries (List (k, v))`, and
+/// return the names of these types. The instance of the derived data family for
+/// such a type is then a request for the list.
+fn view_as_entries(
+    types: &mut [Spanned<CDecl>],
+    decls: &[Spanned<Decl>],
+) -> std::collections::HashSet<String> {
+    use crate::ast::{CType, Ref};
+    use crate::derived::{ENTRIES, KEYED};
+    let is_keyed = |name: &str| {
+        decls.iter().any(|d| match &d.node {
+            Decl::Instance(i) if i.interface == KEYED => {
+                matches!(i.targets.as_slice(), [Type::Named(n, args)] if n == name && args.is_empty())
+            }
+            _ => false,
+        })
+    };
+    let mut keyed = std::collections::HashSet::new();
+    for ty in types {
+        let CDecl::TypeDecl(name, params, variants, _, fields) = &mut ty.node else {
+            continue;
+        };
+        if params.len() == 2 && is_keyed(name) {
+            let entry = CType::Tuple(params.iter().cloned().map(CType::Var).collect());
+            let list = CType::Named(Ref::Builtin("List".to_string()), vec![entry]);
+            *variants = vec![(ENTRIES.to_string(), vec![list])];
+            *fields = None;
+            keyed.insert(name.clone());
+        }
+    }
+    keyed
 }
 
 /// The names of the data types that `decls`, the declarations of one module,
@@ -284,11 +320,13 @@ pub fn defaulted(decls: &[Spanned<Decl>]) -> std::collections::HashSet<String> {
 /// The data types among `types`, resolved declarations of the module `module`
 /// with their aliases expanded, that have an instance of the derived data
 /// family. `defaults` names the ones that the module gives a `Default`
-/// instance with no context (`defaulted`). `registry` says which types of
+/// instance with no context (`defaulted`), and `keyed` the ones whose
+/// constructor is `Entries` (`view_as_entries`). `registry` says which types of
 /// other modules have one.
 pub fn requests_of(
     mut types: Vec<Spanned<CDecl>>,
     defaults: &std::collections::HashSet<String>,
+    keyed: &std::collections::HashSet<String>,
     module: &[String],
     registry: Option<&dyn ModuleRegistry>,
 ) -> Arc<crate::derived::Requests> {
@@ -322,8 +360,7 @@ pub fn requests_of(
                 .get(name)
                 .map(RequestType::sensitive_positions)
                 .unwrap_or_default(),
-            Ref::Imported { module, name } => registry
-                .and_then(|r| r.requests(module))
+            Ref::Imported { module, name } => crate::env::requests_of(registry, module)
                 .and_then(|requests| requests.get(name).map(RequestType::sensitive_positions))
                 .unwrap_or_default(),
             Ref::TopLevel(_) | Ref::Local(_) | Ref::Unresolved(_) => Vec::new(),
@@ -342,10 +379,11 @@ pub fn requests_of(
                 // module exports: a type reached through an exported alias
                 // has one too. What a module exports decides only which
                 // constructors of the instance another module can name.
-                if registry.is_some_and(|r| r.derived(module, name)) {
+                let requests = crate::env::requests_of(registry, module);
+                if requests.as_ref().is_some_and(|r| r.get(name).is_some()) {
                     Ok(())
                 } else {
-                    let reason = registry.and_then(|r| r.underived(module, name));
+                    let reason = requests.and_then(|r| r.reason(name).map(str::to_string));
                     Err(no_instance(format!("{}.{name}", module.join(".")), reason))
                 }
             }
@@ -371,7 +409,10 @@ pub fn requests_of(
         .map(|(decl, (_, sensitive))| match decl.node {
             CDecl::TypeDecl(name, params, variants, _, fields) => {
                 let default = defaults.contains(&name);
-                RequestType::new(name, params, variants, fields, decl.span, default, sensitive)
+                let keyed = keyed.contains(&name);
+                RequestType::new(
+                    name, params, variants, fields, decl.span, default, sensitive, keyed,
+                )
             }
             _ => unreachable!("only data declarations are kept"),
         })

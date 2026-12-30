@@ -62,6 +62,7 @@ pub const SENSITIVE: &str = "Sensitive";
 /// The method of `SENSITIVE` that takes a value to the request that only that
 /// value fits.
 const METHOD_EXACT: &str = "exactly";
+const METHOD_IS_EXACT: &str = "isExact";
 
 /// The method of `SENSITIVE` that is the request that every value fits.
 const METHOD_ANY: &str = "anything";
@@ -169,6 +170,12 @@ pub fn tuple_name(size: usize, ctor: &str) -> String {
 /// `Sensitivity.Tuple2.Tuple2`.
 pub fn tuple_parts_name(size: usize) -> String {
     tuple_name(size, &format!("Tuple{size}"))
+}
+
+/// The one constructor of the Prelude's instance for functions, or for `IO`
+/// if `io` is true.
+pub fn opaque_name(io: bool) -> String {
+    builtin_name(if io { "IO.Opaque" } else { "Function.Opaque" })
 }
 
 /// The name of constructor `ctor` of the instance generated for type `ty` of
@@ -279,12 +286,17 @@ pub struct RequestType {
     /// The type parameters whose `Sensitive a` instance the `Constriction`
     /// instance of the type takes in its context (`sensitive_params`).
     pub sensitive: Vec<String>,
+    /// True if the type has an instance of `KEYED`. The one entry of
+    /// `variants` is then `ENTRIES` with the list of the entries, and not a
+    /// constructor of the type.
+    pub keyed: bool,
     data: OnceLock<Spanned<CDecl>>,
     class: OnceLock<Spanned<CDecl>>,
     sensitive_class: OnceLock<Spanned<CDecl>>,
 }
 
 impl RequestType {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         name: String,
         params: Vec<String>,
@@ -293,6 +305,7 @@ impl RequestType {
         span: Span,
         default: bool,
         sensitive: Vec<String>,
+        keyed: bool,
     ) -> Self {
         RequestType {
             name,
@@ -302,6 +315,7 @@ impl RequestType {
             span,
             default,
             sensitive,
+            keyed,
             data: OnceLock::new(),
             class: OnceLock::new(),
             sensitive_class: OnceLock::new(),
@@ -374,6 +388,7 @@ impl PartialEq for Requests {
                 t.span,
                 t.default,
                 t.sensitive.clone(),
+                t.keyed,
             )
         };
         self.module == other.module
@@ -529,6 +544,15 @@ pub fn type_of_dictionary(name: &str) -> Option<&str> {
     name.strip_prefix(DICTIONARY)
 }
 
+/// The class of the collections of the library whose request is a request for
+/// the list of their entries. The Prelude declares it.
+pub const KEYED: &str = "Keyed";
+/// The constructor of the request for a type with an instance of `KEYED`:
+/// `Sensitivity.Map.Map.Entries`.
+pub const ENTRIES: &str = "Entries";
+const METHOD_ENTRIES: &str = "entriesOf";
+const METHOD_FROM_ENTRIES: &str = "fromEntries";
+
 /// The prefix of the name of the dictionary of a class instance.
 const DICTIONARY: &str = "$request:";
 
@@ -566,6 +590,16 @@ fn show(ty: &CType, atom: bool) -> String {
     }
 }
 
+/// True for a function type and for `IO a`. The request for a value of such a
+/// type is `Opaque` (`opaque_name`), whatever types it is built from.
+pub fn is_opaque(ty: &CType) -> bool {
+    match ty {
+        CType::Fn(..) => true,
+        CType::Named(Ref::Builtin(name), _) => name == "IO",
+        _ => false,
+    }
+}
+
 /// Why the family has no instance at the field type `ty`, or `None` if it has
 /// one. `local` holds each type of the module that may still get a generated
 /// instance, and `failed` each one that gets none.
@@ -580,8 +614,10 @@ fn field_problem(
             .find_map(|a| field_problem(a, scope, local, failed))
     };
     match ty {
-        CType::Var(_) => None,
-        CType::Fn(..) => Some(format!("`{}` is a function type", show(ty, false))),
+        // The Prelude's instance of an opaque type needs none for a type
+        // inside it.
+        CType::Var(_) | CType::Fn(..) => None,
+        ty if is_opaque(ty) => None,
         CType::VarApp(v, _) => Some(format!(
             "`{}` applies the type variable `{v}`",
             show(ty, false)
@@ -708,11 +744,13 @@ pub fn analyse(types: &[DataType], scope: &Scope) -> (Vec<bool>, Vec<(String, St
 ///   `Sensitive` at that position
 ///
 /// Types may refer to one another, so the function returns the smallest sets
-/// that satisfy both rules. A parameter anywhere under a tuple counts,
-/// whether or not the instance of the tuple's element uses it.
+/// that satisfy both rules. A parameter anywhere under a tuple counts, except
+/// inside an opaque type (`is_opaque`), whether or not the instance of the
+/// tuple's element uses it.
 pub fn sensitive_params(types: &[DataType], eligible: &[bool], scope: &Scope) -> Vec<Vec<String>> {
     fn every_var(ty: &CType, out: &mut Vec<String>) {
         match ty {
+            ty if is_opaque(ty) => {}
             CType::Var(v) => {
                 if !out.contains(v) {
                     out.push(v.clone());
@@ -721,11 +759,7 @@ pub fn sensitive_params(types: &[DataType], eligible: &[bool], scope: &Scope) ->
             CType::VarApp(_, args) | CType::Named(_, args) | CType::Tuple(args) => {
                 args.iter().for_each(|a| every_var(a, out))
             }
-            CType::Fn(a, b) => {
-                every_var(a, out);
-                every_var(b, out);
-            }
-            CType::Unit => {}
+            CType::Fn(..) | CType::Unit => {}
         }
     }
     fn collect(ty: &CType, positions: &dyn Fn(&Ref) -> Vec<usize>, out: &mut Vec<String>) {
@@ -815,15 +849,16 @@ fn data_instance(ty: &RequestType, scope: &Requests) -> CDecl {
 }
 
 /// The type parameters of a data type that a field mentions, in declaration
-/// order.
+/// order. A mention inside an opaque type (`is_opaque`) does not count: the
+/// request for the opaque type holds no request for it.
 fn used_params(params: &[String], variants: &[(String, Vec<CType>)]) -> Vec<String> {
     fn mentions(ty: &CType, var: &str) -> bool {
         match ty {
+            ty if is_opaque(ty) => false,
             CType::Var(v) => v == var,
             CType::VarApp(v, args) => v == var || args.iter().any(|a| mentions(a, var)),
             CType::Named(_, args) | CType::Tuple(args) => args.iter().any(|a| mentions(a, var)),
-            CType::Fn(a, b) => mentions(a, var) || mentions(b, var),
-            CType::Unit => false,
+            CType::Fn(..) | CType::Unit => false,
         }
     }
     params
@@ -844,6 +879,15 @@ struct Build {
 }
 
 impl Build {
+    /// The conjunction of `checks` with `&&`: `True` if there are none.
+    fn all(&self, checks: Vec<Spanned<CExpr>>) -> Spanned<CExpr> {
+        let and = |rest, check| {
+            let op = Ref::Builtin("&&".to_string());
+            self.at(CExpr::BinOp(op, Arc::new(check), Arc::new(rest)))
+        };
+        checks.into_iter().rev().reduce(and).unwrap_or_else(|| self.prelude_ctor("True"))
+    }
+
     fn at<T>(&self, node: T) -> Spanned<T> {
         Spanned::new(self.span, node)
     }
@@ -931,6 +975,10 @@ fn class_instance(ty: &RequestType, scope: &Requests) -> CDecl {
     };
     let any_arm = |result: Spanned<CExpr>| (b.ctor_pattern(request_ctor(WILDCARD), &[]), result);
 
+    if ty.keyed {
+        return relation_instance(ty, scope, keyed_methods(&b, ty, scope));
+    }
+
     // fits request actual = case request of
     //   Any -> True
     //   Con r0 r1 -> case actual of
@@ -945,18 +993,7 @@ fn class_instance(ty: &RequestType, scope: &Requests) -> CDecl {
             .zip(&actuals)
             .map(|(r, a)| b.call("fits", vec![b.local(r), b.local(a)]))
             .collect();
-        let all = checks
-            .into_iter()
-            .rev()
-            .reduce(|rest, check| {
-                b.at(CExpr::BinOp(
-                    Ref::Builtin("&&".to_string()),
-                    Arc::new(check),
-                    Arc::new(rest),
-                ))
-            })
-            .unwrap_or_else(|| b.prelude_ctor("True"));
-        let mut inner = vec![(b.ctor_pattern(value_ctor(ctor), &actuals), all)];
+        let mut inner = vec![(b.ctor_pattern(value_ctor(ctor), &actuals), b.all(checks))];
         if ty.variants.len() > 1 {
             inner.push((b.at(CPattern::Wildcard(None)), b.prelude_ctor("False")));
         }
@@ -1072,6 +1109,60 @@ fn class_instance(ty: &RequestType, scope: &Requests) -> CDecl {
         b.case(b.local("request"), materialize_arms),
     );
 
+    relation_instance(ty, scope, vec![fits, materialize])
+}
+
+/// The methods `fits` and `materialize` of a type with `RequestType::keyed`.
+/// Both send the request for the list to the entries of the value:
+///
+/// ```text
+/// fits request actual = case request of
+///   Entries r0 -> fits r0 (entriesOf actual)
+///   Any -> True
+/// materialize request current = case request of
+///   Entries r0 -> case materialize r0 (case current of
+///       Nothing -> Nothing
+///       Just c0 -> Just (entriesOf c0)) of
+///     Nothing -> Nothing
+///     Just a0 -> Just (fromEntries a0)
+///   Any -> current
+/// ```
+fn keyed_methods(b: &Build, ty: &RequestType, scope: &Requests) -> Vec<CFnDef> {
+    let request_ctor = |ctor: &str| scope.own(&derived_name(&scope.module, &ty.name, ctor));
+    let entries = || b.ctor_pattern(request_ctor(ENTRIES), &["r0".to_string()]);
+    let any = || b.ctor_pattern(request_ctor(WILDCARD), &[]);
+    // `case value of { Nothing -> Nothing; Just name -> Just body }`
+    let mapped = |value: Spanned<CExpr>, name: &str, body: Spanned<CExpr>| {
+        let nothing = b.ctor_pattern(Ref::Builtin("Nothing".to_string()), &[]);
+        let just = b.ctor_pattern(Ref::Builtin("Just".to_string()), &[name.to_string()]);
+        let built = b.apply(b.prelude_ctor("Just"), vec![body]);
+        b.case(value, vec![(nothing, b.prelude_ctor("Nothing")), (just, built)])
+    };
+    let fits = b.call(
+        "fits",
+        vec![b.local("r0"), b.call(METHOD_ENTRIES, vec![b.local("actual")])],
+    );
+    let current = mapped(
+        b.local("current"),
+        "c0",
+        b.call(METHOD_ENTRIES, vec![b.local("c0")]),
+    );
+    let built = mapped(
+        b.call("materialize", vec![b.local("r0"), current]),
+        "a0",
+        b.call(METHOD_FROM_ENTRIES, vec![b.local("a0")]),
+    );
+    let body = |entry: Spanned<CExpr>, open: Spanned<CExpr>| {
+        b.case(b.local("request"), vec![(entries(), entry), (any(), open)])
+    };
+    vec![
+        b.method("fits", &["request", "actual"], body(fits, b.prelude_ctor("True"))),
+        b.method("materialize", &["request", "current"], body(built, b.local("current"))),
+    ]
+}
+
+/// The instance of `CLASS` for the type `ty`, with `methods`.
+fn relation_instance(ty: &RequestType, scope: &Requests, methods: Vec<CFnDef>) -> CDecl {
     let value = applied(ty, scope);
     CDecl::Instance(CInstanceDecl {
         interface: CLASS.to_string(),
@@ -1085,7 +1176,7 @@ fn class_instance(ty: &RequestType, scope: &Requests) -> CDecl {
             .chain(ty.sensitive.iter().cloned().map(sensitive_of))
             .collect(),
         targets: vec![request(value.clone()), value],
-        methods: vec![fits, materialize],
+        methods,
     })
 }
 
@@ -1097,13 +1188,18 @@ fn sensitive_of(param: String) -> CConstraint {
 /// `instance (Sensitive a, ..) => Sensitive (T a ..)`.
 ///
 /// `exactly` takes a value to the request for its constructor, with the
-/// `exactly` request of each field. `anything` is `Any`.
+/// `exactly` request of each field. `anything` is `Any`. `isExact` returns
+/// `False` for `Any`, and for a constructor `True` if it does for each field.
 fn sensitive_instance(ty: &RequestType, scope: &Requests) -> CDecl {
     let b = Build { span: ty.span };
     let request_ctor = |ctor: &str| scope.own(&derived_name(&scope.module, &ty.name, ctor));
 
     // exactly value = case value of
     //   Con a0 a1 -> Sensitivity.M.T.Con (exactly a0) (exactly a1)
+    //
+    // and for a type with `RequestType::keyed`:
+    //
+    // exactly value = Sensitivity.M.T.Entries (exactly (entriesOf value))
     let arms = ty
         .variants
         .iter()
@@ -1116,14 +1212,36 @@ fn sensitive_instance(ty: &RequestType, scope: &Requests) -> CDecl {
             (b.ctor_pattern(scope.own(ctor), &actuals), built)
         })
         .collect();
-    let exact = b.method(METHOD_EXACT, &["value"], b.case(b.local("value"), arms));
+    let exact = if ty.keyed {
+        let entries = b.call(METHOD_ENTRIES, vec![b.local("value")]);
+        let request = b.at(CExpr::Ctor(request_ctor(ENTRIES)));
+        b.apply(request, vec![b.call(METHOD_EXACT, vec![entries])])
+    } else {
+        b.case(b.local("value"), arms)
+    };
+    let exact = b.method(METHOD_EXACT, &["value"], exact);
     let any = b.method(METHOD_ANY, &[], b.at(CExpr::Ctor(request_ctor(WILDCARD))));
+
+    // isExact request = case request of
+    //   Sensitivity.M.T.Con r0 r1 -> isExact r0 && isExact r1
+    //   Sensitivity.M.T.Any -> False
+    let mut arms: Vec<_> = ty
+        .variants
+        .iter()
+        .map(|(ctor, fields)| {
+            let requests: Vec<String> = (0..fields.len()).map(|i| format!("r{i}")).collect();
+            let checks = requests.iter().map(|r| b.call(METHOD_IS_EXACT, vec![b.local(r)]));
+            (b.ctor_pattern(request_ctor(ctor), &requests), b.all(checks.collect()))
+        })
+        .collect();
+    arms.push((b.ctor_pattern(request_ctor(WILDCARD), &[]), b.prelude_ctor("False")));
+    let is_exact = b.method(METHOD_IS_EXACT, &["request"], b.case(b.local("request"), arms));
 
     CDecl::Instance(CInstanceDecl {
         interface: SENSITIVE.to_string(),
         constraints: ty.used_params().into_iter().map(sensitive_of).collect(),
         targets: vec![applied(ty, scope)],
-        methods: vec![exact, any],
+        methods: vec![exact, any, is_exact],
     })
 }
 

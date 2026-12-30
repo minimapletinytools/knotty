@@ -13,6 +13,10 @@ pub(super) struct CallPlan {
     selected: std::sync::OnceLock<(usize, Ty)>,
     /// The answer of `convert`, once it has searched.
     converted: std::sync::OnceLock<Option<conversions::ConvertedCall>>,
+    /// The reason that the first unravel that does not apply to the types of
+    /// the call does not apply. `try_select` sets it when no unravel takes the
+    /// request.
+    inapplicable: std::sync::OnceLock<String>,
     /// Whether the selected rule takes plain values, not feeds.
     plain: std::sync::atomic::AtomicBool,
 }
@@ -50,6 +54,7 @@ impl CallPlan {
             output_id: frame[0],
             selected: Default::default(),
             converted: Default::default(),
+            inapplicable: Default::default(),
             plain: Default::default(),
         })
     }
@@ -257,7 +262,10 @@ impl CallPlan {
             }
         }
         if instances.is_empty() {
-            return EditError::Unsupported("no compatible unravel annotation".into());
+            return EditError::Unsupported(match self.inapplicable.get() {
+                Some(reason) => format!("no compatible unravel annotation: {reason}"),
+                None => "no compatible unravel annotation".into(),
+            });
         }
         EditError::Unsupported(format!(
             "no unravel of this call takes a request of the type {}: the call needs an instance {}",
@@ -281,9 +289,11 @@ impl CallPlan {
             self.output_id,
             self.scheme("request").ty,
         )
-        .map_err(|e| EditError::Check(format!("{e:?}")))?
-        .selected;
-        let Some(selected) = selection else {
+        .map_err(|e| EditError::Check(format!("{e:?}")))?;
+        let Some(selected) = selection.selected else {
+            if let Some((_, reason)) = selection.inapplicable.into_iter().next() {
+                let _ = self.inapplicable.set(reason);
+            }
             return Ok(None);
         };
         let input = Ty::read(
@@ -490,69 +500,12 @@ impl Walker<'_> {
                 ty: None,
             })
             .collect::<Vec<_>>();
-        let mut bodies = Vec::new();
-        for annotation in definition
+        let bodies = self
+            .callback_bodies
             .iter()
-            .flat_map(|f| &f.annotations)
-            .filter(|a| a.key == "callback_body")
-        {
-            let CExpr::Tuple(parts) = &annotation.value.node else {
-                return unsupported("callback_body expects (argument index, contract witness)");
-            };
-            let [position, contract] = parts.as_slice() else {
-                return unsupported("callback_body expects (argument index, contract witness)");
-            };
-            let CExpr::IntLit(position) = &position.node else {
-                return unsupported(
-                    "callback_body argument index must be a nonnegative integer literal",
-                );
-            };
-            let argument = position.to_string().parse::<usize>().map_err(|_| {
-                EditError::Unsupported("invalid callback_body argument index".into())
-            })?;
-            if bodies.iter().any(|p: &CallbackBody| p.argument == argument) {
-                return unsupported("duplicate callback_body position");
-            }
-            let contract = Site {
-                recipe: None,
-                candidate_source: false,
-                via: None,
-                input: None,
-                synthetic: true,
-                projections: vec![],
-                module: name.module.clone(),
-                expr: Arc::new(contract.clone()),
-                scope: 0,
-                locked: true,
-                fixed: true,
-                whole: Whole::No,
-                ty: None,
-            };
-            bodies.push(CallbackBody {
-                function: name.clone(),
-                argument,
-                contract: self.source(&contract)?,
-            });
-        }
-        // Explicit embedding registrations override source defaults at the same
-        // position. The selected method's annotations, not its spelling, supply
-        // defaults for dictionary methods.
-        bodies.retain(|p| {
-            !self
-                .callback_factories
-                .iter()
-                .any(|f| f.function == name && f.argument == p.argument)
-                && !self
-                    .callback_bodies
-                    .iter()
-                    .any(|f| f.function == name && f.argument == p.argument)
-        });
-        bodies.extend(
-            self.callback_bodies
-                .iter()
-                .filter(|p| p.function == name)
-                .cloned(),
-        );
+            .filter(|p| p.function == name)
+            .cloned()
+            .collect();
         for (i, rule) in rules.iter().enumerate() {
             let rule = format!("rule{i} =\n{}", indent(&self.source(rule)?));
             declarations.push_str(&rule);

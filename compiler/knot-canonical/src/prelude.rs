@@ -174,20 +174,21 @@ pub fn library_modules() -> &'static [(&'static str, Module)] {
 /// derived data family to its name under the family's qualifier: `Int`
 /// becomes `Sensitivity.Int` (`crate::derived`). A constructor of the instance
 /// for a tuple takes the tuple's size as well: `Any` of the instance for
-/// `(a, b)` becomes `Sensitivity.Tuple2.Any`. No unqualified name then
-/// reaches the constructor.
+/// `(a, b)` becomes `Sensitivity.Tuple2.Any`. `Opaque` of the instances for
+/// functions and for `IO` becomes `Sensitivity.Function.Opaque` and
+/// `Sensitivity.IO.Opaque`. No unqualified name then reaches the constructor.
 pub fn qualify_family_constructors(module: &mut Module) {
     for decl in &mut module.decls {
         if let Decl::DataInstance(instance) = &mut decl.node {
             if instance.family == derived::FAMILY {
-                let tuple = match instance.args.as_slice() {
-                    [Type::Tuple(parts)] => Some(parts.len()),
-                    _ => None,
-                };
                 for (ctor, _) in &mut instance.variants {
-                    *ctor = match tuple {
-                        Some(size) => derived::tuple_name(size, ctor),
-                        None => derived::builtin_name(ctor),
+                    *ctor = match instance.args.as_slice() {
+                        [Type::Tuple(parts)] => derived::tuple_name(parts.len(), ctor),
+                        [Type::Fn(..)] => derived::builtin_name(&format!("Function.{ctor}")),
+                        [Type::Named(name, _)] if name == "IO" => {
+                            derived::builtin_name(&format!("IO.{ctor}"))
+                        }
+                        _ => derived::builtin_name(ctor),
                     };
                 }
             }
@@ -301,12 +302,42 @@ fn derive_instances(prelude: &mut Prelude, module: &Module) {
                 ty.span,
                 defaults.contains(ty.name),
                 sensitive,
+                false,
             )
         })
         .collect();
     let module_name = ["Prelude".to_string()];
     prelude.requests =
         std::sync::Arc::new(derived::Requests::new(&module_name, true, types, underived));
+}
+
+/// True if `module` is a module of the library.
+pub fn is_library(module: &[String]) -> bool {
+    matches!(module, [name] if LIBRARY.iter().any(|(library, _)| library == name))
+}
+
+/// The data types of the library module `module` that have an instance of the
+/// derived data family, for a module of the library other than the Prelude.
+/// `None` for the Prelude, whose types are `Ref::Builtin`
+/// (`Prelude::requests`), and for a module outside the library.
+pub fn library_requests(module: &[String]) -> Option<&'static std::sync::Arc<derived::Requests>> {
+    static REQUESTS: OnceLock<Vec<(&'static str, std::sync::Arc<derived::Requests>)>> =
+        OnceLock::new();
+    let [name] = module else { return None };
+    if name == "Prelude" || !LIBRARY.iter().any(|(library, _)| library == name) {
+        return None;
+    }
+    let requests = REQUESTS.get_or_init(|| {
+        let modules = LIBRARY.iter().filter(|(library, _)| *library != "Prelude");
+        modules
+            .map(|(library, _)| {
+                let module = crate::canonicalize_library(library)
+                    .unwrap_or_else(|errors| panic!("{library}.knot: {errors:?}"));
+                (*library, module.requests)
+            })
+            .collect()
+    });
+    requests.iter().find(|(library, _)| library == name).map(|(_, requests)| requests)
 }
 
 /// How a builtin type's name (as `BuiltinInstance::target` and signatures

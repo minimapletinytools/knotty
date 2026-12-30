@@ -128,15 +128,27 @@ An input is "pinned" when it can no longer be changed in the unravel process: ev
 An unravel with several inputs can optionally choose to see the pins by taking a `Feed` for each input in place of the plain value
 
 ```knot
-data Feed a = Feed { value :: a, pinned :: Maybe a }
+data Feed a = Feed { value :: a, pinned :: Sensitivity a }
 ```
 
-`value` is the current input value. If `pinned = Just p` the input is pinned at `p`, and the unravel can decide how to handle it (for example sending the request down the other input if appropriate).
+`value` is the current input value. `pinned` is the request (§5) that names what is fixed in it:
+
+| Input | `pinned` |
+| --- | --- |
+| pinned | `exactly value` |
+| any other | `anything` |
+
+`isExact input.pinned` is `True` for a pinned input. The unravel can decide how to handle it (for example sending the request down the other input if appropriate). Two limits:
+
+- `isExact` evaluates every part of a pinned value. A pinned input that is infinite, or that has a part whose evaluation is an error, ends the unravel as a failure when the unravel calls `isExact`.
+- `isExact` is `True` for every input that is a function or an `IO` action, pinned or not, because the only request for it is `Opaque` (§5)
 
 - pins are optional. An unravel that takes plain values works the same, it just can not route around a pinned input
-- the engine enforces pins either way. If an unravel requests `s` of a pinned input then `fits s p` must hold, otherwise it is a snag
+- the engine enforces pins either way. If an unravel requests `s` of a pinned input then `fits s value` must hold, otherwise it is a snag
+- an unravel that calls the unravel of its callback builds the `Feed` of each argument. The generated unravel of a callback returns `Snag` for a request that a pinned argument does not fit
+- an input of a type that has no `Sensitivity` (§5) cannot be a `Feed`. An unravel that takes one does not apply to the call. An unravel that takes plain values does
 - an unravel with one input never takes a `Feed`. If its only input is pinned nothing can change, so the engine does not call the unravel: the request must already fit
-- TODO the pinned type should be Sensitivy type rather than Maybe for more granularity, note that this means we must Feed in single input functions 
+- TODO `pinned` is `anything` for an input of which only some parts are fixed. Name the fixed parts, e.g. one field of a record. An unravel with one input then needs a `Feed` too
 
 Attach unravels using `@unravel(🧶name)` on functions or data constructors. An unravel is named 🧶 plus the name of the function it unravels.
 
@@ -523,11 +535,13 @@ data instance Sensitivity () = Unit (Maybe ())
 data instance Sensitivity (List a) = List (ListConstriction (Sensitivity a))
 data instance Sensitivity (a, b) = Tuple2 (Sensitivity a) (Sensitivity b) | Any
 data instance Sensitivity (a, b, c) = Tuple3 (Sensitivity a) (Sensitivity b) (Sensitivity c) | Any
+data instance Sensitivity (a -> b) = Opaque
+data instance Sensitivity (IO a) = Opaque
 ```
 
 e.g. `Sensitivity.Int (Just 6)` requests 6, and `Sensitivity.Int Nothing` accepts any `Int`.
 These are all the built-in types with an instance: a tuple of four or more has none, and
-neither has `Map`, `IO` or another opaque type. The data types of the Prelude (`Bool`, `Maybe`,
+neither has an opaque type other than `IO`. The data types of the Prelude (`Bool`, `Maybe`,
 `Either`, `Ordering`, ...) get generated instances as the data types of any module do, under
 `Sensitivity.Prelude`: `Sensitivity.Prelude.Maybe.Just (Sensitivity.Int Nothing)`.
 
@@ -538,6 +552,7 @@ starts with `Sensitivity`, and in no other way:
 | --- | --- | --- |
 | a built-in scalar type, `List` | `Sensitivity` | `Sensitivity.Int`, `Sensitivity.List` |
 | a pair, a triple | `Sensitivity.Tuple2`, `Sensitivity.Tuple3` | `Sensitivity.Tuple2.Tuple2`, `Sensitivity.Tuple2.Any` |
+| a function, `IO a` | `Sensitivity.Function`, `Sensitivity.IO` | `Sensitivity.Function.Opaque`, `Sensitivity.IO.Opaque` |
 | a type `T` that module `M` declares | `Sensitivity.M.T` | `Sensitivity.Drawing.Shape.Circle` |
 
 The compiler resolves these qualifiers itself. No module named `Sensitivity` or
@@ -593,8 +608,21 @@ data Box = Box Box | Empty
 -- data instance Sensitivity Box = Box (Sensitivity Box) | Empty | Any
 ```
 
-The compiler generates no instance for a function type, an opaque type, or a type with a field
-of either, or with a field of any other type that has no instance. `Sensitivity T` is still a
+`Opaque` is the only request for a function or an `IO` action, and every value of the type fits
+it. No request changes such a value, and the engine cannot compare two of them. A type with a
+function in a field has an instance, with `Opaque` as the request for that field. `exactly` of
+a value of the type compares the other fields only:
+
+```knot
+data Item = Item { run :: Int -> Int, size :: Int }
+-- fits (exactly (Item { run = f, size = 3 })) (Item { run = g, size = 3 }) is True
+```
+
+To keep a pinned value that holds a function unchanged, the engine therefore pins the source
+values that it reads, and does not use `exactly`.
+
+The compiler generates no instance for an opaque type, or for a type with a field of a type
+that has no instance. `Sensitivity T` is still a
 type for such a `T`, as every application of a data family is, but it has no constructor and no
 `Constriction` instance: a program that names a constructor under its qualifier does not
 check, and the error names the field that stops the instance.
@@ -627,7 +655,20 @@ constructors of `Sensitivity T` for each kind of type `T`:
 | `(a, b, c)` | `Sensitivity.Tuple3.Tuple3 (Sensitivity a) (Sensitivity b) (Sensitivity c)`, and `Sensitivity.Tuple3.Any` |
 | a data type `T` of module `M` | `Sensitivity.M.T.C (Sensitivity f1) .. (Sensitivity fn)` for each constructor `C f1 .. fn` of `T`, and `Sensitivity.M.T.Any` |
 | a record type `T` of module `M` | `Sensitivity.M.T.C { x :: Sensitivity f1, .. }` with the field names of `T`, and `Sensitivity.M.T.Any` |
-| a function type, an opaque type, `Map`, a tuple of four or more, a data type with a field of one of these | none |
+| `a -> b` | `Sensitivity.Function.Opaque` |
+| `IO a` | `Sensitivity.IO.Opaque` |
+| `Map.Map k v` | `Sensitivity.Map.Map.Entries (Sensitivity (List (k, v)))`, a request for the pairs of the map in ascending order of their keys, and `Sensitivity.Map.Map.Any` |
+| an opaque type other than `IO`, a tuple of four or more, a data type with a field of one of these | none |
+
+The compiler generates the instance for `Map` from its instance of the library class `Keyed`,
+which converts a map to its list of pairs and back. Two equal maps have the same list, so
+`exactly` of one fits the other. `materialize` trusts that a request keeps the keys in ascending
+order. The compiler reads `Keyed` instances of library modules only.
+
+The unravels of the `Map` functions change values and keys and never the number of entries. A
+request for an entry that the map does not have is a snag. An unravel pairs the entries of the
+request with the entries of the map by position, so a request that moves a renamed key past
+another key also changes the entries between them.
 
 The engine generates no unravel for a callback (§4) with an input of a type that has no `Sensitivity`.
 
@@ -774,12 +815,14 @@ Round-trip identity is not required, since narrowing is allowed.
 class Sensitive a where
   anything :: Sensitivity a
   exactly :: a -> Sensitivity a
+  isExact :: Sensitivity a -> Bool
 ```
 
 | Method | Returns |
 | --- | --- |
 | `anything` | the request that every value fits |
 | `exactly v` | the request that only `v` fits |
+| `isExact r` | `True` if `r` leaves no part of the value open, as `exactly v` does. The request `Opaque` for a function or an `IO` action leaves nothing open |
 
 The Prelude declares the instances for the built-in types. The compiler generates the instance
 for each data type that has a `Sensitivity` instance. e.g. for
@@ -790,6 +833,10 @@ instance Sensitive Shape where
   anything = Sensitivity.Drawing.Shape.Any
   exactly (Circle x y r) = Sensitivity.Drawing.Shape.Circle (exactly x) (exactly y) (exactly r)
   exactly (Rect w h) = Sensitivity.Drawing.Shape.Rect (exactly w) (exactly h)
+  isExact request = case request of
+    Sensitivity.Drawing.Shape.Circle x y r -> isExact x && isExact y && isExact r
+    Sensitivity.Drawing.Shape.Rect w h -> isExact w && isExact h
+    Sensitivity.Drawing.Shape.Any -> False
 ```
 
 A program cannot declare a `Sensitive` instance.

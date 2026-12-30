@@ -46,10 +46,11 @@ impl Walker<'_> {
         let symbols = (0..count)
             .map(|i| format!("{prefix}Input{i}Root"))
             .collect::<Vec<_>>();
-        // The arguments, their pins, and which arguments a request reached.
+        // The arguments, which arguments are pinned as a whole, and which
+        // arguments a request reached.
         let input = Ty::Tuple(vec![
             Ty::Tuple(types.clone()),
-            Ty::Tuple(types.iter().cloned().map(optional).collect()),
+            Ty::Tuple(vec![Ty::Named("Bool".into(), vec![]); count]),
             Ty::Tuple(vec![Ty::Named("Bool".into(), vec![]); count]),
         ]);
         let callback = self.fix_captures(callback.clone())?;
@@ -115,9 +116,19 @@ impl Walker<'_> {
             .iter()
             .map(|feed| format!("{feed}.value"))
             .collect::<Vec<_>>();
+        // `Feed.pinned` has no value for a type with no `Sensitivity`
+        // instance (`Walker::pin`).
+        let pinnable = types
+            .iter()
+            .map(|ty| compiler.walker.sensitivity_problem(ty).is_none())
+            .collect::<Vec<_>>();
         let pins = feeds
             .iter()
-            .map(|feed| format!("{feed}.pinned"))
+            .zip(&pinnable)
+            .map(|(feed, pinnable)| match pinnable {
+                true => format!("Prelude.isExact {feed}.pinned"),
+                false => "False".into(),
+            })
             .collect::<Vec<_>>();
         let requests = (0..count)
             .map(|i| format!("request{i}"))
@@ -136,23 +147,29 @@ impl Walker<'_> {
                 "    request{i} = if wanted{i} then Just candidate{i} else Nothing\n"
             ));
         }
+        // Return `Snag` for a request that a pinned argument does not fit. The
+        // engine does not check these pins: the unravel that calls this one
+        // can pin an argument that is not an input of its own, such as a
+        // constant. Call `fits` first: `isExact` evaluates every part of a
+        // pinned value, which can be infinite.
         let checks = (0..count)
-            .map(|i| format!("pinAllows feed{i} request{i}"))
+            .filter(|&i| pinnable[i])
+            .map(|i| format!("(fits request{i} {} || not ({}))", values[i], pins[i]))
+            .chain(["True".into()])
             .collect::<Vec<_>>()
             .join(" && ");
         let feed_types = Ty::Tuple(types.iter().map(Ty::feed).collect()).source();
         let original = format!(
-            "let original = ({}, {}, {})\n      input = {}\n",
+            "let input = ({}, {}, {})\n",
             group(&values),
             group(&pins),
-            group(&vec!["False".into(); count]),
-            records::feed("original", "Nothing")
+            group(&vec!["False".into(); count])
         );
         let (request_types, solve) = match answer {
             Answer::Value => (
                 Ty::Tuple(types.iter().cloned().map(optional).collect()),
                 format!(
-                    "  {original}  in do\n    (candidate, guard) <- {} input original request\n{}    if guard candidate && fits request (actual {}) && {checks}\n    then Just {} else Nothing\n",
+                    "  {original}  in do\n    (candidate, guard) <- {} input input request\n{}    if guard candidate && fits request (actual {}) && {checks}\n    then Just {} else Nothing\n",
                     root.unravel,
                     indent(&indent(&bindings)),
                     candidates.join(" "),
@@ -226,7 +243,7 @@ impl Compiler<'_, '_> {
         if self.multi.is_some() && self.answer == Answer::Value {
             "current"
         } else {
-            "input.value"
+            "input"
         }
     }
 
@@ -240,8 +257,8 @@ impl Compiler<'_, '_> {
         }
         format!(
             "({value}, {}, {})",
-            tuple_field("input.value", 3, 1),
-            tuple_field("input.value", 3, 2)
+            tuple_field("input", 3, 1),
+            tuple_field("input", 3, 2)
         )
     }
 
@@ -275,28 +292,22 @@ impl Compiler<'_, '_> {
             .iter()
             .position(|symbol| symbol == name)
     }
-    pub(super) fn input_pin(&self, forward: &str) -> String {
+    /// The pin of the value that the forward helper `forward` computes from
+    /// the input: `pinned` where every argument that the value reads is
+    /// pinned as a whole, and `free` elsewhere. The one argument of a callback
+    /// of one argument has no pin.
+    pub(super) fn input_pin(&self, forward: &str, pinned: String, free: String) -> String {
         let Some(inputs) = &self.multi else {
-            return format!(
-                "Prelude.maybe Nothing (\\_ -> Just ({forward} input.value)) input.pinned"
-            );
+            return free;
         };
-        let roots = &self.dependencies[forward];
-        let checks = roots
+        let checks = self.dependencies[forward]
             .iter()
-            .map(|&i| {
-                format!(
-                    "Prelude.maybe False (\\_ -> True) {}",
-                    tuple_field(&tuple_field("input.value", 3, 1), inputs.types.len(), i)
-                )
-            })
+            .map(|&i| tuple_field(&tuple_field("input", 3, 1), inputs.types.len(), i))
             .collect::<Vec<_>>();
-        let condition = if checks.is_empty() {
-            "True".into()
-        } else {
-            checks.join(" && ")
-        };
-        format!("if {condition} then Just ({forward} input.value) else Nothing")
+        match checks.is_empty() {
+            true => pinned,
+            false => format!("(if {} then {pinned} else {free})", checks.join(" && ")),
+        }
     }
     pub(super) fn mark_multi_request(&self, root: Option<usize>, candidate: &str) -> String {
         let Some(root) = root else {

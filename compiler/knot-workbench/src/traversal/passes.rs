@@ -158,7 +158,7 @@ impl Walker<'_> {
     pub(super) fn has_snag_to_pin(&self) -> bool {
         let snag = self.snag.lock().unwrap();
         snag.as_ref()
-            .is_some_and(|input| !self.snag_pinned_input(input))
+            .is_some_and(|input| !self.snag_pins.contains(input))
     }
 
     /// The requests in `outputs` that the current values fit. An output that

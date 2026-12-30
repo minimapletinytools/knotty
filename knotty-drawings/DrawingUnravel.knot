@@ -45,15 +45,13 @@ newShapes (ShapeAdditions request) = case request of
       if rx > 0 && ry > 0 && all finiteCoordinate [cx, cy, rx, ry]
       then pure [ShapeNode defaultCommon (EllipseShape Ellipse { cx = cx, cy = cy, rx = rx, ry = ry, fill = defaultFill, stroke = defaultStroke })] else Nothing
     _ -> do
-      (cx, cy, r) <- circleAdditionArguments Feed { value = [], pinned = Nothing } (ShapeAdditions request)
+      (cx, cy, r) <- circleAdditionArguments [] (ShapeAdditions request)
       pure [ShapeNode defaultCommon (CircleShape Circle { cx = cx, cy = cy, r = r, fill = defaultFill, stroke = defaultStroke })]
 
-🧶editableShapes :: (Feed (List Node), Feed (List Node)) -> ListConstriction (Sensitivity Node) -> Unravelled (ListConstriction (Sensitivity Node), ShapeAdditions)
-🧶editableShapes (generated, additions) request = do
-  (left, right) <- orSnag (splitListRequest (effectiveFeed generated) request)
-  let wanted = ShapeAdditions right
-  if pinAllows generated left && pinAllows additions wanted
-  then Unravel (left, wanted) else Snag
+🧶editableShapes :: (List Node, List Node) -> ListConstriction (Sensitivity Node) -> Unravelled (ListConstriction (Sensitivity Node), ShapeAdditions)
+🧶editableShapes (generated, _) request = do
+  (left, right) <- orSnag (splitListRequest generated request)
+  pure (left, ShapeAdditions right)
 
 unravelShapeAdditions :: (Feed Node, Feed (List Node)) -> ShapeAdditions -> Unravelled (Sensitivity Node, ShapeAdditions)
 unravelShapeAdditions _ (ShapeAdditions request) = case request of
@@ -64,14 +62,14 @@ unravelShapeAdditions _ (ShapeAdditions request) = case request of
 -- One new circle per creation transaction. Existing slots are decomposed above;
 -- only an empty suffix is materialized. Call the unravel of `circle`
 -- with a fixed factory seed, then materialize the resulting constructor value.
-circleAdditionArguments :: Feed (List Node) -> ShapeAdditions -> Maybe (Float, Float, Float)
-circleAdditionArguments input (ShapeAdditions request) = case input.value of
+circleAdditionArguments :: List Node -> ShapeAdditions -> Maybe (Float, Float, Float)
+circleAdditionArguments input (ShapeAdditions request) = case input of
   _ : _ -> Nothing
   [] -> case request of
     Prepend wanted ExactEnd -> do
-      let x = Feed { value = 0.0, pinned = Nothing }
-      let y = Feed { value = 0.0, pinned = Nothing }
-      let radius = Feed { value = 10.0, pinned = Nothing }
+      let x = Feed { value = 0.0, pinned = anything }
+      let y = Feed { value = 0.0, pinned = anything }
+      let radius = Feed { value = 10.0, pinned = anything }
       (rx, ry, rr) <- unravelledToMaybe (🧶circle (x, y, radius) wanted)
       cx <- materialize rx (Just x.value)
       cy <- materialize ry (Just y.value)

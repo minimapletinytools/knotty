@@ -88,6 +88,8 @@ struct Compiler<'w, 's> {
     grows: bool,
 }
 struct Node {
+    /// The type of the value of the node.
+    value: Ty,
     forward: String,
     unravel: String,
     depends: bool,
@@ -218,7 +220,7 @@ impl Walker<'_> {
         let factory = format!("{outer}Solve");
         let (forward, feed, asked) = (
             format!("({} -> {})", input.source(), output.source()),
-            Ty::feed(input).source(),
+            input.source(),
             output_request.source(),
         );
         let open = match answer {
@@ -235,16 +237,16 @@ impl Walker<'_> {
         };
         let candidate = match answer {
             Answer::Value => String::new(),
-            Answer::Request => compiler.materialize_requests(input, "wanted", "input.value")?,
+            Answer::Request => compiler.materialize_requests(input, "wanted", "input")?,
         };
         let (answered, solve) = match answer {
             Answer::Value => (
                 optional(*input.clone()),
-                format!("if fits request (actual input.value) then Just Nothing else do\n  (candidate, guard) <- {} input input.value request\n  if guard candidate && fits request (actual candidate) && pinAllows input (Just candidate) then Just (Just candidate) else Nothing\n", root.unravel),
+                format!("if fits request (actual input) then Just Nothing else do\n  (candidate, guard) <- {} input input request\n  if guard candidate && fits request (actual candidate) then Just (Just candidate) else Nothing\n", root.unravel),
             ),
             Answer::Request => (
                 constructor_rules::sensitivity_of(input),
-                format!("if fits request (actual input.value) then Just {open} else do\n  (asked, guard) <- {} input {} request\n  wanted <- {combine} input.value asked\n  candidate <- {candidate}\n  if guard candidate && fits request (actual candidate) && pinAllows input wanted then Just wanted else Nothing\n", root.unravel, Compiler::nothing_asked(open.as_ref().unwrap()), open = open.as_ref().unwrap()),
+                format!("if fits request (actual input) then Just {open} else do\n  (asked, guard) <- {} input {} request\n  wanted <- {combine} input asked\n  candidate <- {candidate}\n  if guard candidate && fits request (actual candidate) then Just wanted else Nothing\n", root.unravel, Compiler::nothing_asked(open.as_ref().unwrap()), open = open.as_ref().unwrap()),
             ),
         };
         let answered = answered.source();
@@ -498,10 +500,14 @@ impl Compiler<'_, '_> {
         let unravel = format!("{}Unravel{}", self.prefix, self.nodes);
         let (value, depends) = self.forward(&site, &forward)?;
         site.ty = Some(value.clone());
+        let node_value = value.clone();
         let fitting = format!("fits request ({forward} value)");
-        let body = if !depends {
+        // Every value fits the request for a function or an `IO` action, so
+        // no request goes on to what the value reads.
+        let opaque = value.is_opaque() && request == &constructor_rules::sensitivity_of(&value);
+        let body = if !depends || opaque {
             format!(
-                "if fits request ({forward} input.value) then {} else Nothing",
+                "if fits request ({forward} input) then {} else Nothing",
                 self.keep(&fitting)
             )
         } else if site.projections.is_empty()
@@ -618,13 +624,14 @@ impl Compiler<'_, '_> {
         );
         self.declarations.push_str(&format!(
             "{unravel} :: {} -> {} -> {} -> {}\n{unravel} input current request =\n{}",
-            Ty::feed(&self.input).source(),
+            self.input.source(),
             self.carried().source(),
             request.source(),
             optional(self.returned()).source(),
             indent(&body)
         ));
         Ok(Node {
+            value: node_value,
             forward,
             unravel,
             depends,
@@ -669,7 +676,7 @@ impl Compiler<'_, '_> {
                 .push(self.walker.scopes[call.fun.scope].clone());
             for (pattern, arg) in definition.params.iter().zip(call.args) {
                 self.walker
-                    .bind_pattern(&pattern.node, arg, scope, &call.name.module, true)?;
+                    .bind_pattern(pattern, arg, scope, &call.name.module, true)?;
             }
             let body = Site {
                 recipe: None,
@@ -784,7 +791,7 @@ impl Compiler<'_, '_> {
         whole: Whole,
     ) -> Result<String, EditError> {
         if self.answer == Answer::Request {
-            return self.requested_input(&[], value, value, request, forward, "input.value", whole);
+            return self.requested_input(&[], value, value, request, forward, "input", whole);
         }
         let selector = self.walker.candidate_policy(value, request)?;
         self.walker.pin_typed_policy_expression(
@@ -825,12 +832,13 @@ impl Compiler<'_, '_> {
             .iter()
             .map(|child| {
                 let original = format!("{} {}", child.forward, self.current_value());
-                let pin = if child.depends {
-                    self.input_pin(&child.forward)
-                } else {
-                    format!("Just ({original})")
+                let value = format!("({original})");
+                let pin = |pinned| self.walker.pin(Some(&child.value), &value, pinned);
+                let pin = match child.depends {
+                    true => self.input_pin(&child.forward, pin(true), pin(false)),
+                    false => pin(true),
                 };
-                records::feed(&original, &format!("(\n{}\n)", indent(&pin)))
+                records::feed(&original, &pin)
             })
             .collect::<Vec<_>>();
         let requests = (0..children.len())

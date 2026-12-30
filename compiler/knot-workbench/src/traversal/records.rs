@@ -189,7 +189,7 @@ pub(super) fn construction(constructor: &str, fields: &[(&str, String)]) -> Stri
         format!("{constructor} {{ {} }}", fields.join(", "))
     }
 }
-/// Print the `Feed` of an input: its value and its pin, a `Maybe`.
+/// Print the `Feed` of an input: its value and its pin (`Walker::pin`).
 pub(super) fn feed(value: &str, pinned: &str) -> String {
     construction(
         "Prelude.Feed",
@@ -198,6 +198,29 @@ pub(super) fn feed(value: &str, pinned: &str) -> String {
 }
 
 impl Walker<'_> {
+    /// The expression for `Feed.pinned` of an input of the type `ty`, whose
+    /// value is `value`, a name or an expression in parentheses:
+    ///
+    /// | Input | Expression |
+    /// | --- | --- |
+    /// | `pinned` is true | `exactly value` |
+    /// | `pinned` is false | `anything` |
+    /// | its type has no `Sensitivity` instance | `undefined` |
+    ///
+    /// No unravel reads the last one: an unravel that takes a `Feed` of such a
+    /// type does not apply to the call (`register` in
+    /// `knot-checker/src/annotation/unravel.rs`), and the wrapper of an
+    /// unravel that takes plain values reads `Feed.value` alone.
+    pub(super) fn pin(&self, ty: Option<&Ty>, value: &str, pinned: bool) -> String {
+        if ty.is_some_and(|ty| self.sensitivity_problem(ty).is_some()) {
+            "Prelude.undefined".into()
+        } else if pinned {
+            format!("(Prelude.exactly {value})")
+        } else {
+            "Prelude.anything".into()
+        }
+    }
+
     /// The constructor and field expressions, in declaration order, of the
     /// record construction or update at `site`. A field that an update leaves
     /// out is a projection of the updated record.

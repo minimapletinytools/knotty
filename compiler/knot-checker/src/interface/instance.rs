@@ -937,9 +937,10 @@ pub fn resolve(
         Structure::Unit if is_structural(interface) => {
             structural(StructuralShape::Unit, Vec::new())
         }
-        // The Prelude declares the instance of a tuple or of `()` as a
-        // pattern, as it declares an instance on a family application.
-        Structure::Unit | Structure::Tuple(_)
+        // The Prelude declares the instance of a tuple, of a function type or
+        // of `()` as a pattern, as it declares an instance on a family
+        // application.
+        Structure::Unit | Structure::Fn(..) | Structure::Tuple(_)
             if knot_canonical::derived::is_sensitive(interface) =>
         {
             resolve_relation(sub, table, given, interface, root, &[root])

@@ -209,7 +209,10 @@ Not covered by the audit: inputs supplied by the host, and `IO` programs.
 
 ### Candidate, P0: granular pins, and `Sensitivity` built for real
 
-Priority: P0. This is the first candidate to build. Nothing below is built.
+Priority: P0. `Feed.pinned` has the type `Sensitivity a`, and `zipWith` and
+`Map.insertWith` pass the pin of each element to the unravel of their function.
+The engine still builds `exactly value` or `anything` for an input. The next
+step is a pin that names the fixed parts of a list, a record or a constructor.
 The paragraphs on the spine of a list literal, on deletion and on
 `SimpleListConstriction` describe the list rearrangement of pull request #142,
 which was reverted (§6). Read them as notes on that build.
@@ -218,7 +221,7 @@ which was reverted (§6). Read them as notes on that build.
 `Feed a`, so an input is pinned as a whole or not at
 all. The engine's own pins are finer: it pins source nodes. A list whose
 second element is decided, or whose spine (which elements it has, in what
-order) is decided while its elements are free, has `pinned = Nothing` for the
+order) is decided while its elements are free, has `pinned = anything` for the
 unravel. This cannot cause a wrong edit, because the engine enforces its pins
 after the unravel answers: a request that reaches a pinned source value it
 does not fit is a snag or a failed validation. What it costs is routing. An
@@ -259,12 +262,12 @@ it sent snags, and then the whole input is pinned.
   made inside a deleted element is a conflict when the literal is written. The
   final validation checks every request against the new list.
 
-**The proposal.** `pinned` becomes a description of what is fixed, of type
-`Sensitivity a`. `pinned : Maybe a` stays available for an unravel that does
-not need the detail, as today an unravel may take plain values and ignore pins
-altogether. For a list the description is a `SimpleListConstriction`:
-`Prepend Nothing (Prepend (Just 5) ExactEnd)` says the list has two elements
-and the second is fixed at 5. A tail of `AnyRemainder` says the spine is free.
+**The proposal.** `pinned` describes what is fixed in the input, part by part:
+`Prepend anything (Prepend (exactly 5) AnyRemainder)` says that the second
+element is fixed at 5. An unravel may still take plain values and ignore pins.
+`anything` for a part says that the engine does not know the part to be fixed.
+`Sensitivity (List a)` cannot say that the number of elements is fixed and an
+element is free without a request for each element.
 
 **What it needs.**
 
@@ -274,23 +277,11 @@ and the second is fixed at 5. A tail of `AnyRemainder` says the spine is free.
   converts a request to or from it at a first-order call (§2, "Conversions
   of requests"). The unravels on the way to a pin have to take `Sensitivity`
   requests, or a request type with a declared conversion.
-- The engine's check changes. Today a request `s` sent to an input pinned at
-  `p` must satisfy `fits s p`. With a description `d` in place of `p` the
-  check is "one value can satisfy both `s` and `d`", which is the convergence
-  of two requests. The engine has no function that computes it. Two requests
-  on one source value converge today by running: passes decide one value, pin
-  it and unravel again, and two requests for one list element are both
-  unravelled into it and both checked at the end. unravel-design.md says why
-  there is no general test: `fits` is an arbitrary predicate. The new check
-  therefore needs a way to combine two requests of one type, written per
-  request type. The drawing library's `merge` combines two requests that each
-  name one value or are open, and no others. That
-  machinery would be new.
+- The engine does not compare a request with a partial pin. A request that
+  reaches a fixed part that it does not fit is a snag there, as it is today.
 
 **Open questions.**
 
-- How the simple `Maybe a` view is derived from the description. One answer:
-  `Just` only when the description fixes the whole value.
 - Whether an unravel with one input then needs a `Feed`. The spec's existing
   TODO says so: with a partial pin the request no longer either fits or fails
   as a whole.
@@ -601,9 +592,10 @@ Open:
   `f n = let (a, b) = (3, n) in a * b`, a request that fits `a` also holds the
   argument of the call. (Corpus cases 256, 257 and 323 to 325.)
 - **A snag pins an input for every call.** The engine keeps the pin of a snag
-  by the place where the input is written, and by the name that a pattern gives
-  it, also for an input that reads a parameter. The pin lasts for the rest of the order, so it also stands when a
-  later pass changes the values that caused the snag. A pin for each call finds
+  by the place where the input is written, and by the pattern that names it and
+  the name, also for an input that reads a parameter. The pin lasts for the rest of
+  the order, so it also stands when a later pass changes the values that caused
+  the snag. A pin for each call finds
   the edit of corpus case 355, but it loses more edits than it finds: on 1,200
   random programs with recursive functions it found 1 edit and lost 12, 10 of
   them with `OutOfBudget`.
@@ -779,7 +771,7 @@ The engine makes a request for exactly one value for a pinned input
 | Type of the value | Request |
 | --- | --- |
 | a type with a `Sensitivity` instance, with or without an `Eq` instance | `exactly value` |
-| any other with an `Eq` instance: a tuple of four elements or more, `Map.Map k v`, a data type that holds one | `value`, through `Eq t => Constriction t t` |
+| any other with an `Eq` instance: a tuple of four elements or more, a data type that holds one | `value`, through `Eq t => Constriction t t` |
 | any other: a function, a data type that holds one | none |
 
 In the last row a pinned input keeps the source that it reads
@@ -908,8 +900,30 @@ Limits of what is built:
   one (`knot-bench --quick`, medians of three interleaved runs).
 - A generated instance has no `Eq` or `Show` instance, and no `alreadyFits`
   (§0).
-- `Map`, a tuple of four or more, and every type with a field of one of them
-  have no instance.
+- A tuple of four or more, and every type with a field of one, has no
+  instance.
+- **An unravel that adds or removes an entry of a `Map`.** A request for a value
+  at a key that the map does not have is a snag, and so is one for another
+  number of entries. Adding an entry needs a choice between the places that can
+  hold it, such as the list of `Map.fromList`.
+- **A renamed key that moves past another key.** The unravels pair entries by
+  position. For `Map.fromList [("a", 1), ("b", 2)]`, the request
+  `[("b", 2), ("z", 1)]` changes both pairs, although renaming `"a"` to `"z"`
+  is enough. The engine refuses the edit where the two values are computed
+  from each other. Pairing the entries whose key stays first would fix this.
+- **Unravels for `sum` and `traverse` of a `Map`.** They have none, and a
+  request for their result is refused. `foldr` and `foldrWithKey` have none
+  either, but the engine follows a request through their code.
+- **A `Map` written into source.** The engine has no source text for a new map,
+  so an edit that adds a map to a list or a constructor fails, and `@splice`
+  on a map is a snag. `Map.fromList` of the pairs would be the text.
+- **An error message for a `Map` with values that have no `Sensitivity`**, such
+  as a tuple of four. The engine reports a `RegistrationError` with the name of
+  the missing instance.
+- **`Keyed` for a type of the program.** The compiler reads the instances of
+  library modules only. An instance for a type of the program would give it a
+  request for its list of pairs, and the program would have to keep the laws
+  of the class.
 
 ### A check of a pinned value only where the edit can change it (to investigate, not built)
 
@@ -988,7 +1002,7 @@ the request types of each, and
   request that every value fits for an input that they leave alone. The
   three for a value of any type `b` build it with `anything`, so their
   signatures state `Sensitive b`. The unravel does not register for a type
-  that has no `Sensitivity` instance, such as a function type, and the message
+  that has no `Sensitivity` instance, such as a tuple of four, and the message
   names the `Sensitive` instance. The value fits that request, so the engine visits nothing
   below it.
 - No unravel reads a request with `materialize`.
@@ -1006,7 +1020,6 @@ What stays a `Maybe` in the Prelude:
 
 | Name | Use of `Maybe` | Decision that it waits for |
 | --- | --- | --- |
-| `Feed.pinned`, `elementPin` | the pinned value of an input | granular pins (§0, the P0 candidate) |
 | `instance Constriction (Maybe t) t` | the request type `Maybe t` itself | none: a program sends and takes `Maybe` requests in its own unravels (unravel-design.md §7) |
 
 Limits, which come from one fact: `Sensitivity a` has no constructor while
@@ -1018,9 +1031,9 @@ Limits, which come from one fact: `Sensitivity a` has no constructor while
   of every element type and ask nothing of some elements, so they answer
   with `NoRequest` for those and cannot answer with `Sensitivity (List a)`.
   The engine and the generic `🧶appendList` take the
-  `ListConstriction (MaybeRequest (Sensitivity a))` that they give. An
-  unravel that takes only `Sensitivity (List a)` does not: no instance
-  converts a `ListConstriction` of `MaybeRequest` requests. The engine
+  `ListConstriction (MaybeRequest (Sensitivity a))` that they give. For an
+  unravel that takes only `Sensitivity (List a)`, a `ToSensitivity` instance
+  of the Prelude converts it. The engine
   opens a `JustRequest` before it visits an element
   (`Walker::run_maybe_request`), so the element's own unravel takes the `Sensitivity a` inside.
 - `🧶fromIntegral` has the contexts `FromSensitivity (Maybe b) b` and
@@ -1146,8 +1159,8 @@ Every type with a `Sensitivity` instance has a `Sensitive` instance:
   `ReservedInstance` (case 63).
 - `exactly` or `anything` at a data type whose own declaration rules the
   `Sensitivity` instance out is the error `NoDerivedInstance`, which gives the
-  reason down to the field that no instance can hold. At a function type, a
-  tuple of four elements or more, or `Map.Map` it is `NoInstance` (case 62).
+  reason down to the field that no instance can hold. At a tuple of four
+  elements or more it is `NoInstance` (case 62).
 - A generic signature whose function calls `exactly` or `anything` at `a`
   states `Sensitive a`. The context `ToSensitivity (Maybe a) a` does not give
   it (case 83).
@@ -1931,7 +1944,6 @@ them:
 
 Still to do:
 
-- `Feed.pinned` is a `Maybe a` ("The Prelude's unravels" above).
 - Granular pins (§0, the P0 candidate).
 - Decide what `reverse` and `drop` do, from the limits above.
 - The name is not settled. unravel-design.md has a TODO to rename it; "tension"
@@ -2165,7 +2177,7 @@ needs no reverse rule (see unravel-design.md §4). Still missing:
 | Function | Story | Note |
 | --- | --- | --- |
 | `foldl` and other accumulators | | A request on the accumulator routes to the preceding call, and in the end to the initial value; a request on an element routes to that element. The rule must keep obligations across repeated calls. |
-| `Map` | `05-04-map-value`, `05-05-map-insert`, `05-06-map-delete`, `05-07-map-retarget` | No rules at all. Insert and delete share the list gaps in §6. Nothing chooses between editing a value and editing the key that reads it. |
+| `Map` | `05-05-map-insert`, `05-06-map-delete`, `05-07-map-retarget` | No unravel adds or removes an entry. Insert and delete share the list gaps in §6. Nothing chooses between editing a value and editing the key that reads it. |
 | `enumFromTo` and other ranges | `04-15-generated-list`, `06-06-the-bezier-shapes` | A rule could change the ends, never one element in the middle. |
 | `take` and `drop` changing their count | | Asking for a longer or shorter result could change the count. Today it is a snag. |
 

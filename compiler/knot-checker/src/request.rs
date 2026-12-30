@@ -90,10 +90,11 @@ impl RequestScope {
             && self.imported.values().all(|units| units.requests().is_empty())
     }
 
-    /// The units of `module`, if it is an imported module that declares a
-    /// data type.
+    /// The units of `module`, if it is an imported module or a module of the
+    /// library that declares a data type. Those of the Prelude are
+    /// `crate::prelude::units`.
     pub(crate) fn units(&self, module: &[String]) -> Option<&Arc<Units>> {
-        self.imported.get(module)
+        self.imported.get(module).or_else(|| crate::prelude::library_units(module))
     }
 
     /// The record that the instance of each record type of the module being
@@ -108,7 +109,13 @@ impl RequestScope {
         match r {
             Ref::TopLevel(_) => Some((self.own.as_deref()?, false)),
             Ref::Builtin(_) => Some((&knot_canonical::prelude::prelude().requests, false)),
-            Ref::Imported { module, .. } => Some((self.imported.get(module)?.requests(), true)),
+            Ref::Imported { module, .. } => {
+                let requests = match self.imported.get(module) {
+                    Some(units) => units.requests(),
+                    None => knot_canonical::prelude::library_requests(module)?,
+                };
+                Some((requests, true))
+            }
             Ref::Local(_) | Ref::Unresolved(_) => None,
         }
     }
@@ -404,7 +411,7 @@ impl std::fmt::Debug for Units {
 /// | Declarations | For the type | For each constructor | For each field |
 /// | --- | --- | --- | --- |
 /// | the data instance and the `Constriction` instance | 13 | 13 | 42 |
-/// | the `Sensitive` instance | 6 | 2 | 5 |
+/// | the `Sensitive` instance | 12 | 2, and 2 more for one without fields | 10 |
 ///
 /// Where the type has a `Default` instance, `materialize` matches on
 /// `default`, which adds:
@@ -413,6 +420,9 @@ impl std::fmt::Debug for Units {
 /// | --- | --- | --- | --- |
 /// | one | 7 | 3 | 3 |
 /// | more than one | 7 | 7 | 15 |
+///
+/// A type with `RequestType::keyed` has one constructor with one field, and
+/// its methods add at most 20 nodes to the counts above.
 fn unit_nodes(ty: &RequestType) -> u64 {
     let constructors = ty.variants.len() as u64;
     let fields = ty.variants.iter().map(|(_, fields)| fields.len() as u64).sum::<u64>();
@@ -421,8 +431,10 @@ fn unit_nodes(ty: &RequestType) -> u64 {
         (true, 1) => 7 + 3 + 3 * fields,
         (true, _) => 7 + 7 * constructors + 15 * fields,
     };
-    let sensitive = 6 + 2 * constructors + 5 * fields;
-    13 + 13 * constructors + 42 * fields + default + sensitive
+    let fieldless = ty.variants.iter().filter(|(_, fields)| fields.is_empty()).count() as u64;
+    let sensitive = 12 + 2 * constructors + 2 * fieldless + 10 * fields;
+    let keyed = if ty.keyed { 20 } else { 0 };
+    13 + 13 * constructors + 42 * fields + default + sensitive + keyed
 }
 
 impl Units {

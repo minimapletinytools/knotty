@@ -232,6 +232,11 @@ data instance Sensitivity () = Unit (Maybe ())
 data instance Sensitivity (List a) = List (ListConstriction (Sensitivity a))
 data instance Sensitivity (a, b) = Tuple2 (Sensitivity a) (Sensitivity b) | Any
 data instance Sensitivity (a, b, c) = Tuple3 (Sensitivity a) (Sensitivity b) (Sensitivity c) | Any
+-- No request changes a function or an `IO` action, and nothing compares two of
+-- them. Their one request, `Sensitivity.Function.Opaque` or
+-- `Sensitivity.IO.Opaque`, fits every value of the type.
+data instance Sensitivity (a -> b) = Opaque
+data instance Sensitivity (IO a) = Opaque
 
 -- A class of the types that have a `Sensitivity` instance. Its two methods
 -- build requests: `anything` is the request that every value fits, and
@@ -244,33 +249,50 @@ data instance Sensitivity (a, b, c) = Tuple3 (Sensitivity a) (Sensitivity b) (Se
 -- instance: `anything` is the constructor `Any`, and `exactly` returns the
 -- request for the constructor of the value, which holds `exactly` of each
 -- field. A program declares no instance of this class.
+--
+-- `isExact request` returns `True` if the request leaves no part of the value
+-- open, as `exactly value` does. No request changes a function or an `IO`
+-- action, so `Opaque` leaves nothing open.
 class Sensitive a where
   anything :: Sensitivity a
   exactly :: a -> Sensitivity a
+  isExact :: Sensitivity a -> Bool
 
 instance Sensitive Int where
   anything = Sensitivity.Int Nothing
   exactly value = Sensitivity.Int (Just value)
+  isExact (Sensitivity.Int wanted) = maybe False (\_ -> True) wanted
 
 instance Sensitive Integer where
   anything = Sensitivity.Integer Nothing
   exactly value = Sensitivity.Integer (Just value)
+  isExact (Sensitivity.Integer wanted) = maybe False (\_ -> True) wanted
 
 instance Sensitive Float where
   anything = Sensitivity.Float Nothing
   exactly value = Sensitivity.Float (Just value)
+  isExact (Sensitivity.Float wanted) = maybe False (\_ -> True) wanted
 
 instance Sensitive String where
   anything = Sensitivity.String Nothing
   exactly value = Sensitivity.String (Just value)
+  isExact (Sensitivity.String wanted) = maybe False (\_ -> True) wanted
 
 instance Sensitive () where
   anything = Sensitivity.Unit Nothing
   exactly value = Sensitivity.Unit (Just value)
+  isExact (Sensitivity.Unit wanted) = maybe False (\_ -> True) wanted
 
 instance Sensitive a => Sensitive (List a) where
   anything = Sensitivity.List AnyRemainder
   exactly values = Sensitivity.List (sensitivityOfEach values)
+  isExact (Sensitivity.List request) = isExactList request
+
+isExactList :: Sensitive a => ListConstriction (Sensitivity a) -> Bool
+isExactList request = case request of
+  AnyRemainder -> False
+  ExactEnd -> True
+  Prepend element more -> isExact element && isExactList more
 
 -- The request for exactly the list `values`: the request `exactly` of each
 -- element, and no element after them.
@@ -282,10 +304,41 @@ sensitivityOfEach values = case values of
 instance (Sensitive a, Sensitive b) => Sensitive (a, b) where
   anything = Sensitivity.Tuple2.Any
   exactly (x, y) = Sensitivity.Tuple2.Tuple2 (exactly x) (exactly y)
+  isExact request = case request of
+    Sensitivity.Tuple2.Tuple2 x y -> isExact x && isExact y
+    Sensitivity.Tuple2.Any -> False
 
 instance (Sensitive a, Sensitive b, Sensitive c) => Sensitive (a, b, c) where
   anything = Sensitivity.Tuple3.Any
   exactly (x, y, z) = Sensitivity.Tuple3.Tuple3 (exactly x) (exactly y) (exactly z)
+  isExact request = case request of
+    Sensitivity.Tuple3.Tuple3 x y z -> isExact x && isExact y && isExact z
+    Sensitivity.Tuple3.Any -> False
+
+-- `exactly f` is `Opaque`, which also fits every other function: `exactly` of
+-- a value with a function or an `IO` action inside compares the other parts.
+instance Sensitive (a -> b) where
+  anything = Sensitivity.Function.Opaque
+  exactly _ = Sensitivity.Function.Opaque
+  isExact _ = True
+
+instance Sensitive (IO a) where
+  anything = Sensitivity.IO.Opaque
+  exactly _ = Sensitivity.IO.Opaque
+  isExact _ = True
+
+-- A class of the collections of the library whose `Sensitivity` request is a
+-- request for the list of their entries: `Sensitivity.Map.Map.Entries` holds
+-- the request for the pairs of a map in ascending order of their keys. The
+-- compiler reads the instances of the library modules alone. The laws:
+-- `fromEntries (entriesOf m) == m`, and equal collections have equal lists.
+-- `fromEntries` trusts its caller that `entriesOf` can return the list: for a
+-- map, that the keys ascend and that no two are equal. `materialize` of a
+-- request that leaves the keys of several new entries open breaks this,
+-- because every open key becomes the `default`.
+class Keyed m where
+  entriesOf :: m k v -> List (k, v)
+  fromEntries :: List (k, v) -> m k v
 
 -- `materialize` of a `Sensitivity` request keeps each part of the current
 -- value that the request leaves open, and fills an open part that has no
@@ -300,6 +353,7 @@ instance (Sensitive a, Sensitive b, Sensitive c) => Sensitive (a, b, c) where
 -- | `Any` of a tuple | `Nothing` | the tuple of `materialize anything Nothing` for each element |
 -- | a request for each element of a tuple | `Just` of a tuple | the tuple of `materialize` of each request with `Just` of the element |
 -- | a request for each element of a tuple | `Nothing` | the tuple of `materialize` of each request with `Nothing` |
+-- | `Opaque` | any | `current`: a function has no default |
 -- | a list request | any | `materialize` of the `ListConstriction` that the request holds |
 --
 -- The request `Any` of a tuple holds no request for an element. The
@@ -350,6 +404,14 @@ instance Constriction (Sensitivity ()) () where
     Sensitivity.Unit inner -> fits inner actual
   materialize request current = case request of
     Sensitivity.Unit inner -> materializeScalar inner current
+
+instance Constriction (Sensitivity (a -> b)) (a -> b) where
+  fits _ _ = True
+  materialize _ current = current
+
+instance Constriction (Sensitivity (IO a)) (IO a) where
+  fits _ _ = True
+  materialize _ current = current
 
 instance Constriction (Sensitivity a) a => Constriction (Sensitivity (List a)) (List a) where
   fits request actual = case request of
@@ -1522,9 +1584,12 @@ instance Integral a => RealFrac (Ratio a) where
 
 -- Default unravelers ---------------------------------------------------------
 
--- One input of an unravel rule with several inputs: its current value, and
--- the value it is pinned at when it can no longer change.
-data Feed a = Feed { value :: a, pinned :: Maybe a }
+-- One input of an unravel with several inputs. `value` is the current value,
+-- and `pinned` is the request that says which parts of it can no longer
+-- change: `exactly value` if no part can change. An unravel sends its request
+-- to an input or a part that can change. `pinned` can leave a part open that
+-- cannot change. The engine checks every pin whatever the unravel returns.
+data Feed a = Feed { value :: a, pinned :: Sensitivity a }
 
 -- A callback handed to a higher-order unravel rule: the callback itself and
 -- its unravel rule. A rule with one input takes the plain value.
@@ -1550,16 +1615,6 @@ data MaterializationDraft a s = MaterializationDraft
   { value :: a
   , finish :: s -> Maybe a
   }
-
-effectiveFeed :: Feed a -> a
-effectiveFeed input = case input.pinned of
-  Nothing -> input.value
-  Just fixed -> fixed
-
-pinAllows :: Constriction s a => Feed a -> s -> Bool
-pinAllows input request = case input.pinned of
-  Nothing -> True
-  Just fixed -> fits request fixed
 
 -- What an unravel rule answers.
 --   Unravel s  asks `s` of the rule's inputs.
@@ -1669,8 +1724,7 @@ unravelUnary forward inverse input request = do
 -- returns the left input for which `forward` returns `target` while the
 -- right input is `other`, or `Nothing`; `old` is the left input as it is.
 -- `solveRight` does the same for the right input. `valid` returns `True` for
--- a value that an input and the output may take. An input is its pinned
--- value where it has one.
+-- a value that an input and the output may take.
 --
 -- | Request | Answer |
 -- | --- | --- |
@@ -1681,30 +1735,25 @@ unravelUnary forward inverse input request = do
 -- | any other | `Snag` |
 --
 -- A row that answers with two values ends in `Snag` where `valid` returns
--- `False` for `target` or for one of the values, where `forward` does not
--- return `target` for them, or where an input is pinned at another value.
+-- `False` for `target` or for one of the values, or where `forward` does not
+-- return `target` for them.
 unravelBinary :: (Eq a, FromSensitivity (Maybe a) a, Sensitive a) => (a -> a -> a) -> (a -> a -> a -> Maybe a) -> (a -> a -> a -> Maybe a) -> (a -> Bool) -> (Feed a, Feed a) -> Sensitivity a -> Unravelled (Sensitivity a, Sensitivity a)
 unravelBinary forward solveLeft solveRight valid (left, right) request = do
   wanted <- orSnag (sensitivityWanted request)
   case wanted of
     Nothing -> Unravel (anything, anything)
     Just target ->
-      let a = effectiveFeed left
-          b = effectiveFeed right
+      let a = left.value
+          b = right.value
           finish x y =
             if valid x && valid y && forward x y == target
-               && pinAllows left x && pinAllows right y
             then Unravel (exactly x, exactly y) else Snag
-          viaLeft = case left.pinned of
-            Just _ -> Snag
-            Nothing -> do
-              candidate <- orSnag (solveLeft a target b)
-              finish candidate b
-          viaRight = case right.pinned of
-            Just _ -> Snag
-            Nothing -> do
-              candidate <- orSnag (solveRight b target a)
-              finish a candidate
+          viaLeft = if isExact left.pinned then Snag else do
+            candidate <- orSnag (solveLeft a target b)
+            finish candidate b
+          viaRight = if isExact right.pinned then Snag else do
+            candidate <- orSnag (solveRight b target a)
+            finish a candidate
       in if not (valid target) then Snag
          else if valid a && valid b && forward a b == target then finish a b
          else case viaLeft of
@@ -1831,23 +1880,20 @@ matchesListShape values request = case request of
     [] -> False
     _ : rest -> matchesListShape rest more
 
-🧶appendList :: Constriction s a => (Feed (List a), Feed (List a)) -> ListConstriction s -> Unravelled (ListConstriction s, ListConstriction s)
+🧶appendList :: Constriction s a => (List a, List a) -> ListConstriction s -> Unravelled (ListConstriction s, ListConstriction s)
 🧶appendList (left, right) request = do
-  (l, r) <- orSnag (splitListRequest (effectiveFeed left) request)
-  if matchesListShape (effectiveFeed right) r
-     && pinAllows left l && pinAllows right r
-  then Unravel (l, r) else Snag
+  (l, r) <- orSnag (splitListRequest left request)
+  if matchesListShape right r then Unravel (l, r) else Snag
 
 -- The request for a list with a first element is the request for the head
 -- and the request for the tail. `AnyRemainder` holds no request for the
 -- head, and the unravel returns the request that every value fits for it.
-🧶cons :: (Constriction (Sensitivity a) a, Sensitive a) => (Feed a, Feed (List a)) -> ListConstriction (Sensitivity a) -> Unravelled (Sensitivity a, ListConstriction (Sensitivity a))
-🧶cons (head, tail) request = case request of
+🧶cons :: (Constriction (Sensitivity a) a, Sensitive a) => (a, List a) -> ListConstriction (Sensitivity a) -> Unravelled (Sensitivity a, ListConstriction (Sensitivity a))
+🧶cons (_, tail) request = case request of
   AnyRemainder -> Unravel (anything, AnyRemainder)
   ExactEnd -> Snag
   Prepend h t ->
-    if pinAllows head h && pinAllows tail t && matchesListShape (effectiveFeed tail) t
-    then Unravel (h, t) else Snag
+    if matchesListShape tail t then Unravel (h, t) else Snag
 
 solveStringLeft :: String -> String -> String -> Maybe String
 solveStringLeft _ target suffix =
@@ -1909,8 +1955,7 @@ solveStringRight _ target prefix =
   Sensitivity.Prelude.Bool.False -> Sensitivity.Prelude.Bool.True
   Sensitivity.Prelude.Bool.Any -> Sensitivity.Prelude.Bool.Any)
 
--- The unravel of `:`. It takes a feed for the head and one for the tail, and
--- returns a request for each.
+-- The unravel of `:`. It returns a request for the head and one for the tail.
 --
 -- | Request | Result |
 -- | --- | --- |
@@ -1920,7 +1965,7 @@ solveStringRight _ target prefix =
 --
 -- The engine never calls the unravel with `AnyRemainder`: it leaves a value
 -- that fits its request unchanged, and every list fits `AnyRemainder`.
-unravelListCons :: Constriction s a => (Feed a, Feed (List a)) -> ListConstriction s -> Unravelled (s, ListConstriction s)
+unravelListCons :: Constriction s a => (a, List a) -> ListConstriction s -> Unravelled (s, ListConstriction s)
 unravelListCons _ request = case request of
   Prepend head tail -> Unravel (head, tail)
   ExactEnd -> Snag
@@ -1943,11 +1988,11 @@ unravelListCons _ request = case request of
 
 -- A fresh seed and its materializer share one original throughout an attempt.
 -- Authors choose both the factory and unravel policy; no implicit factory search.
-materializationDraft :: Constriction s a => (Unit -> a) -> (Feed a -> s -> Maybe a) -> MaterializationDraft a s
+materializationDraft :: Constriction s a => (Unit -> a) -> (a -> s -> Maybe a) -> MaterializationDraft a s
 materializationDraft factory unravel =
   let original = factory ()
       finish request = do
-        candidate <- unravel Feed { value = original, pinned = Nothing } request
+        candidate <- unravel original request
         if fits request candidate then Just candidate else Nothing
   in MaterializationDraft { value = original, finish = finish }
 
@@ -1982,7 +2027,7 @@ justRequests request = case request of
   pure (slotsRequest (reverse slots))
 
 -- The count stays as it is; the request lands on the elements that were kept.
-🧶take :: Constriction s a => (Feed Int, Feed (List a)) -> ListConstriction s -> Unravelled (Sensitivity Int, ListConstriction s)
+🧶take :: Constriction s a => (Int, List a) -> ListConstriction s -> Unravelled (Sensitivity Int, ListConstriction s)
 🧶take (count, input) request =
   let walk kept wanted = case wanted of
         AnyRemainder -> Unravel AnyRemainder
@@ -1993,15 +2038,14 @@ justRequests request = case request of
             rest <- walk (kept - 1) more
             pure (Prepend s rest)
   in do
-    wanted <- walk (length (take (effectiveFeed count) (effectiveFeed input))) request
-    if pinAllows input wanted then Unravel (Sensitivity.Int Nothing, wanted) else Snag
+    wanted <- walk (length (take count input)) request
+    pure (Sensitivity.Int Nothing, wanted)
 
 -- The count stays as it is; the request lands after the elements that were dropped.
-🧶drop :: Constriction s a => (Feed Int, Feed (List a)) -> ListConstriction s -> Unravelled (Sensitivity Int, ListConstriction (MaybeRequest s))
+🧶drop :: Constriction s a => (Int, List a) -> ListConstriction s -> Unravelled (Sensitivity Int, ListConstriction (MaybeRequest s))
 🧶drop (count, input) request =
-  let skipped = take (effectiveFeed count) (effectiveFeed input)
-      wanted = foldr (\_ rest -> Prepend NoRequest rest) (justRequests request) skipped
-  in if pinAllows input wanted then Unravel (Sensitivity.Int Nothing, wanted) else Snag
+  let wanted = foldr (\_ rest -> Prepend NoRequest rest) (justRequests request) (take count input)
+  in Unravel (Sensitivity.Int Nothing, wanted)
 
 -- Each output element came from one input element that passed the test. The
 -- rule takes the test as a plain function: a filter never reverses it.
@@ -2056,6 +2100,23 @@ instance FromSensitivity (ListConstriction (Sensitivity a)) (List a) where
 
 instance ToSensitivity (ListConstriction (Sensitivity a)) (List a) where
   toSensitivity request = Just (Sensitivity.List request)
+
+-- An unravel that rearranges a list, such as `🧶reverse`, leaves some elements
+-- without a request.
+instance Sensitive a => ToSensitivity (ListConstriction (MaybeRequest (Sensitivity a))) (List a) where
+  toSensitivity request = Just (Sensitivity.List (mapRequests requestOrAnything request))
+
+requestOrAnything :: Sensitive a => MaybeRequest (Sensitivity a) -> Sensitivity a
+requestOrAnything slot = case slot of
+  NoRequest -> anything
+  JustRequest request -> request
+
+-- The same request, with `f` applied to the request for each element.
+mapRequests :: (s -> t) -> ListConstriction s -> ListConstriction t
+mapRequests f request = case request of
+  AnyRemainder -> AnyRemainder
+  ExactEnd -> ExactEnd
+  Prepend s more -> Prepend (f s) (mapRequests f more)
 
 -- `Sensitivity (a, b)` holds one request for each element of the pair, and
 -- `Sensitivity (a, b, c)` one for each element of the triple. A program also
@@ -2242,32 +2303,33 @@ sensitivityOf wanted = case wanted of
   Nothing -> anything
   Just value -> exactly value
 
--- Pin an element of a pinned list at its value, so the callback's unravel
--- sends the request to the element of the other list.
-elementPin :: Feed (List a) -> a -> Maybe a
-elementPin list element = case list.pinned of
-  Nothing -> Nothing
-  Just _ -> Just element
+-- The pin of the first element of a list, and the pin of the rest, from the
+-- pin of the list.
+splitPin :: Sensitive a => ListConstriction (Sensitivity a) -> (Sensitivity a, ListConstriction (Sensitivity a))
+splitPin pin = case pin of
+  Prepend element more -> (element, more)
+  _ -> (anything, AnyRemainder)
 
 -- Each output element goes back through the callback to its pair of inputs.
 -- Which side changes is the callback's rule to decide.
-🧶zipWith :: (Constriction sA a, Constriction sB b) => Unraveller2 a b c sA sB sOut -> (Feed (List a), Feed (List b)) -> ListConstriction sOut -> Unravelled (ListConstriction sA, ListConstriction sB)
+🧶zipWith :: (Constriction sA a, Constriction sB b, Sensitive a, Sensitive b) => Unraveller2 a b c sA sB sOut -> (Feed (List a), Feed (List b)) -> ListConstriction sOut -> Unravelled (ListConstriction sA, ListConstriction sB)
 🧶zipWith combine (left, right) request =
-  let walk xs ys wanted = case wanted of
+  let walk xs ys leftPin rightPin wanted = case wanted of
         AnyRemainder -> Unravel (AnyRemainder, AnyRemainder)
         ExactEnd -> case (xs, ys) of
           (_ : _, _ : _) -> Snag
           _ -> Unravel (AnyRemainder, AnyRemainder)
         Prepend r more -> case (xs, ys) of
           (x : xs', y : ys') -> do
-            (a, b) <- snagOnSplice (combine.unravel (Feed { value = x, pinned = elementPin left x }, Feed { value = y, pinned = elementPin right y }) r)
-            (lefts, rights) <- walk xs' ys' more
+            let (xPin, leftPin') = splitPin leftPin
+                (yPin, rightPin') = splitPin rightPin
+            (a, b) <- snagOnSplice (combine.unravel (Feed { value = x, pinned = xPin }, Feed { value = y, pinned = yPin }) r)
+            (lefts, rights) <- walk xs' ys' leftPin' rightPin' more
             pure (Prepend a lefts, Prepend b rights)
           _ -> Snag
-  in do
-    (wantedLeft, wantedRight) <- walk (effectiveFeed left) (effectiveFeed right) request
-    if pinAllows left wantedLeft && pinAllows right wantedRight
-    then Unravel (wantedLeft, wantedRight) else Snag
+      Sensitivity.List leftPins = left.pinned
+      Sensitivity.List rightPins = right.pinned
+  in walk left.value right.value leftPins rightPins request
 
 -- Opt-in positional growth; ordinary map stays shape preserving. Forward,
 -- growMap is map. When unravelled, a request longer than the input adds elements.

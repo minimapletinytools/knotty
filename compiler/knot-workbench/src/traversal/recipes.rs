@@ -90,7 +90,7 @@ impl Recipe {
         for (i, step) in self.steps().into_iter().enumerate() {
             let projection = projections::Projection {
                 input: step.input.clone(),
-                name: None,
+                names: vec![],
                 kind: ProjectionKind::Constructor {
                     name: step.constructor.clone(),
                     arity: step.before.len() + 1 + step.after.len(),

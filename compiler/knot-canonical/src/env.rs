@@ -95,16 +95,18 @@ pub trait ModuleRegistry {
     fn requests(&self, _module: &[String]) -> Option<std::sync::Arc<derived::Requests>> {
         None
     }
-    /// Why the data type `ty` of `module` has no instance of the derived data
-    /// family, or `None` if it has one or nothing is known.
-    fn underived(&self, module: &[String], ty: &str) -> Option<String> {
-        self.requests(module)?.reason(ty).map(str::to_string)
-    }
-    /// Whether the data type `ty` of `module` has an instance of the derived
-    /// data family.
-    fn derived(&self, module: &[String], ty: &str) -> bool {
-        self.requests(module).is_some_and(|r| r.get(ty).is_some())
-    }
+}
+
+/// The data types of `module` that have an instance of the derived data
+/// family: those that `registry` gives, or those of a module of the library.
+/// A registry need not know the library, which is the same for every program.
+pub(crate) fn requests_of(
+    registry: Option<&dyn ModuleRegistry>,
+    module: &[String],
+) -> Option<std::sync::Arc<derived::Requests>> {
+    registry
+        .and_then(|r| r.requests(module))
+        .or_else(|| prelude::library_requests(module).cloned())
 }
 
 /// What one import list says about one name.
@@ -664,11 +666,12 @@ impl<'a> Env<'a> {
             return Err(UnresolvedKind::LeftOut { module });
         }
         // The module exports the request for a constructor where it exports
-        // the constructor, and the one that accepts every value where it
-        // exports the type.
+        // the constructor. It exports the one that accepts every value, and the
+        // one for the list of the entries, where it exports the type.
+        let requests = requests_of(self.registry, &module);
         let exported = ctor == derived::WILDCARD
+            || requests.as_ref().and_then(|r| r.get(ty)).is_some_and(|ty| ty.keyed)
             || known.constructors.get(ty).is_some_and(|ctors| ctors.iter().any(|c| c == ctor));
-        let requests = self.registry.and_then(|r| r.requests(&module));
         match requests.as_deref().filter(|_| exported).and_then(constructor) {
             Some(info) => Ok((imported, Some(info))),
             None => match requests.and_then(|r| r.reason(ty).map(str::to_string)) {
@@ -765,10 +768,15 @@ impl<'a> Env<'a> {
     }
 }
 
+/// What `module` exports, or `None` if nothing says so.
 fn exports_of(registry: Option<&dyn ModuleRegistry>, module: &[String]) -> Option<ModuleInterface> {
-    prelude::library_exports(module)
-        .cloned()
-        .or_else(|| registry?.exports(module))
+    let library = || prelude::library_exports(module).cloned();
+    if module == ["Prelude"] {
+        return library();
+    }
+    // The registry comes first: the one of the engine's own queries shows every
+    // declaration of a library module.
+    registry.and_then(|r| r.exports(module)).or_else(library)
 }
 
 /// Why a name didn't resolve -- callers (see `resolve/*.rs`) turn this into the

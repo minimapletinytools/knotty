@@ -86,7 +86,7 @@ These are two different things, and the names keep them apart.
   parameter names (`request`), constructors (`JustRequest`, `NoRequest`) and
   helpers (`splitListRequest`).
 - A **pin** is the same kind of value in a different role: a limit that stays
-  on an input and says what it may become (`pinned`, `pinAllows`).
+  on an input and says what it may become (`pinned`).
 
 So a `Maybe Float` can be a request in one place and a pin in another. That is
 why no request type except `MaybeRequest` is named after the role.

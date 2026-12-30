@@ -48,13 +48,13 @@ impl Walker<'_> {
         // Called only at writable, unpinned sites. Captures are rejected
         // before policy execution; final obligations independently retain pins.
         self.probes.declarations = format!(
-            "{helpers}current :: {}\ncurrent =\n{}state :: {}\nstate = {}\nrequest :: {}\nrequest = {}\n",
-            value_type.source(), indent(&source), Ty::feed(&value_type).source(), records::feed("current", "Nothing"), request_type.source(), self.probes.reference(request)?
+            "{helpers}current :: {}\ncurrent =\n{}request :: {}\nrequest = {}\n",
+            value_type.source(), indent(&source), request_type.source(), self.probes.reference(request)?
         );
         let (proposal, _) = self.probes.evaluate_lazy_call(
             &selector,
             &[
-                ("state", Ty::feed(&value_type)),
+                ("current", value_type.clone()),
                 ("request", request_type.clone()),
             ],
             &output,
@@ -71,7 +71,7 @@ impl Walker<'_> {
 impl Walker<'_> {
     /// The source of the policy that chooses the value of the type `value`
     /// to write for a request of the type `request` over the current value,
-    /// which the first argument of the policy feeds.
+    /// the first argument of the policy.
     ///
     /// The policy is `CANDIDATE_POLICY`, or the function that
     /// `growth_policy` returns where it returns one: the value has a list
@@ -82,7 +82,7 @@ impl Walker<'_> {
         request: &Ty,
     ) -> Result<String, EditError> {
         Ok(match self.growth_policy(value, request)? {
-            Some(list) => format!("(\\input request -> {list} request (case input of\n  Prelude.Feed current _ -> current))"),
+            Some(list) => format!("(\\current request -> {list} request current)"),
             None => CANDIDATE_POLICY.into(),
         })
     }
@@ -109,7 +109,7 @@ impl Walker<'_> {
 /// `Unravelled`.
 pub(super) fn policy_type(value: &Ty, request: &Ty, output: Ty) -> Ty {
     Ty::Function(
-        Box::new(Ty::feed(value)),
+        Box::new(value.clone()),
         Box::new(Ty::Function(
             Box::new(request.clone()),
             Box::new(Ty::Named("Maybe".into(), vec![output])),
@@ -160,10 +160,10 @@ pub(super) fn rule_type(values: impl IntoIterator<Item = Ty>, request: &Ty, outp
 }
 
 /// The source of the policy that chooses the value to write over the current
-/// one, which its first argument feeds: `materialize` of the request's
+/// one, its first argument: `materialize` of the request's
 /// `Constriction` instance with `Just` of the current value. Every caller
 /// writes over an expression of the program, so every caller has a current
 /// value to pass. `Walker::candidate_policy` returns another policy for a
 /// list that can grow by the `default` of its element type.
 const CANDIDATE_POLICY: &str =
-    "(\\input request -> Prelude.materialize request (Prelude.Just (case input of\n  Prelude.Feed current _ -> current)))";
+    "(\\current request -> Prelude.materialize request (Prelude.Just current))";

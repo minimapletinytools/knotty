@@ -2,12 +2,6 @@
 use super::*;
 
 impl Compiler<'_, '_> {
-    pub(super) fn state(&self, forward: &str) -> String {
-        records::feed(
-            &format!("{forward} {}", self.current_value()),
-            &self.input_pin(forward),
-        )
-    }
     pub(super) fn constructed(
         &mut self,
         site: &Site,
@@ -87,7 +81,7 @@ impl Compiler<'_, '_> {
         if let Some(inner) = maybe_requests::payload(request) {
             let child = self.emit(site, inner)?;
             let name = format!("{}Demand", child.unravel);
-            self.declarations.push_str(&format!("{name} :: {} -> {} -> {} -> {}\n{name} input current request = case request of\n  NoRequest -> {}\n  JustRequest constraint -> {} input current constraint\n", Ty::feed(&self.input).source(), self.carried().source(), request.source(), optional(self.returned()).source(), self.keep("True"), child.unravel));
+            self.declarations.push_str(&format!("{name} :: {} -> {} -> {} -> {}\n{name} input current request = case request of\n  NoRequest -> {}\n  JustRequest constraint -> {} input current constraint\n", self.input.source(), self.carried().source(), request.source(), optional(self.returned()).source(), self.keep("True"), child.unravel));
             return Ok(Node {
                 unravel: name,
                 ..child

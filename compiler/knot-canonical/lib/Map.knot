@@ -12,21 +12,25 @@ data Map k v = Tip | Bin Int k v (Map k v) (Map k v)
 empty :: Map k v
 empty = Tip
 
+@unravel(🧶singleton)
 singleton :: k -> v -> Map k v
 singleton k v = Bin 1 k v Tip Tip
 
+@unravel(🧶unchangeable)
 size :: Map k v -> Int
 size m =
   case m of
     Tip -> 0
     Bin n _ _ _ _ -> n
 
+@unravel(🧶unchangeable)
 null :: Map k v -> Bool
 null m =
   case m of
     Tip -> True
     _ -> False
 
+@unravel(🧶lookup)
 lookup :: Ord k => k -> Map k v -> Maybe v
 lookup k m =
   case m of
@@ -37,9 +41,11 @@ lookup k m =
         GT -> lookup k r
         EQ -> Just x
 
+@unravel(🧶member)
 member :: Ord k => k -> Map k v -> Bool
 member k m = maybe False (const True) (lookup k m)
 
+@unravel(🧶insert)
 insert :: Ord k => k -> v -> Map k v -> Map k v
 insert kx x m =
   case m of
@@ -51,18 +57,21 @@ insert kx x m =
         EQ -> Bin n kx x l r
 
 -- `insertWith f k new m` combines with an existing value as `f new old`.
+@unravel(🧶insertWith)
 insertWith :: Ord k => (v -> v -> v) -> k -> v -> Map k v -> Map k v
 insertWith f k new m =
   case lookup k m of
     Nothing -> insert k new m
     Just old -> insert k (f new old) m
 
+@unravel(🧶adjust)
 adjust :: Ord k => (v -> v) -> k -> Map k v -> Map k v
 adjust f k m =
   case lookup k m of
     Nothing -> m
     Just v -> insert k (f v) m
 
+@unravel(🧶delete)
 delete :: Ord k => k -> Map k v -> Map k v
 delete k m =
   case m of
@@ -74,6 +83,7 @@ delete k m =
         EQ -> glue l r
 
 -- Left-biased: a key in both keeps the first map's value.
+@unravel(🧶union)
 union :: Ord k => Map k v -> Map k v -> Map k v
 union a b = foldrWithKey insert b a
 
@@ -83,17 +93,32 @@ foldrWithKey f z m =
     Tip -> z
     Bin _ k v l r -> foldrWithKey f (f k v (foldrWithKey f z r)) l
 
+@unravel(🧶toList)
 toList :: Map k v -> List (k, v)
 toList m = foldrWithKey (\k v acc -> (k, v) : acc) [] m
 
+@unravel(🧶keys)
 keys :: Map k v -> List k
 keys m = foldrWithKey (\k _ acc -> k : acc) [] m
 
+@unravel(🧶elems)
 elems :: Map k v -> List v
 elems m = foldrWithKey (\_ v acc -> v : acc) [] m
 
+@unravel(🧶fromList)
 fromList :: Ord k => List (k, v) -> Map k v
 fromList pairs = foldl (\m (k, v) -> insert k v m) empty pairs
+
+-- A map of `pairs`, whose keys are in ascending order with no key twice.
+fromAscending :: List (k, v) -> Map k v
+fromAscending pairs =
+  let build n rest = if n == 0 then (Tip, rest) else
+        let half = n `div` 2 in
+        case build half rest of
+          (l, (k, v) : after) -> case build (n - half - 1) after of
+            (r, others) -> (Bin n k v l r, others)
+          (l, []) -> (l, [])
+  in fst (build (length pairs) pairs)
 
 
 -- Balancing (delta = 3, ratio = 2) ---------------------------------------------
@@ -194,12 +219,14 @@ instance (Show k, Show v) => Show (Map k v) where
   show m = "fromList " <> show (toList m)
 
 instance Ord k => Semigroup (Map k v) where
+  @unravel(🧶union)
   (<>) = union
 
 instance Ord k => Monoid (Map k v) where
   mempty = Tip
 
 instance Functor (Map k) where
+  @unravel(🧶fmap)
   fmap f m =
     case m of
       Tip -> Tip
@@ -213,3 +240,167 @@ instance Traversable (Map k) where
     case m of
       Tip -> pure Tip
       Bin n k v l r -> pure (\l2 v2 r2 -> Bin n k v2 l2 r2) <*> traverse f l <*> f v <*> traverse f r
+
+instance Keyed Map where
+  entriesOf = toList
+  fromEntries = fromAscending
+
+
+-- Unravels -------------------------------------------------------------------
+
+-- The unravels change values and keys and keep the number of entries: a
+-- request for a map with more or fewer entries is a snag. An unravel finds
+-- the entry that a request is for by the current key of the entry.
+
+-- The requests that `request` holds for the entries of `m`, by the current
+-- key of the entry. `Nothing` if it asks for another number of entries.
+entryRequests :: Map k v -> Sensitivity (Map k v) -> Maybe (Map k (Sensitivity (k, v)))
+entryRequests m request = case request of
+  Sensitivity.Map.Map.Any -> Just Tip
+  Sensitivity.Map.Map.Entries (Sensitivity.List entries) -> do
+    slots <- requestSlots (size m) entries
+    pure (fromAscending (concat (zipWith requested (keys m) slots)))
+
+requested :: k -> MaybeRequest s -> List (k, s)
+requested key slot = case slot of
+  NoRequest -> []
+  JustRequest request -> [(key, request)]
+
+-- The request for `m` that holds, for each entry, the request that `wanted`
+-- has at its key.
+requestEntries :: (Ord k, Sensitive k, Sensitive v) => Map k v -> Map k (Sensitivity (k, v)) -> Sensitivity (Map k v)
+requestEntries m wanted =
+  if null wanted then anything
+  else Sensitivity.Map.Map.Entries (Sensitivity.List (foldr (\key rest -> Prepend (requestAt key wanted) rest) AnyRemainder (keys m)))
+
+-- The request that `wanted` has at `key`, or the one that every entry fits.
+requestAt :: (Ord k, Sensitive k, Sensitive v) => k -> Map k (Sensitivity (k, v)) -> Sensitivity (k, v)
+requestAt key wanted = maybe anything id (lookup key wanted)
+
+-- The requests for the key and the value that a request for an entry holds.
+splitEntry :: (Sensitive k, Sensitive v) => Sensitivity (k, v) -> (Sensitivity k, Sensitivity v)
+splitEntry request = case request of
+  Sensitivity.Tuple2.Tuple2 key value -> (key, value)
+  Sensitivity.Tuple2.Any -> (anything, anything)
+
+-- The request for an entry that another one with the same `key` replaces in
+-- the result, as `insert` does. `result` is the request for the entry of the
+-- result. If it asks for a key that is not equal to `key`, the replaced entry
+-- needs the new key too: with its old key it would be one more entry.
+replacedRequest :: (Ord k, Constriction (Sensitivity k) k, Sensitive k, Sensitive v) => k -> Sensitivity (k, v) -> Sensitivity (k, v)
+replacedRequest key result = case result of
+  Sensitivity.Tuple2.Any -> anything
+  Sensitivity.Tuple2.Tuple2 keyRequest _ -> case materialize keyRequest (Just key) of
+    Just new -> if compare new key == EQ then anything else Sensitivity.Tuple2.Tuple2 keyRequest anything
+    Nothing -> anything
+
+-- The request for `m` that asks `request` of the value at `key`. A snag if
+-- `m` has no entry for `key`.
+requestValue :: (Ord k, Sensitive k, Sensitive v) => k -> Map k v -> Sensitivity v -> Unravelled (Sensitivity (Map k v))
+requestValue key m request =
+  if member key m
+  then Unravel (requestEntries m (singleton key (Sensitivity.Tuple2.Tuple2 anything request)))
+  else Snag
+
+-- For a function whose result depends on which keys a map has and not on its
+-- values.
+🧶unchangeable :: (Sensitive k, Sensitive v) => Map k v -> s -> Unravelled (Sensitivity (Map k v))
+🧶unchangeable _ _ = Snag
+
+🧶member :: (Sensitive k, Sensitive v) => (k, Map k v) -> Sensitivity Bool -> Unravelled (Sensitivity k, Sensitivity (Map k v))
+🧶member _ _ = Snag
+
+🧶singleton :: (Sensitive k, Sensitive v) => (k, v) -> Sensitivity (Map k v) -> Unravelled (Sensitivity k, Sensitivity v)
+🧶singleton (key, value) request = do
+  wanted <- orSnag (entryRequests (singleton key value) request)
+  Unravel (case elems wanted of
+    entry : _ -> splitEntry entry
+    [] -> (anything, anything))
+
+-- The key stays: the request lands on the value that the map has there.
+🧶lookup :: (Ord k, Sensitive k, Sensitive v) => (k, Map k v) -> Sensitivity (Maybe v) -> Unravelled (Sensitivity k, Sensitivity (Map k v))
+🧶lookup (key, m) request = case request of
+  Sensitivity.Prelude.Maybe.Any -> Unravel (anything, anything)
+  Sensitivity.Prelude.Maybe.Nothing -> if member key m then Snag else Unravel (anything, anything)
+  Sensitivity.Prelude.Maybe.Just value -> do
+    wanted <- requestValue key m value
+    pure (anything, wanted)
+
+🧶insert :: (Ord k, Constriction (Sensitivity k) k, Sensitive k, Sensitive v) => (k, v, Map k v) -> Sensitivity (Map k v) -> Unravelled (Sensitivity k, Sensitivity v, Sensitivity (Map k v))
+🧶insert (key, value, m) request = do
+  wanted <- orSnag (entryRequests (insert key value m) request)
+  let (keyRequest, valueRequest) = splitEntry (requestAt key wanted)
+  pure (keyRequest, valueRequest, requestEntries m (insert key (replacedRequest key (requestAt key wanted)) wanted))
+
+🧶delete :: (Ord k, Sensitive k, Sensitive v) => (k, Map k v) -> Sensitivity (Map k v) -> Unravelled (Sensitivity k, Sensitivity (Map k v))
+🧶delete (key, m) request = do
+  wanted <- orSnag (entryRequests (delete key m) request)
+  pure (anything, requestEntries m wanted)
+
+-- An entry of the union comes from the first map that has its key.
+🧶union :: (Ord k, Constriction (Sensitivity k) k, Sensitive k, Sensitive v) => (Map k v, Map k v) -> Sensitivity (Map k v) -> Unravelled (Sensitivity (Map k v), Sensitivity (Map k v))
+🧶union (a, b) request = do
+  wanted <- orSnag (entryRequests (union a b) request)
+  let replaced key rest = case lookup key rest of
+        Nothing -> rest
+        Just entry -> insert key (replacedRequest key entry) rest
+  pure (requestEntries a wanted, requestEntries b (foldr replaced wanted (keys a)))
+
+-- Of several pairs with one key, the last is the entry of the map.
+🧶fromList :: (Ord k, Constriction (Sensitivity k) k, Sensitive k, Sensitive v) => List (k, v) -> Sensitivity (Map k v) -> Unravelled (Sensitivity (List (k, v)))
+🧶fromList pairs request = do
+  wanted <- orSnag (entryRequests (fromList pairs) request)
+  let numbered = zip (map fst pairs) (enumFrom 0)
+      last = fromList numbered
+      slot (key, position) rest =
+        let entry = requestAt key wanted
+        in Prepend (if lookup key last == Just position then entry else replacedRequest key entry) rest
+  pure (if null wanted then anything else Sensitivity.List (foldr slot AnyRemainder numbered))
+
+🧶toList :: (Sensitive k, Sensitive v) => Map k v -> Sensitivity (List (k, v)) -> Unravelled (Sensitivity (Map k v))
+🧶toList _ request = Unravel (Sensitivity.Map.Map.Entries request)
+
+🧶keys :: (Sensitive k, Sensitive v) => Map k v -> Sensitivity (List k) -> Unravelled (Sensitivity (Map k v))
+🧶keys _ (Sensitivity.List request) = Unravel (Sensitivity.Map.Map.Entries (Sensitivity.List (mapRequests (\key -> Sensitivity.Tuple2.Tuple2 key anything) request)))
+
+🧶elems :: (Sensitive k, Sensitive v) => Map k v -> Sensitivity (List v) -> Unravelled (Sensitivity (Map k v))
+🧶elems _ (Sensitivity.List request) = Unravel (Sensitivity.Map.Map.Entries (Sensitivity.List (mapRequests (\value -> Sensitivity.Tuple2.Tuple2 anything value) request)))
+
+🧶fmap :: (Ord k, Sensitive k, Sensitive a) => Unraveller a b (Sensitivity a) (Sensitivity b) -> Map k a -> Sensitivity (Map k b) -> Unravelled (Sensitivity (Map k a))
+🧶fmap unraveler m request = do
+  wanted <- orSnag (entryRequests (fmap unraveler.forward m) request)
+  let ask (key, entry) = case (entry, lookup key m) of
+        (Sensitivity.Tuple2.Tuple2 keyRequest valueRequest, Just value) -> do
+          inner <- snagOnSplice (unraveler.unravel value valueRequest)
+          pure (key, Sensitivity.Tuple2.Tuple2 keyRequest inner)
+        _ -> Unravel (key, anything)
+  asked <- traverse ask (toList wanted)
+  pure (requestEntries m (fromAscending asked))
+
+-- A request for the value at `key` goes through the function to the value that
+-- the map has there.
+🧶adjust :: (Ord k, Constriction (Sensitivity k) k, Sensitive k, Sensitive v) => Unraveller v v (Sensitivity v) (Sensitivity v) -> (k, Map k v) -> Sensitivity (Map k v) -> Unravelled (Sensitivity k, Sensitivity (Map k v))
+🧶adjust unraveler (key, m) request = do
+  wanted <- orSnag (entryRequests (adjust unraveler.forward key m) request)
+  let result = requestAt key wanted
+  case (result, lookup key m) of
+    (Sensitivity.Tuple2.Tuple2 keyRequest valueRequest, Just value) -> do
+      inner <- snagOnSplice (unraveler.unravel value valueRequest)
+      let (oldKey, _) = splitEntry (replacedRequest key result)
+      pure (keyRequest, requestEntries m (insert key (Sensitivity.Tuple2.Tuple2 oldKey inner) wanted))
+    _ -> Unravel (anything, requestEntries m wanted)
+
+🧶insertWith :: (Ord k, Constriction (Sensitivity k) k, Sensitive k, Sensitive v) => Unraveller2 v v v (Sensitivity v) (Sensitivity v) (Sensitivity v) -> (Feed k, Feed v, Feed (Map k v)) -> Sensitivity (Map k v) -> Unravelled (Sensitivity k, Sensitivity v, Sensitivity (Map k v))
+🧶insertWith combine (keyFeed, newFeed, mFeed) request = do
+  let key = keyFeed.value
+      m = mFeed.value
+  wanted <- orSnag (entryRequests (insertWith combine.forward key newFeed.value m) request)
+  let (keyRequest, valueRequest) = splitEntry (requestAt key wanted)
+      others = delete key wanted
+      (_, oldPin) = splitEntry (maybe anything (requestAt key) (entryRequests m mFeed.pinned))
+  case lookup key m of
+    Nothing -> Unravel (keyRequest, valueRequest, requestEntries m others)
+    Just old -> do
+      (newRequest, oldRequest) <- snagOnSplice (combine.unravel (newFeed, Feed { value = old, pinned = oldPin }) valueRequest)
+      let (oldKey, _) = splitEntry (replacedRequest key (requestAt key wanted))
+      pure (keyRequest, newRequest, requestEntries m (insert key (Sensitivity.Tuple2.Tuple2 oldKey oldRequest) others))

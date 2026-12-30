@@ -84,13 +84,14 @@ fn candidate_context_reuses_exact_imports_but_rebuilds_changed_dependencies() {
         &reused.dependency_base.shared_program()
     ));
     assert!(Arc::ptr_eq(&context.imports.interfaces()[0], &reused.imports.interfaces()[0]));
-    assert!(!Arc::ptr_eq(
-        context.imports.interfaces().last().unwrap(),
-        reused.imports.interfaces().last().unwrap()
-    ));
+    // The interfaces of the library come after those of the project.
+    let entry_interface = |context: &ProbeContext| {
+        context.imports.interfaces()[context.type_modules.len() - 1].clone()
+    };
+    assert!(!Arc::ptr_eq(&entry_interface(&context), &entry_interface(&reused)));
     assert_ne!(
-        context.imports.interfaces().last().unwrap().fixities,
-        reused.imports.interfaces().last().unwrap().fixities
+        entry_interface(&context).fixities,
+        entry_interface(&reused).fixities
     );
     assert_eq!(
         evaluate(reused, "(Main.value, Other.hidden)"),

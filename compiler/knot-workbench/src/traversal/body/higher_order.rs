@@ -73,7 +73,7 @@ impl Compiler<'_, '_> {
         let prefix = format!("{forward}Companion");
         let (locals, identities) = local_helpers(&generated, &prefix)?;
         self.declarations.push_str(&identities);
-        let mut bindings = format!("{} = input.value\n{locals}", self.symbol);
+        let mut bindings = format!("{} = input\n{locals}", self.symbol);
         let mut companions = Vec::new();
         for i in 0..call.args.len() {
             if !policies.contains_key(&i) && !forward_only.contains(&i) {

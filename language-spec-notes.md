@@ -275,7 +275,7 @@ with no kind signature.
 
 **The head.** A data instance has one argument for each parameter of the
 family. Each argument is a type variable, or one type constructor applied to
-type variables: `Int`, `Maybe a`, `Tree a`, `(a, b)`, `()`. No type variable
+type variables: `Int`, `Maybe a`, `Tree a`, `(a, b)`, `a -> b`, `()`. No type variable
 occurs twice in a head. An alias in a head expands first (§5.2). GHC also
 accepts nested heads (`F (Maybe Int)`) and repeated variables (`F a a`); Knot
 rejects both.
@@ -360,9 +360,10 @@ own for their names.
   type when a program first needs it: a program cannot tell.
 - *Types with no instance.* The compiler generates no instance for a type
   with no constructors, for a type with a constructor named `Any`, or for a
-  type with a field whose type has no instance: a function type, a type
-  variable applied to types (`f a`), a tuple of four or more, an opaque type
-  such as `IO a` or `Map k v`, or a data type that itself has none. Types that
+  type with a field whose type has no instance: a type variable applied to
+  types (`f a`), a tuple of four or more, an opaque type, or
+  a data type that itself has none. The Prelude declares the instances for
+  `a -> b` and `IO a`, each with the one constructor `Opaque`. Types that
   refer to one another have instances together or not at all. Whether a type
   of another module has an instance does not depend on what that module
   exports: a field may have a type that its module keeps to itself and that an
@@ -634,9 +635,9 @@ specialized/nested/repeated arguments, bare variables, function heads, or contex
 variables absent from the head.
 
 Each argument of a constraint in an instance context is a type variable, or a
-type constructor or data family applied to such arguments. A tuple or `()` is
-an argument only directly under a data family, as in a data instance head
-(`Eq (Request (a, b))`), and `Show (a, b) => ...` is an error:
+type constructor or data family applied to such arguments. A tuple, a function
+type or `()` is an argument only directly under a data family, as in a data
+instance head (`Eq (Request (a, b))`), and `Show (a, b) => ...` is an error:
 `Eq a => ...`, `Show (Maybe a) => Show (Box a b)`,
 `Constriction (Sensitivity a) a => Constriction (Sensitivity (Tree a)) (Tree a)`.
 This is what GHC accepts with `FlexibleContexts`, which GHC2021 includes. Each
@@ -839,6 +840,7 @@ instance (§5.8):
 | `Int`, `Integer`, `Float`, `String`, `()` | the Prelude | `Sensitivity.Float Nothing` | `Sensitivity.Float (Just v)` |
 | `List a` | the Prelude | `Sensitivity.List AnyRemainder` | `Sensitivity.List` of the request `exactly` of each element and `ExactEnd` |
 | `(a, b)`, `(a, b, c)` | the Prelude | `Sensitivity.Tuple2.Any` | `Sensitivity.Tuple2.Tuple2 (exactly x) (exactly y)` |
+| `a -> b`, `IO a` | the Prelude | `Sensitivity.Function.Opaque`, `Sensitivity.IO.Opaque` | the same request, which every value fits |
 | a data type `T` of a module `M` | the compiler | `Sensitivity.M.T.Any` | `Sensitivity.M.T.C (exactly x) (exactly y)` for `C x y` |
 
 A module that declares an instance of `Sensitive` gets the error
@@ -847,8 +849,8 @@ two errors:
 
 | Type | Error |
 | --- | --- |
-| a data type whose own declaration rules the instance out, such as one with a function in a field | `NoDerivedInstance`, with the reason |
-| any other: a function type, a tuple of four elements or more, `Map.Map` | `NoInstance` |
+| a data type whose own declaration rules the instance out, such as one with a tuple of four in a field | `NoDerivedInstance`, with the reason |
+| any other, such as a tuple of four elements or more | `NoInstance` |
 
 The type of
 the request gives `a`, as it does for a constructor of the family. `Sensitive`
@@ -1204,9 +1206,9 @@ Forms may mix. For ordinary metadata, block entries override single-key entries
 regardless of order; among entries of the same form, the later one wins. Values
 are expressions, but cannot themselves contain annotations.
 
-`unravel`, `whip` and `callback_body` are repeatable: every entry is kept, in
-source order (top to bottom, left to right within a block). Other keys keep
-their overwrite behavior.
+`unravel` and `whip` are repeatable: every entry is kept, in source order (top
+to bottom, left to right within a block). Other keys keep their overwrite
+behavior.
 
 ### 15.3 Inline sub-expression annotations
 
@@ -1233,7 +1235,6 @@ Unravel marks. Their meaning is defined by the
 | Key | On | Meaning |
 | --- | --- | --- |
 | `unravel` | A function or instance method | A rule that unravels it. Repeatable |
-| `callback_body` | A higher-order function | Explicit callback positions/contracts, in place of the inferred ones. Repeatable |
 | `belay` | A definition | Its source is read-only |
 | `splice` | A definition | A use of it may be replaced by the printed request |
 | `cleat` | An expression or definition | The only place a lash goes: right after it. Takes an optional name, and then only a request that asks for that name uses it |
@@ -1277,7 +1278,7 @@ with `Constriction sOut out` and `Constriction sIn a`. The author chooses both
 request types; none is selected automatically. A function of several arguments
 takes a tuple of inputs and answers a tuple of requests, in argument order,
 with no arity cap. An input may be taken as `Feed a`
-(`Feed { value :: a, pinned :: Maybe a }`) to see whether it is pinned. Data
+(`Feed { value :: a, pinned :: Sensitivity a }`) to see whether it is pinned. Data
 constructors take rules the same way. See
 [feeds and unravels](unravel-design.md#2-feeds-and-unravels).
 
@@ -1329,8 +1330,7 @@ on the way must still fit. An edit that does not pass is refused. See
 ### 16.3 Higher-order functions
 
 A higher-order function's rule receives its callback's rule. Callback contracts
-are inferred from the forward and unravel signatures; `@callback_body` states
-them explicitly. Captures and supplied arguments stay fixed. See
+are inferred from the forward and unravel signatures. Captures and supplied arguments stay fixed. See
 [higher-order functions](unravel-design.md#4-higher-order-functions).
 
 ### 16.4 Whips

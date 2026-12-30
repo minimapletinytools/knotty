@@ -24,7 +24,7 @@ impl Compiler<'_, '_> {
                 .scopes
                 .push(self.walker.scopes[site.scope].clone());
             self.walker.bind_pattern(
-                &pattern.node,
+                pattern,
                 scrutinee.clone(),
                 scope,
                 &site.module,

@@ -499,8 +499,7 @@ impl Walker<'_> {
             value.source(), leaf.source(), request_type.source(),
         );
         let (proposal, _) = self.probes.evaluate_lazy(&format!(
-            "do\n  chosen <- ({selector}) {} request\n  candidate <- {setter} chosen current\n  pure {whole}",
-            records::feed("selected", "Nothing")
+            "do\n  chosen <- ({selector}) selected request\n  candidate <- {setter} chosen current\n  pure {whole}"
         ), Some(&Ty::Named("Maybe".into(), vec![output.clone()])))?;
         let request = self
             .probes

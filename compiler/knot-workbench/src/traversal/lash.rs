@@ -174,7 +174,7 @@ impl Walker<'_> {
             let input = site
                 .input
                 .clone()
-                .filter(|input| !self.snag_pinned_input(&input.0));
+                .filter(|input| !self.snag_pins.contains(&input.0));
             // The argument was marked inside the innermost call: it is nearer.
             if let Some(input) = input.as_ref().filter(|input| input.1 >= depth) {
                 return self.pin_next(&input.0);
@@ -206,20 +206,18 @@ impl Walker<'_> {
         Err(EditError::RuleFailed)
     }
 
-    /// The rule argument at `site` snagged in an earlier attempt.
+    /// Return true if the input at `site` snagged in an earlier attempt, or if
+    /// a value that it is a part of did.
     pub(super) fn snag_pinned(&self, site: &Site) -> bool {
-        !self.snag_pins.is_empty() && self.snag_pinned_input(&input_key(site))
-    }
-
-    /// `input`, or the whole value that it is a part of, snagged in an earlier
-    /// attempt.
-    pub(super) fn snag_pinned_input(&self, input: &Input) -> bool {
-        self.snag_pins.contains(input)
-            || (input.part.is_some()
-                && self.snag_pins.contains(&Input {
-                    part: None,
-                    ..input.clone()
-                }))
+        let span = site.expr.span;
+        self.snag_pins.iter().any(|pin| {
+            (pin.start, pin.end) == (span.start, span.end)
+                && pin.module == site.module
+                && pin.part.as_ref().is_none_or(|part| {
+                    let mut around = site.projections.iter();
+                    around.any(|projection| projection.names.contains(part))
+                })
+        })
     }
 
     /// Remember the first list literal that is given a new element: the end
@@ -250,7 +248,7 @@ pub(super) fn input_key(site: &Site) -> Input {
         module: site.module.clone(),
         start: site.expr.span.start,
         end: site.expr.span.end,
-        part: site.projections.last().and_then(|part| part.name.clone()),
+        part: site.projections.last().and_then(|part| part.names.last().cloned()),
     }
 }
 

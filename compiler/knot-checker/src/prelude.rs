@@ -32,6 +32,31 @@ pub(crate) fn initial_state() -> &'static (Substitution, SchemeEnv, Arc<Instance
     })
 }
 
+/// The units of the derived data family for the data types of the library
+/// module `module`, for a module of the library other than the Prelude that
+/// declares a data type. The first call for a module checks it.
+pub(crate) fn library_units(
+    module: &[String],
+) -> Option<&'static std::sync::Arc<crate::request::Units>> {
+    type Units = Option<std::sync::Arc<crate::request::Units>>;
+    static UNITS: std::sync::OnceLock<std::collections::HashMap<&'static str, std::sync::OnceLock<Units>>> =
+        std::sync::OnceLock::new();
+    if !knot_canonical::prelude::library_requests(module)?.declares_type() {
+        return None;
+    }
+    let modules = UNITS.get_or_init(|| {
+        let library = knot_canonical::prelude::LIBRARY.iter();
+        library.map(|(name, _)| (*name, std::sync::OnceLock::new())).collect()
+    });
+    let name = module.first()?;
+    let units = modules.get(name.as_str())?.get_or_init(|| {
+        let program = crate::check::check_library_program(name)
+            .unwrap_or_else(|report| panic!("{name}.knot: {:?}", report.errors));
+        program.units
+    });
+    units.as_ref()
+}
+
 /// The units of the derived data family for the data types of the Prelude
 /// (`crate::request::Units`), for a module that demands one: every module
 /// imports the Prelude, and none has its checked program.
@@ -166,6 +191,9 @@ pub(crate) fn canonical_type(ty: &Type) -> knot_canonical::ast::CType {
             args.iter().map(canonical_type).collect(),
         ),
         Type::Tuple(args) => CType::Tuple(args.iter().map(canonical_type).collect()),
+        Type::Fn(from, to) => {
+            CType::Fn(Box::new(canonical_type(from)), Box::new(canonical_type(to)))
+        }
         Type::Unit => CType::Unit,
         _ => panic!("unsupported prelude instance pattern"),
     }

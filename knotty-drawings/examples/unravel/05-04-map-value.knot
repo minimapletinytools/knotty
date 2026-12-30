@@ -1,10 +1,10 @@
 -- story: A value in a Map
 -- group: 5. Records, tuples and maps
--- status: needs-work
--- try: Change the radius. It is refused.
--- note: The Map module has no unravel rules, so an edit cannot be followed through a lookup to the
---   entry it read.
--- wanted: edit 0 r 50
+-- status: works
+-- try: Change the radius of the sun: its entry in sizes changes.
+-- note: Map.lookup sends the edit to the entry with that key, and Map.fromList sends it to the
+--   pair in its list.
+-- check: edit 0 r 50
 module Story where
 
 import KnottyDrawings

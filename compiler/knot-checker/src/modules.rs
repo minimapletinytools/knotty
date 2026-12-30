@@ -261,6 +261,36 @@ pub(crate) fn qualify_type(ty: &CType, module: &[String]) -> CType {
     }
 }
 
+/// The interfaces of the library modules other than the Prelude that declare a
+/// data type, with every declaration exported. The engine's own queries import
+/// them, and can then name a constructor that the module keeps to itself:
+/// `Map.foldrWithKey` matches on the constructors of `Map`, and the engine
+/// follows a request through its code. The interfaces hold no instances, because the
+/// table that every check starts from holds the instances of the library.
+pub fn library_interfaces() -> &'static [std::sync::Arc<CheckedInterface>] {
+    static INTERFACES: std::sync::OnceLock<Vec<std::sync::Arc<CheckedInterface>>> =
+        std::sync::OnceLock::new();
+    INTERFACES.get_or_init(|| {
+        let library = knot_canonical::prelude::library_modules().iter();
+        library
+            .filter(|(_, raw)| {
+                knot_canonical::prelude::library_requests(&raw.name)
+                    .is_some_and(|requests| requests.declares_type())
+            })
+            .map(|(name, raw)| {
+                let mut raw = raw.clone();
+                raw.exports = Exports::All;
+                let program = crate::check::check_library_program(name)
+                    .unwrap_or_else(|report| panic!("{name}.knot: {:?}", report.errors));
+                let mut interface = CheckedInterface::from_program(&program, &raw)
+                    .unwrap_or_else(|error| panic!("{name}.knot: {error}"));
+                interface.instances.clear();
+                std::sync::Arc::new(interface)
+            })
+            .collect()
+    })
+}
+
 impl CheckedInterface {
     pub fn from_program(program: &TypedProgram, raw: &Module) -> Result<Self, String> {
         if program.canonical.name != raw.name {

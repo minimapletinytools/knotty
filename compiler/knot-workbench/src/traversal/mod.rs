@@ -1490,18 +1490,17 @@ impl Walker<'_> {
         if s.synthetic {
             return self.materialize_recipe(s, r, t).map(Ok);
         }
-        let module = self
-            .snapshot
-            .graph
-            .modules
-            .iter()
-            .find(|m| m.program.canonical.name == s.module)
-            .ok_or_else(|| EditError::Unsupported("unknown source module".into()))?;
         if s.locked {
             return unsupported("this source expression is pinned");
         }
-        let Some(before) = self.snapshot.editable_source(&module.path, s.expr.span) else {
-            // Source that cannot be edited: a snag.
+        let modules = &self.snapshot.graph.modules;
+        let before = modules
+            .iter()
+            .find(|m| m.program.canonical.name == s.module)
+            .and_then(|m| self.snapshot.editable_source(&m.path, s.expr.span));
+        let Some(before) = before else {
+            // Source that cannot be edited, such as that of the library: a
+            // snag.
             return self.snag(s).map(Ok);
         };
         let before = before.to_string();
@@ -1766,7 +1765,7 @@ impl Walker<'_> {
             for (p, mut a) in f.params.iter().zip(args) {
                 // An argument reached through the body belongs to this call.
                 a.via = Some(caller.clone());
-                self.bind_pattern(&p.node, a, scope, &name.module, false)?;
+                self.bind_pattern(p, a, scope, &name.module, false)?;
             }
             return self.schedule(
                 Site {
@@ -1852,17 +1851,13 @@ impl Walker<'_> {
             .collect::<Vec<_>>();
         let mut states = Vec::new();
         for (i, arg) in args.iter().enumerate() {
-            let pin = if pins[i] {
-                let value = self
-                    .solver_pin_value(arg)?
-                    .unwrap_or_else(|| values[i].clone());
-                values.push(value);
-                parameters.push(format!("pin{i}"));
-                format!("Just pin{i}")
-            } else {
-                "Nothing".into()
-            };
-            states.push(records::feed(&format!("arg{i}"), &pin));
+            if pins[i] {
+                if let Some(value) = self.solver_pin_value(arg)? {
+                    values[i] = value;
+                }
+            }
+            let pin = self.pin(arg.ty.as_ref(), &parameters[i], pins[i]);
+            states.push(records::feed(&parameters[i], &pin));
         }
         parameters.push("request".into());
         values.push(r.clone());

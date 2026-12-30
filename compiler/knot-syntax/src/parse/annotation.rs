@@ -3,7 +3,7 @@
 //! desugars to a bare value, more than one desugars to a tuple, and a
 //! `@{...}` block's entries always win over a stacked `@name(...)` entry for
 //! the same metadata key, regardless of which was written first.
-//! `unravel`, `callback_body`, `materialize` and `whip` are repeatable: every occurrence is retained in source order.
+//! `unravel`, `materialize` and `whip` are repeatable: every occurrence is retained in source order.
 //!
 //! This module only produces the merged `Vec<Annotation>`; where the prefix
 //! `@` actually appears and what the resulting list attaches to (a `FnDef`'s
@@ -125,10 +125,7 @@ fn merge_annotation_entry(
     value: Spanned<Expr>,
     from_block: bool,
 ) {
-    if matches!(
-        key.as_str(),
-        "unravel" | "callback_body" | "materialize" | "whip"
-    ) {
+    if matches!(key.as_str(), "unravel" | "materialize" | "whip") {
         entries.push((key, from_block, value));
     } else if let Some(pos) = entries.iter().position(|(k, _, _)| *k == key) {
         let existing_from_block = entries[pos].1;
@@ -170,15 +167,6 @@ mod tests {
                 .node,
             Expr::StringLit("blue".into())
         );
-    }
-
-    #[test]
-    fn callback_body_positions_are_not_merged_as_ui_metadata() {
-        let entries = ParseState::new("@callback_body(0, first) @callback_body(1, second)")
-            .annotation_list()
-            .unwrap();
-        assert_eq!(entries.len(), 2);
-        assert!(entries.iter().all(|a| a.key == "callback_body"));
     }
 
     #[test]

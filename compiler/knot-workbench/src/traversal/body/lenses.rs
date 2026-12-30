@@ -108,9 +108,9 @@ impl Compiler<'_, '_> {
                 Some(inputs) => (
                     Ty::Tuple(inputs.types.clone()),
                     &path[1..],
-                    multi::tuple_field("input.value", 3, 0),
+                    multi::tuple_field("input", 3, 0),
                 ),
-                None => (input, &path[..], "input.value".to_owned()),
+                None => (input, &path[..], "input".to_owned()),
             };
             return self.requested_input(path, &value, leaf, request, forward, &original, site.whole);
         }
@@ -120,7 +120,7 @@ impl Compiler<'_, '_> {
             &selector,
             &candidates::policy_type(leaf, request, leaf.clone()),
         )?;
-        let chosen = format!("({selector}) {} request", self.state(forward));
+        let chosen = format!("({selector}) ({forward} {}) request", self.current_value());
         let candidate = self.mark_multi_request(root, "updated");
         Ok(format!("if fits request ({forward} current) then Just (current, \\value -> fits request ({forward} value)) else\n  do\n    chosen <- {chosen}\n    updated <- {setter} chosen current\n    let candidate = {candidate}\n    pure (candidate, \\value -> fits request ({forward} value))"))
     }
@@ -237,7 +237,7 @@ impl Compiler<'_, '_> {
             &selector,
             &candidates::policy_type(leaf, request, leaf.clone()),
         )?;
-        Ok(format!("({selector}) {} request", self.state(forward)))
+        Ok(format!("({selector}) ({forward} {}) request", self.current_value()))
     }
     /// The expression for the value of the type `value` that fits the request
     /// `wanted`, over the value `current`, where `wanted` is a request that
@@ -408,7 +408,7 @@ impl Compiler<'_, '_> {
         let child = self.emit(base, &asked)?;
         Ok(format!(
             "do\n  chosen <- ({selector}) {} request\n  aggregate <- {setter} chosen ({current})\n{}",
-            self.state(forward),
+            format!("({forward} {})", self.current_value()),
             indent(&self.then(
                 &format!("{} input current {whole}", child.unravel),
                 &fitting

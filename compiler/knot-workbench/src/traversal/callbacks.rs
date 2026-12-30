@@ -324,7 +324,7 @@ impl Walker<'_> {
         let scope = self.scopes.len();
         self.scopes.push(self.scopes[fun.scope].clone());
         for (param, arg) in params.iter().zip(args.drain(..params.len())) {
-            self.bind_pattern(&param.node, arg, scope, module, false)?;
+            self.bind_pattern(param, arg, scope, module, false)?;
             let Ty::Function(_, rest) = output else {
                 return Err(EditError::Internal("returned callable prefix type".into()));
             };
@@ -624,6 +624,9 @@ impl Walker<'_> {
     /// Where that value is a list, as for `map`, the guard compares the
     /// elements that the list has before and after the edit, so an edit that
     /// adds an element at the end or removes one there keeps the guard.
+    /// Where it is a `Map`, as for `fmap`, the guard compares the values in
+    /// the order of their keys and leaves the keys out, so an edit that
+    /// renames a key keeps the guard.
     /// The function keeps no guard for a call that:
     ///
     /// | Call | Reason |
@@ -661,6 +664,14 @@ impl Walker<'_> {
             let predicate = match &ty {
                 Ty::Named(name, _) if name == "List" => {
                     format!("Prelude.and (Prelude.zipWith (==) current {original})")
+                }
+                Ty::Named(name, _) if name == "Map.Map" => {
+                    let values = |map: &str| format!("(Prelude.foldr (:) [] ({map}))");
+                    format!(
+                        "Prelude.and (Prelude.zipWith (==) {} {})",
+                        values("current"),
+                        values(&original)
+                    )
                 }
                 _ => format!("current == {original}"),
             };

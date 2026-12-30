@@ -145,6 +145,7 @@ fn check_decls(decls: &[Spanned<CDecl>]) -> CheckReport {
                 .cloned()
                 .collect(),
             &defaulted(decls),
+            &Default::default(),
             &["Main".to_string()],
             None,
         ),

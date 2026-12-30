@@ -42,6 +42,15 @@ impl Ty {
     pub fn feed(value: &Ty) -> Self {
         Self::Named("Feed".into(), vec![value.clone()])
     }
+    /// True for a function type and for `IO a`, as
+    /// `knot_canonical::derived::is_opaque` is for a written type.
+    pub fn is_opaque(&self) -> bool {
+        match self {
+            Self::Function(..) => true,
+            Self::Named(name, _) => name == "IO",
+            _ => false,
+        }
+    }
     pub fn read(sub: &mut Substitution, id: TypeVarId) -> Result<Self, EditError> {
         Ok(match sub.head_normal(id) {
             Some(Structure::App(r, args)) => Self::Named(
@@ -397,8 +406,10 @@ impl ProbeContext {
                 CheckedInterface::from_program(&m.program, &raw).map_err(EditError::Check)?,
             ));
         }
+        interfaces.extend(knot_checker::modules::library_interfaces().iter().cloned());
         let imported = interfaces
             .iter()
+            .filter(|i| knot_canonical::prelude::library_exports(&i.name).is_none())
             .map(|i| (i.name.as_slice(), &i.exports.values))
             .chain(
                 knot_canonical::prelude::library_modules()

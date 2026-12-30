@@ -150,7 +150,8 @@ pub fn show_type(ty: &CType, atom: bool) -> String {
 
 /// Why `head` is not a supported data instance head, or `None` if it is one:
 /// each argument is a type variable, or one type constructor (a nominal type,
-/// a tuple or `()`) applied to type variables, and no variable occurs twice.
+/// a tuple, `->` or `()`) applied to type variables, and no variable occurs
+/// twice.
 pub(crate) fn unsupported_head(head: &[CType]) -> Option<String> {
     fn variable<'a>(ty: &'a CType, nested: bool, seen: &mut Vec<&'a String>) -> Option<String> {
         match ty {
@@ -178,7 +179,9 @@ pub(crate) fn unsupported_head(head: &[CType]) -> Option<String> {
                 args.iter().find_map(|a| variable(a, true, &mut seen))
             }
             CType::Unit => None,
-            CType::Fn(..) => Some("a function type cannot be a data instance head".to_string()),
+            CType::Fn(from, to) => {
+                [from, to].into_iter().find_map(|a| variable(a, true, &mut seen))
+            }
             CType::VarApp(..) => Some(
                 "a data instance head needs a type constructor, not a type variable applied \
                  to arguments"
@@ -357,11 +360,14 @@ pub fn match_head<T: Clone>(
             continue;
         }
         let actual = parts(pattern, arg)?;
-        if let CType::Named(_, patterns) | CType::Tuple(patterns) = pattern {
-            for (p, x) in patterns.iter().zip(actual) {
-                if let CType::Var(v) = p {
-                    vars.insert(v.clone(), x);
-                }
+        let patterns: Vec<&CType> = match pattern {
+            CType::Named(_, patterns) | CType::Tuple(patterns) => patterns.iter().collect(),
+            CType::Fn(from, to) => vec![from, to],
+            _ => Vec::new(),
+        };
+        for (p, x) in patterns.into_iter().zip(actual) {
+            if let CType::Var(v) = p {
+                vars.insert(v.clone(), x);
             }
         }
     }
@@ -375,6 +381,7 @@ pub fn written_parts(pattern: &CType, arg: &CType) -> Option<Vec<CType>> {
             Some(xs.clone())
         }
         (CType::Tuple(ps), CType::Tuple(xs)) if ps.len() == xs.len() => Some(xs.clone()),
+        (CType::Fn(..), CType::Fn(from, to)) => Some(vec![(**from).clone(), (**to).clone()]),
         (CType::Unit, CType::Unit) => Some(Vec::new()),
         _ => None,
     }
@@ -388,6 +395,7 @@ pub fn inferred_parts(
     |pattern, arg| match (pattern, sub.head_normal_readonly(*arg)?) {
         (CType::Named(r, ps), Structure::App(s, xs)) if *r == s && ps.len() == xs.len() => Some(xs),
         (CType::Tuple(ps), Structure::Tuple(xs)) if ps.len() == xs.len() => Some(xs),
+        (CType::Fn(..), Structure::Fn(from, to)) => Some(vec![from, to]),
         (CType::Unit, Structure::Unit) => Some(Vec::new()),
         _ => None,
     }
@@ -439,8 +447,14 @@ mod tests {
         assert!(repeated.contains("more than once"), "{repeated}");
         let repeated = unsupported_head(&[named("Either", vec![var("a"), var("a")])]).unwrap();
         assert!(repeated.contains("more than once"), "{repeated}");
-        let function = CType::Fn(Box::new(int.clone()), Box::new(int));
-        assert!(unsupported_head(&[function]).unwrap().contains("function"));
+        let function = |from: &CType, to: &CType| {
+            CType::Fn(Box::new(from.clone()), Box::new(to.clone()))
+        };
+        assert_eq!(unsupported_head(&[function(&var("a"), &var("b"))]), None);
+        let nested = unsupported_head(&[function(&int, &var("b"))]).unwrap();
+        assert!(nested.contains("nested"), "{nested}");
+        let repeated = unsupported_head(&[function(&var("a"), &var("a"))]).unwrap();
+        assert!(repeated.contains("more than once"), "{repeated}");
     }
 
     /// A library whose Prelude declares a family and an instance of it. The

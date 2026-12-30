@@ -136,9 +136,9 @@ impl Walker<'_> {
         if rules.is_empty() {
             return Ok(None);
         }
-        self.select_field_rule(site, args, request_ty, &rules)?
-            .map(Some)
-            .ok_or_else(|| EditError::Unsupported("no compatible unravel annotation".into()))
+        let plan = self.field_plan(site, args, request_ty, &rules)?;
+        let (selected, input) = plan.select(rules.len())?;
+        Ok(Some((plan.with_feeds(&rules[selected]), input)))
     }
 
     pub(super) fn select_list_rule(
@@ -161,6 +161,21 @@ impl Walker<'_> {
         request_ty: &Ty,
         rules: &[String],
     ) -> Result<Option<(String, Ty)>, EditError> {
+        let plan = self.field_plan(site, args, request_ty, rules)?;
+        Ok(plan
+            .try_select(rules.len())?
+            .map(|(selected, input)| (plan.with_feeds(&rules[selected]), input)))
+    }
+
+    /// The plan that selects one of `rules` for the constructor application at
+    /// `site`, whose fields are `args`.
+    fn field_plan(
+        &mut self,
+        site: &Site,
+        args: &[Site],
+        request_ty: &Ty,
+        rules: &[String],
+    ) -> Result<call_frame::CallPlan, EditError> {
         let output = site
             .ty
             .as_ref()
@@ -189,10 +204,7 @@ impl Walker<'_> {
         }
         self.probes.declarations.clear();
         let checked = self.probes.check(&source)?;
-        let plan = call_frame::CallPlan::new(checked, args.len())?;
-        Ok(plan
-            .try_select(rules.len())?
-            .map(|(selected, input)| (plan.with_feeds(&rules[selected]), input)))
+        call_frame::CallPlan::new(checked, args.len())
     }
 }
 
@@ -293,7 +305,8 @@ impl<'s> Walker<'s> {
     /// `Sensitivity` instance that requests a value built with a
     /// constructor: `Sensitivity.M.T.C` for the constructor `C` of the type
     /// `T` that module `M` declares, and `None` for a constructor that no
-    /// data type of a loaded module declares. The function borrows nothing
+    /// data type of a loaded module declares and for a constructor of `Map`,
+    /// whose request is for its list of entries. The function borrows nothing
     /// from the walker, so a caller holds it while it queries the probes.
     pub(super) fn sensitivity_constructors(
         &self,
@@ -306,7 +319,8 @@ impl<'s> Walker<'s> {
                 }
                 p.canonical.decls.iter().find_map(|d| match &d.node {
                     CDecl::TypeDecl(ty, _, variants, ..)
-                        if variants.iter().any(|(name, _)| name == &constructor.name) =>
+                        if variants.iter().any(|(name, _)| name == &constructor.name)
+                            && !p.canonical.requests.get(ty).is_some_and(|ty| ty.keyed) =>
                     {
                         Some(ty.clone())
                     }
@@ -342,7 +356,8 @@ pub(super) struct SensitivityRequests<'s> {
     /// | `List a` | `(Sensitivity.List Prelude.AnyRemainder)` |
     /// | a pair, a triple | `Sensitivity.Tuple2.Any`, `Sensitivity.Tuple3.Any` |
     /// | a data type `T` that module `M` declares | `Sensitivity.M.T.Any` |
-    /// | any other type, such as a function | `None` |
+    /// | a function, `IO a` | `Sensitivity.Function.Opaque`, `Sensitivity.IO.Opaque` |
+    /// | any other type, such as a tuple of four | `None` |
     ///
     /// The function reads no instance: the expression for a data type that
     /// has no `Sensitivity` instance does not check.
@@ -374,6 +389,7 @@ impl<'s> Walker<'s> {
                     "({} Prelude.AnyRemainder)",
                     derived::builtin_name("List")
                 )),
+                ("IO", 1) => Some(derived::opaque_name(true)),
                 _ => {
                     // `Ty::Named` holds the name that `records::type_name`
                     // gives a type: the module's name goes before the last
@@ -407,7 +423,8 @@ impl<'s> Walker<'s> {
                     })
                 }
             },
-            Ty::Tuple(_) | Ty::Function(..) => None,
+            Ty::Function(..) => Some(derived::opaque_name(false)),
+            Ty::Tuple(_) => None,
         };
         SensitivityRequests {
             constructor: Box::new(self.sensitivity_constructors()),
@@ -425,12 +442,11 @@ impl Walker<'_> {
     /// | --- | --- |
     /// | a data type whose declaration rules an instance out | the one that the compiler recorded for its module (`knot_canonical::derived::Requests::reason`), down to the field that no instance can hold |
     /// | a data type with an instance | the reason of the first argument with one, among the arguments whose parameter a field mentions: the context of the instance names those alone |
-    /// | a function type, a tuple of more than three elements, `Map.Map` | that the type has no instance |
+    /// | a tuple of more than three elements | that the type has no instance |
     pub(super) fn sensitivity_problem(&self, ty: &Ty) -> Option<String> {
         use knot_canonical::{derived, prelude};
         match ty {
-            Ty::Unit => None,
-            Ty::Function(..) => Some(format!("`{}` is a function type", ty.display())),
+            Ty::Unit | Ty::Function(..) => None,
             Ty::Tuple(parts) if prelude::has_derived_tuple_instance(parts.len()) => {
                 parts.iter().find_map(|part| self.sensitivity_problem(part))
             }
@@ -439,6 +455,7 @@ impl Walker<'_> {
                 parts.len(),
                 derived::FAMILY
             )),
+            Ty::Named(name, _) if name == "IO" => None,
             Ty::Named(name, args) if name == "List" => {
                 args.iter().find_map(|arg| self.sensitivity_problem(arg))
             }
@@ -484,6 +501,118 @@ impl Walker<'_> {
                     )),
                     None => Some(format!("`{name}` has no {} instance", derived::FAMILY)),
                 }
+            }
+        }
+    }
+}
+
+impl Walker<'_> {
+    /// The reason that `exactly value` does not name one value of the type
+    /// `ty`, or `None` where it does: the type has no `Sensitivity` instance
+    /// (`sensitivity_problem`), or a value of the type holds a function or an
+    /// `IO` action, whose request `Opaque` fits every value.
+    pub(super) fn exactness_problem(&self, ty: &Ty) -> Option<String> {
+        self.sensitivity_problem(ty).or_else(|| {
+            self.holds_opaque(ty)
+                .then(|| "a request compares no function and no IO action inside a value".into())
+        })
+    }
+
+    /// True if a value of the type `ty` can hold a function or an `IO` action.
+    fn holds_opaque(&self, ty: &Ty) -> bool {
+        match ty {
+            _ if ty.is_opaque() => true,
+            Ty::Unit | Ty::Function(..) => false,
+            Ty::Tuple(parts) => parts.iter().any(|part| self.holds_opaque(part)),
+            Ty::Named(name, args) => {
+                let (module, ty) = match name.rsplit_once('.') {
+                    Some((module, ty)) => (module.split('.').map(str::to_owned).collect(), ty),
+                    None => (vec!["Prelude".to_owned()], name.as_str()),
+                };
+                let declared = GlobalName { module, name: ty.to_owned() };
+                let used = self.used_positions(&declared);
+                args.iter().enumerate().any(|(i, arg)| {
+                    used.as_ref().is_none_or(|used| used.contains(&i)) && self.holds_opaque(arg)
+                }) || self.declares_opaque(declared, &mut Vec::new())
+            }
+        }
+    }
+
+    /// `read` of the data type `declared`, or `None` if the compiler generates
+    /// no `Sensitivity` instance for it.
+    fn generated_request<T>(
+        &self,
+        declared: &GlobalName,
+        read: impl Fn(&knot_canonical::derived::RequestType) -> T,
+    ) -> Option<T> {
+        if declared.module == ["Prelude"] {
+            let requests = &knot_canonical::prelude::prelude().requests;
+            return requests.get(&declared.name).map(read);
+        }
+        find_declaration_in(self.snapshot, self.bundled, declared, |p| {
+            (p.canonical.name == declared.module)
+                .then(|| p.canonical.requests.get(&declared.name).map(&read))
+        })
+        .flatten()
+    }
+
+    /// The positions of the type parameters of `declared` that a field
+    /// mentions. A value holds nothing of the type of any other parameter.
+    /// Returns `None` for a type with no generated instance, such as `List`.
+    fn used_positions(&self, declared: &GlobalName) -> Option<Vec<usize>> {
+        self.generated_request(declared, |ty| {
+            let used = ty.used_params();
+            (0..ty.params.len()).filter(|&i| used.contains(&ty.params[i])).collect()
+        })
+    }
+
+    /// True if a field of the data type `declared`, at any depth, has a
+    /// function type or an `IO` type. `seen` holds the types that the walk has
+    /// visited. The walk skips type variables: `holds_opaque` reads the types
+    /// that they stand for.
+    fn declares_opaque(&self, declared: GlobalName, seen: &mut Vec<GlobalName>) -> bool {
+        if seen.contains(&declared) {
+            return false;
+        }
+        seen.push(declared.clone());
+        let fields = self.generated_request(&declared, |ty| {
+            ty.variants.iter().flat_map(|(_, fields)| fields.clone()).collect::<Vec<_>>()
+        });
+        fields
+            .into_iter()
+            .flatten()
+            .any(|field| self.field_holds_opaque(&field, &declared.module, seen))
+    }
+
+    /// True if the field type `ty` of a data type that `module` declares has a
+    /// function type or an `IO` type in it, at any depth.
+    fn field_holds_opaque(
+        &self,
+        ty: &knot_canonical::ast::CType,
+        module: &[String],
+        seen: &mut Vec<GlobalName>,
+    ) -> bool {
+        use knot_canonical::ast::{CType, Ref};
+        match ty {
+            _ if knot_canonical::derived::is_opaque(ty) => true,
+            CType::Var(_) | CType::Unit | CType::Fn(..) => false,
+            CType::VarApp(_, args) | CType::Tuple(args) => {
+                args.iter().any(|arg| self.field_holds_opaque(arg, module, seen))
+            }
+            CType::Named(r, args) => {
+                let (module_of, name) = match r {
+                    Ref::Builtin(name) => (vec!["Prelude".to_owned()], name),
+                    Ref::Imported { module, name } => (module.clone(), name),
+                    Ref::TopLevel(name) | Ref::Local(name) | Ref::Unresolved(name) => {
+                        (module.to_vec(), name)
+                    }
+                };
+                let named = GlobalName { module: module_of, name: name.clone() };
+                let used = self.used_positions(&named);
+                args.iter().enumerate().any(|(i, arg)| {
+                    used.as_ref().is_none_or(|used| used.contains(&i))
+                        && self.field_holds_opaque(arg, module, seen)
+                }) || self.declares_opaque(named, seen)
             }
         }
     }

@@ -230,9 +230,10 @@ impl Walker<'_> {
             let body = self.generate_body_in(arg, output_request, ambient, answer)?;
             generated_declarations.push_str(&body.declarations);
             call.declarations.push_str(&body.declarations);
-            // Generated code works on feeds throughout. For a companion that
-            // takes plain values, wrap each value as a feed with no pin.
-            let expression = if takes_feeds {
+            // The generated companion of a callback of several arguments takes
+            // feeds. For a contract that takes plain values, wrap each value
+            // as a feed with no pin.
+            let expression = if takes_feeds || inputs.len() == 1 {
                 body.factory
             } else {
                 let names = (0..inputs.len())
@@ -240,7 +241,8 @@ impl Walker<'_> {
                     .collect::<Vec<_>>();
                 let feeds = names
                     .iter()
-                    .map(|n| records::feed(n, "Nothing"))
+                    .zip(&inputs)
+                    .map(|(n, ty)| records::feed(n, &self.pin(Some(ty), n, false)))
                     .collect::<Vec<_>>();
                 format!(
                     "(\\actual {} request -> {} actual {} request)",
@@ -679,17 +681,18 @@ impl Walker<'_> {
             self.retain_argument_pins(&values.iter().map(|(_, a)| a.clone()).collect::<Vec<_>>())?;
         let mut states = Vec::new();
         for ((i, arg), pinned) in values.iter().zip(&pins) {
-            let pin = if *pinned {
-                format!("Just {}", self.pin_source(arg, &format!("arg{i}"))?)
+            let mut value = format!("arg{i}");
+            if *pinned {
+                value = self.pin_source(arg, &value)?;
+            }
+            // An unravel that takes plain values does not see the pins. The
+            // engine holds them above and checks them at the end.
+            states.push(if plain {
+                value
             } else {
-                "Nothing".into()
-            };
-            states.push(records::feed(&format!("arg{i}"), &pin));
-        }
-        if plain {
-            // The rule takes values. Pins are still retained above and
-            // checked at the end; the rule just does not see them.
-            states = values.iter().map(|(i, _)| format!("arg{i}")).collect();
+                let pin = self.pin(arg.ty.as_ref(), &format!("({value})"), *pinned);
+                records::feed(&value, &pin)
+            });
         }
         let state_types = values
             .iter()

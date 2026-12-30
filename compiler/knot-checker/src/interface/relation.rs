@@ -71,6 +71,10 @@ pub fn dictionary_head(interface: &str, targets: &[CType]) -> Ref {
             CType::Tuple(args) => {
                 CType::Tuple(args.iter().map(|a| normalized(a, vars)).collect())
             }
+            CType::Fn(from, to) => CType::Fn(
+                Box::new(normalized(from, vars)),
+                Box::new(normalized(to, vars)),
+            ),
             other => other.clone(), // invalid patterns are diagnosed before export
         }
     }
@@ -82,8 +86,8 @@ pub fn dictionary_head(interface: &str, targets: &[CType]) -> Ref {
     Ref::TopLevel(format!("$instance:{interface}:{patterns:?}"))
 }
 
-/// `is_family` says which types are data families. A tuple or `()` is a
-/// pattern only as an argument of one (`Eq (F (a, b))`): a data instance can
+/// `is_family` says which types are data families. A tuple, a function type
+/// or `()` is a pattern only as an argument of one (`Eq (F (a, b))`): a data instance can
 /// have that head, and no structural instance is for a family application.
 pub fn validate(
     targets: &[CType],
@@ -115,6 +119,10 @@ pub fn validate(
                     .map(|a| scan(a, vars, false, is_family))
                     .collect::<Option<Vec<_>>>()?;
                 Some(1 + sizes.into_iter().sum::<usize>())
+            }
+            CType::Fn(from, to) if structural => {
+                let from = scan(from, vars, false, is_family)?;
+                Some(1 + from + scan(to, vars, false, is_family)?)
             }
             CType::Unit if structural => Some(1),
             _ => None,
@@ -160,6 +168,10 @@ fn build(sub: &mut Substitution, ty: &CType, vars: &mut HashMap<String, TypeVarI
             let args = args.iter().map(|a| build(sub, a, vars)).collect();
             sub.fresh_bound(Structure::Tuple(args))
         }
+        CType::Fn(from, to) => {
+            let (from, to) = (build(sub, from, vars), build(sub, to, vars));
+            sub.fresh_bound(Structure::Fn(from, to))
+        }
         CType::Unit => sub.fresh_bound(Structure::Unit),
         _ => unreachable!("validated first-order instance pattern"),
     }
@@ -183,6 +195,10 @@ pub fn instantiate(
             let args = args.iter().map(|a| instantiate(sub, a, vars)).collect();
             sub.fresh_bound(Structure::Tuple(args))
         }
+        CType::Fn(from, to) => {
+            let (from, to) = (instantiate(sub, from, vars), instantiate(sub, to, vars));
+            sub.fresh_bound(Structure::Fn(from, to))
+        }
         CType::Unit => sub.fresh_bound(Structure::Unit),
         _ => unreachable!("validated first-order instance context"),
     }
@@ -199,8 +215,12 @@ fn clashes(a: &CType, b: &CType) -> bool {
         (CType::Tuple(xs), CType::Tuple(ys)) => {
             xs.len() != ys.len() || xs.iter().zip(ys).any(|(x, y)| clashes(x, y))
         }
+        (CType::Fn(a, b), CType::Fn(c, d)) => clashes(a, c) || clashes(b, d),
         (CType::Unit, CType::Unit) => false,
-        (CType::Named(..) | CType::Tuple(_) | CType::Unit, CType::Named(..) | CType::Tuple(_) | CType::Unit) => true,
+        (
+            CType::Named(..) | CType::Tuple(_) | CType::Fn(..) | CType::Unit,
+            CType::Named(..) | CType::Tuple(_) | CType::Fn(..) | CType::Unit,
+        ) => true,
         _ => false,
     }
 }
@@ -227,6 +247,8 @@ pub fn overlaps(a: &[CType], b: &[CType]) -> bool {
 pub enum Outline {
     Named(Ref, Vec<Outline>),
     Tuple(Vec<Outline>),
+    /// A function type, with the outlines of its argument and its result.
+    Fn(Vec<Outline>),
     Unit,
     /// A type that only a variable of a head matches: an unsolved variable,
     /// or a type that no head can name.
@@ -247,6 +269,7 @@ pub fn outline(sub: &mut Substitution, ty: TypeVarId, depth: usize) -> Outline {
     match head {
         Some(Structure::App(r, args) | Structure::Ctor(r, args)) => Outline::Named(r, below(args)),
         Some(Structure::Tuple(args)) => Outline::Tuple(below(args)),
+        Some(Structure::Fn(from, to)) => Outline::Fn(below(vec![from, to])),
         Some(Structure::Unit) => Outline::Unit,
         _ => Outline::Opaque,
     }
@@ -262,6 +285,9 @@ pub fn admits(pattern: &CType, ty: &Outline) -> bool {
         }
         (CType::Tuple(ps), Outline::Tuple(args)) => {
             ps.len() == args.len() && ps.iter().zip(args).all(|(p, a)| admits(p, a))
+        }
+        (CType::Fn(from, to), Outline::Fn(args)) => {
+            [from, to].into_iter().zip(args).all(|(p, a)| admits(p, a))
         }
         (CType::Unit, Outline::Unit) => true,
         _ => false,
@@ -299,6 +325,10 @@ pub fn matches(
                 Some(Structure::Tuple(args)) if ps.len() == args.len() => {
                     ps.iter().zip(args).all(|(p, a)| go(sub, p, a, vars))
                 }
+                _ => false,
+            },
+            CType::Fn(from, to) => match sub.head_normal(ty) {
+                Some(Structure::Fn(a, b)) => go(sub, from, a, vars) && go(sub, to, b, vars),
                 _ => false,
             },
             CType::Unit => matches!(sub.head_normal(ty), Some(Structure::Unit)),

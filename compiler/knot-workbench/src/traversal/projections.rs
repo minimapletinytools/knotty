@@ -31,9 +31,10 @@ pub(super) enum ProjectionKind {
 pub(super) struct Projection {
     pub kind: ProjectionKind,
     pub input: Option<Ty>,
-    /// The name that a pattern gives the part, on the last projection of the
-    /// part. `None` for a part that no pattern names.
-    pub name: Option<String>,
+    /// The names that patterns give the part that ends with this projection,
+    /// the latest last. In `q@(a, _)`, `q` names the value that `a` is a part
+    /// of. Empty for a part that no pattern names.
+    pub names: Vec<syntax::PartName>,
 }
 /// The maximum number of names, definitions and parts that
 /// `Walker::projected_pin` follows. It reports an input as pinned at the
@@ -45,15 +46,22 @@ impl Site {
         next.projections.push(Projection {
             kind,
             input: self.ty.clone(),
-            name: None,
+            names: vec![],
         });
         next.ty = output;
         next
     }
-    /// The site as a pattern binds it to `name`.
-    fn named(mut self, name: &str) -> Self {
+    /// The site as a pattern that starts at the offset `pattern` binds it to
+    /// `name`.
+    fn named(mut self, name: &str, pattern: u32) -> Self {
         if let Some(last) = self.projections.last_mut() {
-            last.name = Some(name.into());
+            let name = syntax::PartName {
+                name: name.into(),
+                pattern,
+            };
+            // A recursive function can bind one value to the same name again.
+            last.names.retain(|known| *known != name);
+            last.names.push(name);
         }
         self
     }
@@ -141,39 +149,41 @@ impl Walker<'_> {
     }
     pub(super) fn bind_pattern(
         &mut self,
-        pattern: &CPattern,
+        pattern: &Spanned<CPattern>,
         value: Site,
         scope: usize,
         module: &[String],
         lazy: bool,
     ) -> Result<(), EditError> {
-        if let CPattern::Var(name) = pattern {
+        if let CPattern::Var(name) = &pattern.node {
             self.scopes[scope].insert(name.clone(), value);
             return Ok(());
         }
         let value = if lazy {
             value.projected(
                 ProjectionKind::Match {
-                    pattern: pattern.clone(),
+                    pattern: pattern.node.clone(),
                     module: module.to_vec(),
                 },
                 value.ty.clone(),
             )
         } else {
-            self.retain_match(&value, pattern, module)?;
+            self.retain_match(&value, &pattern.node, module)?;
             value
         };
         self.bind_parts(pattern, value, scope, module);
         Ok(())
     }
-    fn bind_parts(&mut self, pattern: &CPattern, value: Site, scope: usize, module: &[String]) {
-        match pattern {
+    fn bind_parts(&mut self, pattern: &Spanned<CPattern>, value: Site, scope: usize, module: &[String]) {
+        let place = pattern.span.start;
+        match &pattern.node {
             CPattern::Var(name) => {
-                self.scopes[scope].insert(name.clone(), value.named(name));
+                self.scopes[scope].insert(name.clone(), value.named(name, place));
             }
             CPattern::As(p, name) => {
-                self.scopes[scope].insert(name.clone(), value.clone().named(name));
-                self.bind_parts(&p.node, value, scope, module);
+                let value = value.named(name, place);
+                self.scopes[scope].insert(name.clone(), value.clone());
+                self.bind_parts(p, value, scope, module);
             }
             CPattern::Tuple(parts) => {
                 for (index, p) in parts.iter().enumerate() {
@@ -182,7 +192,7 @@ impl Walker<'_> {
                         _ => None,
                     };
                     self.bind_parts(
-                        &p.node,
+                        p,
                         value.projected(
                             ProjectionKind::Tuple {
                                 arity: parts.len(),
@@ -205,14 +215,14 @@ impl Walker<'_> {
                         name.clone(),
                         value
                             .projected(ProjectionKind::Field(name.clone()), ty)
-                            .named(name),
+                            .named(name, place),
                     );
                 }
             }
             CPattern::Ctor(ctor, parts) => {
                 for (index, p) in parts.iter().enumerate() {
                     self.bind_parts(
-                        &p.node,
+                        p,
                         value.projected(
                             ProjectionKind::Constructor {
                                 name: reference(ctor, module),
@@ -229,7 +239,7 @@ impl Walker<'_> {
             CPattern::Cons(head, tail) => {
                 for (index, p) in [head, tail].into_iter().enumerate() {
                     self.bind_parts(
-                        &p.node,
+                        p,
                         value.projected(
                             ProjectionKind::Constructor {
                                 name: GlobalName {
@@ -259,7 +269,7 @@ impl Walker<'_> {
         self.scopes.push(self.scopes[parent.scope].clone());
         for (pattern, value) in bindings {
             self.bind_pattern(
-                &pattern.node,
+                pattern,
                 Site {
                     scope,
                     ..parent.child(value)
@@ -305,7 +315,7 @@ impl Walker<'_> {
             .push((value.clone(), format!("{choice} == {index}")));
         let scope = self.scopes.len();
         self.scopes.push(self.scopes[parent.scope].clone());
-        self.bind_parts(&pattern.node, value, scope, &parent.module);
+        self.bind_parts(pattern, value, scope, &parent.module);
         Ok(Site {
             scope,
             ty: parent.ty.clone(),

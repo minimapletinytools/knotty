@@ -566,6 +566,22 @@ fn register(
             None => true,
             _ => false,
         };
+        // `Feed.pinned` is a `Sensitivity` request.
+        if let (true, Some(Structure::Tuple(parts))) = (written_as_feeds, sub.head_normal(state)) {
+            let inputs = match sub.head_normal(input) {
+                Some(Structure::Tuple(inputs)) if inputs.len() == parts.len() => inputs,
+                _ => vec![],
+            };
+            for ty in inputs {
+                if closed(&mut sub, ty) {
+                    if let Err(error) = complete(&mut sub, table, &HashMap::new(), "Sensitive", ty) {
+                        return Err(Unregistered::Inapplicable(format!(
+                            "the unravel takes a Feed of an input whose type has no Sensitivity: {error}"
+                        )));
+                    }
+                }
+            }
+        }
         let wanted = if written_as_feeds { expected_state } else { input };
         unify(&mut sub, state, wanted).map_err(|_| {
             "rule input must be a tuple with one value, or one `Feed a`, per forward argument"

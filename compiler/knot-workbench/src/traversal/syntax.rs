@@ -12,6 +12,14 @@ pub(super) struct Caller {
     pub request: TypedValue,
     pub ty: Ty,
 }
+/// A name that a pattern gives a part of a value, and the offset where that
+/// pattern starts. In `case p of (a, r) -> case r of (a, b) -> a + b`, the
+/// offset tells the two names `a` apart.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct PartName {
+    pub name: String,
+    pub pattern: u32,
+}
 /// The key of an input of an unravel: the place where the input is written,
 /// and the name that a pattern gives it if it is a part of the value there. In
 /// `case (a, b) of (x, y) -> x + y`, both inputs of `+` are written `(a, b)`,
@@ -19,15 +27,15 @@ pub(super) struct Caller {
 ///
 /// The key has no position in the value. In
 /// `go l = case l of { [] -> 0; x : xs -> x + go xs }`, `x` has one key for
-/// all elements of a list literal, so one snag pins them all and the number
-/// of attempts does not grow with the list.
+/// all elements of a list literal, so one snag of `x` pins `x` for all of them.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct Input {
     pub module: Vec<String>,
     pub start: u32,
     pub end: u32,
-    /// `None` for an input that is the whole value.
-    pub part: Option<String>,
+    /// `None` for an input that is the whole value, and for a part that no
+    /// pattern names.
+    pub part: Option<PartName>,
 }
 #[derive(Clone)]
 pub(super) struct Site {
