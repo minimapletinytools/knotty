@@ -539,6 +539,7 @@ impl CheckedInterface {
                 Scheme {
                     ty,
                     vars,
+                    specified: scheme.specified,
                     constraints,
                 },
             );

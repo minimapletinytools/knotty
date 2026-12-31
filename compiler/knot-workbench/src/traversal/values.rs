@@ -49,6 +49,7 @@ impl Walker<'_> {
                 | CExpr::Unit
                 | CExpr::Var(_)
                 | CExpr::Ctor(_)
+                | CExpr::TypeApp(..)
                 | CExpr::Hole
         ) {
             return None;

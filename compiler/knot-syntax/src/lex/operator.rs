@@ -2,10 +2,11 @@
 //! `|>`, or a user-defined `+++` (spec §4.2, §7.4).
 //!
 //! The character set leaves out the symbols that already mean something
-//! else: `@` (as-patterns and annotations), `\` (lambdas), brackets, commas,
+//! else: `@` (as-patterns), `\` (lambdas), brackets, commas,
 //! quotes and backticks. A few runs are reserved syntax rather than
 //! operators. `--` always starts a comment, even in the middle of a run, so a
-//! symbol stops before it.
+//! symbol stops before it. A `#` that starts an annotation is no operator
+//! (`ParseState::at_annotation`).
 //!
 //! `peek_operator_symbol` returns a lone `.` whatever surrounds it. The
 //! expression grammar decides from the spaces around that `.` whether it is
@@ -26,6 +27,9 @@ impl<'a> ParseState<'a> {
     /// The operator symbol starting at the cursor, without consuming it.
     /// `None` if there is none, or if the run is reserved syntax.
     pub fn peek_operator_symbol(&self) -> Option<&'a str> {
+        if self.at_annotation() {
+            return None;
+        }
         let src = self.src;
         let start = self.pos.offset as usize;
         let mut end = start;
@@ -80,6 +84,10 @@ mod tests {
     #[test]
     fn excluded_characters_end_or_prevent_a_symbol() {
         assert_eq!(peek("@x"), None);
+        assert_eq!(peek("#x"), None);
+        assert_eq!(peek("#{x"), None);
+        assert_eq!(peek("# x"), Some("#"));
+        assert_eq!(peek("+#x"), Some("+#"));
         assert_eq!(peek("+@x"), Some("+"));
         assert_eq!(peek("+(x)"), Some("+"));
     }

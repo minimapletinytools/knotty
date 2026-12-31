@@ -17,6 +17,8 @@ finiteCoordinate n = not (isNaN n || isInfinite n)
 instance Constriction ShapeAdditions (List Node) where
   fits (ShapeAdditions request) actual = fits request actual
   materialize request current = fittingOr request current (newShapes request)
+  combine (ShapeAdditions first) (ShapeAdditions second) =
+    fmap ShapeAdditions (combine @(ListConstriction (Sensitivity Node)) @(List Node) first second)
 
 -- A function that takes a request for a number and returns the number that it
 -- names, or `Nothing` where the request is open.
@@ -545,3 +547,26 @@ takeClosed geometry = case geometry of
 
 🧶set_optional_view_box :: (Feed (Maybe ViewBox), Feed Container) -> Sensitivity Container -> Unravelled (Sensitivity (Maybe ViewBox), Sensitivity Container)
 🧶set_optional_view_box _ request = Unravel (viewBoxRequest request)
+
+-- A function that takes the path of a node in a drawing, as the index of a
+-- child at each level, and returns the request that is `exactly` the current
+-- value of that node and leaves the rest of the drawing open. A path that
+-- leads to no node gives an open request.
+exactlyAt :: List Int -> Container -> Sensitivity Container
+exactlyAt path container = case path of
+  [] -> exactly container
+  index : rest -> anyContainer { children = Sensitivity.List (exactlyChild index rest container.children) }
+
+exactlyChild :: Int -> List Int -> List Node -> ListConstriction (Sensitivity Node)
+exactlyChild index rest nodes = case nodes of
+  [] -> AnyRemainder
+  node : more ->
+    if index > 0 then Prepend anything (exactlyChild (index - 1) rest more)
+    else Prepend (exactlyInside rest node) AnyRemainder
+
+exactlyInside :: List Int -> Node -> Sensitivity Node
+exactlyInside path node = case path of
+  [] -> exactly node
+  _ -> case node of
+    ContainerNode container -> Sensitivity.Types.Node.ContainerNode (exactlyAt path container)
+    _ -> anything

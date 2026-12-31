@@ -18,7 +18,9 @@ pub use geometry::GeometryCheck;
 #[cfg(not(target_os = "wasi"))]
 pub use geometry::GeometryTask;
 use knot_workbench::{
-    traversal::{ConstructorRule, Lashing, Request, SourceEditor},
+    traversal::{
+        ConstructorRule, Data, Lashing, OutputRequest, PreparedContext, Request, SourceEditor,
+    },
     unravel::{EditError, EditLimits},
 };
 pub use preview::PreviewRequest;
@@ -166,18 +168,125 @@ impl Editor {
     }
 
     pub fn apply_whip(&mut self, drawing: &mut Drawing, edit: &crate::whips::WhipEdit) -> Value {
-        let result = self.apply_request(drawing, &edit.snapshot, Lashing::default(), |render| {
-            let whip = render
-                .whips
-                .get(edit.index)
-                .ok_or("Unknown drawing control.")?;
-            whip.owned_by(edit.key.as_ref())?;
-            Ok((whip.binding.clone(), whip.request(edit.value)?))
+        // `apply_request` refuses the edit while a preview is open.
+        if self.active_preview.is_none() {
+            drawing.refresh();
+        }
+        let located = drawing
+            .check_snapshot(&edit.snapshot)
+            .and_then(|render| self.ready_whip(render, edit.index, edit.key.as_ref()));
+        let result = located.and_then(|(whip, _)| {
+            self.apply_request(drawing, &edit.snapshot, Lashing::default(), |_| {
+                Ok((whip.binding.clone(), whip.request(edit.value)?))
+            })
         });
         match result {
             Ok(()) => json!({"ok":true}),
             Err(reason) => json!({"ok":false,"reason":reason}),
         }
+    }
+
+    /// The current value of a fancy whip for the selected object: the value of
+    /// the slider for which the binding fits the request of the whipping
+    /// function. `value` is null where no value of the slider does.
+    pub fn whip_value(&mut self, drawing: &Drawing, at: &crate::whips::WhipObject) -> Value {
+        let result = drawing
+            .check_snapshot(&at.snapshot)
+            .and_then(|render| self.fancy_value(render, at));
+        match result {
+            Ok(value) => json!({"ok":true,"value":value}),
+            Err(reason) => json!({"ok":false,"reason":reason}),
+        }
+    }
+    fn fancy_value(
+        &mut self,
+        render: &crate::drawing::Render,
+        at: &crate::whips::WhipObject,
+    ) -> Result<Option<i64>, String> {
+        let (whip, context) = self.ready_whip(render, at.index, Some(&at.key))?;
+        let module = render.snapshot.graph.entry().program.canonical.name.join(".");
+        let expression = whip.fitting_values(&module)?;
+        let context = context.ok_or("This control has a value of its own.")?;
+        let limits = EditLimits::default();
+        let mut found = self
+            .ready_engine()?
+            .evaluate(&render.snapshot, &context, &expression, "List Int", limits)
+            .map_err(edit_error)?;
+        let mut fitting = vec![];
+        while let Data::Constructor(_, mut fields) = found {
+            let (Some(rest), Some(Data::Literal(knot_core::Literal::Int(n)))) =
+                (fields.pop(), fields.pop())
+            else {
+                break;
+            };
+            fitting.push(i64::from(n));
+            found = rest;
+        }
+        // Every value fits: the request of the whipping function does not
+        // depend on the slider. Some values can fit together, e.g. where the
+        // function limits the value.
+        if fitting.len() == whip.positions() {
+            return Err(format!("{} does not change the selected object.", whip.label));
+        }
+        Ok(fitting.first().copied())
+    }
+    fn ready_engine(&mut self) -> Result<&SourceEditor, String> {
+        if self.engine.is_none() {
+            self.engine = Some(new_engine().map_err(|e| e.to_string())?);
+        }
+        Ok(self.engine.as_ref().unwrap())
+    }
+    /// The whip `index` of `render`, ready to make requests for the object
+    /// `key`. For a fancy whip, the function also locates the object in the
+    /// binding of the whip, and returns the context that it used.
+    fn ready_whip(
+        &mut self,
+        render: &crate::drawing::Render,
+        index: usize,
+        key: Option<&String>,
+    ) -> Result<(crate::whips::Slider, Option<PreparedContext>), String> {
+        let whip = render.whips.get(index).ok_or("Unknown drawing control.")?;
+        whip.owned_by(key)?;
+        let mut whip = whip.clone();
+        if !whip.fancy {
+            return Ok((whip, None));
+        }
+        let takes = whip.whipping()?.takes.clone();
+        let key = render.source_key(key.ok_or("Select an object first.")?)?;
+        let path = key.iter().map(usize::to_string).collect::<Vec<_>>().join(", ");
+        let module = render.snapshot.graph.entry().program.canonical.name.join(".");
+        let object = Request {
+            expression: format!("DrawingUnravel.exactlyAt [{path}] {module}.program"),
+            type_name: "Sensitivity Types.Container".into(),
+        };
+        let object = OutputRequest {
+            output: "program",
+            request: &object,
+        };
+        let engine = self.ready_engine()?;
+        let context = engine.context(&render.snapshot).map_err(edit_error)?;
+        let found = engine
+            .locate(
+                &render.snapshot,
+                &context,
+                object,
+                &whip.binding,
+                &takes,
+                EditLimits::default(),
+            )
+            .map_err(edit_error)?;
+        if found.arrived == 0 {
+            let mut reason = format!(
+                "{}: no part of {} was found for the selected object",
+                whip.label, whip.binding
+            );
+            if !found.stopped.is_empty() {
+                reason.push_str(&format!(" ({})", found.stopped.join("; ")));
+            }
+            return Err(reason + ".");
+        }
+        whip.located = Some(found.request.expression);
+        Ok((whip, Some(context)))
     }
 
     fn apply_request(
@@ -551,3 +660,7 @@ mod integration_tests {
 mod coverage_tests;
 #[cfg(test)]
 mod kept_scene_tests;
+#[cfg(test)]
+mod locate_tests;
+#[cfg(test)]
+mod fancy_whip_tests;

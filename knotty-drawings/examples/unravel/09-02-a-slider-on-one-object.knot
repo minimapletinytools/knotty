@@ -9,7 +9,7 @@ module Story where
 import KnottyDrawings
 import Types
 
-@whip(OnNode bar (IntSlider "Dots" 1 8))
+#whip(OnNode bar (IntSlider "Dots" 1 8))
 count :: Int
 count = 4
 

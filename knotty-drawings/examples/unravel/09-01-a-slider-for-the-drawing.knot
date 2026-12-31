@@ -8,7 +8,7 @@ module Story where
 import KnottyDrawings
 import Types
 
-@whip(IntSlider "Dots" 1 8)
+#whip(IntSlider "Dots" 1 8)
 count :: Int
 count = 4
 

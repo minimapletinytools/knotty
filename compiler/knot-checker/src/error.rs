@@ -118,6 +118,17 @@ pub enum TypeErrorKind {
     /// A `Constriction` instance without `fits` whose two types are not
     /// records with the same field names (spec §10.7).
     NoFieldwiseConstriction { reason: String },
+    /// More type arguments (`f @Int`) than the name takes. `inferred` is true
+    /// for a name that is polymorphic but has no signature: its type
+    /// variables have no order, so it takes no type arguments.
+    TooManyTypeArguments {
+        expected: usize,
+        actual: usize,
+        inferred: bool,
+    },
+    /// A type argument on an expression that is not the name of a function,
+    /// a value or a constructor: `(f x) @Int`.
+    TypeArgumentOnExpression,
     /// A typed hole (`_` in expression position) — always an error, reported
     /// with the type the surrounding code expects there.
     Hole { expected: String },

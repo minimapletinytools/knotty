@@ -116,7 +116,7 @@ mod tests {
 -- sizes
 data Size = Small | Large Int
 
-@cleat(\"width\")
+#cleat(\"width\")
 width :: Float
 width = 12.5
 
@@ -190,7 +190,7 @@ area height = width * height + 1
         // The inferred type of `label` changes.
         assert!(!kept("label = \"wide\"", "label = 1"));
         assert!(!kept("Large Int", "Large Float"));
-        assert!(!kept("@cleat(\"width\")", "@cleat(\"breadth\")"));
+        assert!(!kept("#cleat(\"width\")", "#cleat(\"breadth\")"));
         assert!(!kept("width :: Float\n", ""));
         assert!(!kept("label = \"wide\"", "label = \"wide\"\n\nextra = 1"));
         // Refused although the interface is the same: only the definitions

@@ -65,7 +65,7 @@ fn spans() -> &'static Result<HashMap<String, (usize, usize)>, String> {
     })
 }
 
-/// `@story("Group")` or `@story("Group", "Description")`: the group and its optional
+/// `#story("Group")` or `#story("Group", "Description")`: the group and its optional
 /// description. `None` when the definition is not a story.
 fn story_annotation(f: &CFnDef) -> Option<Result<(String, Option<String>), String>> {
     let annotation = f.annotations.iter().find(|a| a.key == "story")?;
@@ -79,8 +79,8 @@ fn story_annotation(f: &CFnDef) -> Option<Result<(String, Option<String>), Strin
             [group, about] => text(&group.node)
                 .zip(text(&about.node))
                 .map(|(group, about)| (group, Some(about)))
-                .ok_or_else(|| format!("Expected @story(\"Group\", \"Description\") on {}", f.name)),
-            _ => Err(format!("Expected @story(\"Group\", \"Description\") on {}", f.name)),
+                .ok_or_else(|| format!("Expected #story(\"Group\", \"Description\") on {}", f.name)),
+            _ => Err(format!("Expected #story(\"Group\", \"Description\") on {}", f.name)),
         },
         _ => Err(format!("Expected a story group on {}", f.name)),
     })
@@ -261,6 +261,26 @@ mod tests {
         assert_eq!(sections, ["section-left - 10", "section-right + 2"]);
     }
     #[test]
+    fn a_type_argument_is_part_of_the_label_of_its_name() {
+        let result = edit("type_arguments", &story("type_arguments"));
+        let mut labels = Vec::new();
+        let mut pending = vec![&result["graph"]];
+        while let Some(value) = pending.pop() {
+            match value {
+                serde_json::Value::Object(fields) => {
+                    let label = value["label"].as_str().filter(|label| label.contains('@'));
+                    labels.extend(label.map(|label| (label, value["kind"].as_str().unwrap())));
+                    pending.extend(fields.values());
+                }
+                serde_json::Value::Array(items) => pending.extend(items),
+                _ => {}
+            }
+        }
+        labels.sort();
+        assert_eq!(labels, [("fmap @Maybe @a", "call"), ("mempty @a", "value")]);
+    }
+
+    #[test]
     fn a_module_story_has_a_node_for_each_declaration() {
         let stories = catalog()["stories"].as_array().unwrap();
         let graph = &stories.iter().find(|s| s["group"] == "Modules").unwrap()["graph"];
@@ -301,9 +321,9 @@ mod tests {
         let numbers = stories.iter().find(|s| s["graph"]["definition"] == "numbers").unwrap();
         assert!(numbers["description"].is_null());
         let original = story("numbers");
-        let described = original.replace(r#"@story("Values")"#, r#"@story("Values", "Literals.")"#);
+        let described = original.replace(r#"#story("Values")"#, r#"#story("Values", "Literals.")"#);
         assert_eq!(edit("numbers", &described)["description"], "Literals.");
-        let malformed = original.replace(r#"@story("Values")"#, r#"@story("Values", 3)"#);
+        let malformed = original.replace(r#"#story("Values")"#, r#"#story("Values", 3)"#);
         assert_eq!(edit("numbers", &malformed)["ok"], false);
     }
 }

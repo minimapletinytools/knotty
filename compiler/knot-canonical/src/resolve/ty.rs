@@ -10,7 +10,7 @@
 use std::collections::HashSet;
 
 use knot_syntax::ast::ty::{Constraint, Type, TypeSignature};
-use knot_syntax::span::Span;
+use knot_syntax::span::{Span, Spanned};
 
 use crate::ast::{CConstraint, CType, CTypeSignature, Ref};
 use crate::env::Env;
@@ -130,7 +130,32 @@ pub fn resolve_signature(
     span: Span,
     errors: &mut Vec<CanonError>,
 ) -> CTypeSignature {
+    if let Some(binders) = &sig.forall {
+        let mut used = Vec::new();
+        for constraint in &sig.constraints {
+            constraint.args.iter().for_each(|a| a.collect_vars(&mut used));
+        }
+        sig.ty.collect_vars(&mut used);
+        // The variables of a class are in scope in the signatures of its methods.
+        for name in used
+            .into_iter()
+            .filter(|name| !binders.contains(name) && !env.type_var_in_scope(name))
+        {
+            errors.push(CanonError::new(
+                CanonErrorKind::TypeVariableNotInScope {
+                    name,
+                    unbound_by_forall: true,
+                },
+                span,
+            ));
+        }
+    }
     CTypeSignature {
+        vars: sig
+            .quantified_vars()
+            .into_iter()
+            .filter(|name| !env.type_var_in_scope(name))
+            .collect(),
         constraints: sig
             .constraints
             .iter()
@@ -138,6 +163,58 @@ pub fn resolve_signature(
             .collect(),
         ty: resolve_type(env, &sig.ty, span, errors),
     }
+}
+
+/// Gives each wildcard `_` in `ty` a name of its own: `_0`, `_1`. No type
+/// variable of a source starts with `_`. An alias that uses its parameter
+/// twice then repeats one wildcard, and does not turn it into two.
+fn name_wildcards(ty: &mut Type, next: &mut usize) {
+    let mut rename = |name: &mut String| {
+        if name == "_" {
+            *name = format!("_{next}");
+            *next += 1;
+        }
+    };
+    match ty {
+        Type::Var(name) => rename(name),
+        Type::VarApp(name, args) => {
+            rename(name);
+            args.iter_mut().for_each(|a| name_wildcards(a, next));
+        }
+        Type::Named(_, args) | Type::Tuple(args) => {
+            args.iter_mut().for_each(|a| name_wildcards(a, next));
+        }
+        Type::Fn(a, b) => {
+            name_wildcards(a, next);
+            name_wildcards(b, next);
+        }
+        Type::Unit => {}
+    }
+}
+
+/// Resolves a type argument (`f @T`). Reports each variable of `T` that is not
+/// in scope, other than a wildcard.
+pub fn resolve_type_argument(
+    env: &Env,
+    ty: &Spanned<Type>,
+    errors: &mut Vec<CanonError>,
+) -> Spanned<CType> {
+    let mut ty = ty.clone();
+    name_wildcards(&mut ty.node, &mut 0);
+    let mut vars = Vec::new();
+    ty.node.collect_vars(&mut vars);
+    for name in vars {
+        if !name.starts_with('_') && !env.type_var_in_scope(&name) {
+            errors.push(CanonError::new(
+                CanonErrorKind::TypeVariableNotInScope {
+                    name,
+                    unbound_by_forall: false,
+                },
+                ty.span,
+            ));
+        }
+    }
+    Spanned::new(ty.span, resolve_type(env, &ty.node, ty.span, errors))
 }
 
 /// Every `Type::Var` name appearing anywhere in `ty`, for the unbound type

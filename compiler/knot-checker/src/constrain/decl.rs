@@ -66,7 +66,10 @@ fn collect_refs(expr: &CExpr, pick: &dyn Fn(&Ref) -> Option<String>, out: &mut H
             out.extend(pick(op));
             go(&e.node, out);
         }
-        CExpr::Negate(e) | CExpr::FieldAccess(e, _) | CExpr::Annotated(_, e) => go(&e.node, out),
+        CExpr::Negate(e)
+        | CExpr::FieldAccess(e, _)
+        | CExpr::Annotated(_, e)
+        | CExpr::TypeApp(e, _) => go(&e.node, out),
         CExpr::If(c, t, e) => {
             go(&c.node, out);
             go(&t.node, out);
@@ -301,6 +304,8 @@ fn rigid_var(
 /// interface obligations (see `DeclaredScheme`).
 fn build_declared(sub: &mut Substitution, sig: &CTypeSignature) -> (TypeVarId, DeclaredScheme) {
     let mut rigids = HashMap::new();
+    let names = sig.vars.clone();
+    let rigid_vars = names.iter().map(|name| rigid_var(sub, &mut rigids, name)).collect();
     let expected_ty = instantiate_rigid(sub, &sig.ty, &mut rigids);
     let given = sig
         .constraints
@@ -319,9 +324,14 @@ fn build_declared(sub: &mut Substitution, sig: &CTypeSignature) -> (TypeVarId, D
             )
         })
         .collect();
-    let mut rigid_vars: Vec<_> = rigids.into_values().collect();
-    rigid_vars.sort();
-    (expected_ty, DeclaredScheme { rigid_vars, given })
+    (
+        expected_ty,
+        DeclaredScheme {
+            rigid_vars,
+            names,
+            given,
+        },
+    )
 }
 
 /// Same walk as `instantiate_rigid`, but for a context that needs genuinely
@@ -439,19 +449,24 @@ pub(crate) fn constructor_scheme(
     field_types: &[CType],
 ) -> crate::ty::Scheme {
     let mut vars = HashMap::new();
+    // The result names every variable, in the order in which type arguments
+    // give them: that of the parameters of a data type, or of the head of a
+    // data instance.
+    let result_ty = instantiate_flexible(sub, result, &mut vars);
+    let mut names = Vec::new();
+    result.collect_vars(&mut names);
+    let quantified = names.iter().map(|name| vars[name]).collect();
     let field_tys: Vec<TypeVarId> = field_types
         .iter()
         .map(|t| instantiate_flexible(sub, t, &mut vars))
         .collect();
-    let result_ty = instantiate_flexible(sub, result, &mut vars);
     let ctor_ty = field_tys
         .iter()
         .rev()
         .fold(result_ty, |acc, &f| sub.fresh_bound(Structure::Fn(f, acc)));
-    let mut quantified: Vec<_> = vars.into_values().collect();
-    quantified.sort();
     crate::ty::Scheme {
         vars: quantified,
+        specified: true,
         constraints: vec![],
         ty: ctor_ty,
     }
@@ -584,6 +599,9 @@ fn constrain_group_chain<R>(
         for (&i, (header_ty, typed_pattern)) in group.iter().zip(headers) {
             let b = &bindings[i];
             scope.push();
+            if let Some((_, d)) = declared.get(&i) {
+                scope.type_vars = d.names.iter().cloned().zip(d.rigid_vars.iter().copied()).collect();
+            }
             let mut body_constraints = Vec::new();
             let typed_params: Vec<TypedPattern> = b
                 .params
@@ -592,6 +610,9 @@ fn constrain_group_chain<R>(
                 .collect();
             let typed_body = constrain_expr(sub, scope, b.body, &mut body_constraints);
             scope.pop();
+            if declared.contains_key(&i) {
+                scope.type_vars.clear();
+            }
             let inferred = typed_params.iter().rev().fold(typed_body.ty, |acc, p| {
                 sub.fresh_bound(Structure::Fn(p.ty, acc))
             });
@@ -758,7 +779,7 @@ fn constrain_instance(
                     .map(|ty| (ty, c.interface.clone()))
             })
             .collect();
-        let (body_constraint, body) = constrain_method_body_against(sub, method, expected);
+        let (body_constraint, body) = constrain_method_body_against(sub, method, expected, rigids.clone());
         let mut given = context.clone();
         given.extend(constraints.clone());
         method_constraints.push(Constraint::Given {
@@ -770,6 +791,7 @@ fn constrain_instance(
             name: method.name.clone(),
             scheme: Scheme {
                 vars: method_vars,
+                specified: true,
                 constraints,
                 ty: expected,
             },
@@ -810,6 +832,7 @@ fn constrain_defaults(
             method_vars.push(ty);
             vars.insert(name.clone(), VarBinding::Ty(ty));
         }
+        let class_vars = iface.vars.iter().cloned().zip(method_vars.iter().copied()).collect();
         let class_args = crate::predicate::pack(sub, method_vars.clone());
         let mut given = vec![(class_args, iface.name.clone())];
         let expected = build(sub, &sig.ty, &mut vars, &mut |sub, name| {
@@ -822,7 +845,7 @@ fn constrain_defaults(
                 given.push((v, c.interface.clone()));
             }
         }
-        let (body_constraint, body) = constrain_method_body_against(sub, default, expected);
+        let (body_constraint, body) = constrain_method_body_against(sub, default, expected, class_vars);
         method_constraints.push(Constraint::Given {
             level,
             given: given.clone(),
@@ -832,6 +855,7 @@ fn constrain_defaults(
             name: default.name.clone(),
             scheme: Scheme {
                 vars: method_vars,
+                specified: true,
                 constraints: given,
                 ty: expected,
             },
@@ -843,13 +867,16 @@ fn constrain_defaults(
 }
 
 /// Constrains one method's params and body against `expected_ty`, the same
-/// way a signed binding's body is checked against its signature.
+/// way a signed binding's body is checked against its signature. `type_vars`
+/// are the type variables in scope in the body.
 fn constrain_method_body_against(
     sub: &mut Substitution,
     method: &CFnDef,
     expected_ty: TypeVarId,
+    type_vars: HashMap<String, TypeVarId>,
 ) -> (Constraint, TypedExpr) {
     let mut scope = LocalScope::new();
+    scope.type_vars = type_vars;
     scope.push();
     let mut body_constraints = Vec::new();
     let typed_params: Vec<TypedPattern> = method
@@ -945,6 +972,7 @@ pub fn constrain_program(sub: &mut Substitution, decls: &[Spanned<CDecl>]) -> Co
                 SchemeKey::TopLevel(b.names[0].clone()),
                 Scheme {
                     vars: d.rigid_vars.clone(),
+                    specified: true,
                     constraints: d.given.clone(),
                     ty,
                 },

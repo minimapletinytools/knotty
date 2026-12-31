@@ -252,13 +252,14 @@ impl Editor {
             return Err("Invalid picker session.".into());
         }
         let render = drawing.check_snapshot(&snapshot)?;
-        let whip = render.whips.get(index).ok_or("Unknown drawing control.")?;
-        whip.owned_by(key.as_ref())?;
-        if whip.value.is_none() {
+        // The located request stays that of the source at the start of the
+        // preview: every update starts from that source.
+        let (whip, context) = self.ready_whip(render, index, key.as_ref())?;
+        if whip.value.is_none() && !whip.fancy {
             return Err(format!("{} cannot be edited right now.", whip.label));
         }
-        let target = PreviewTarget::Whip(whip.clone());
-        self.preview_open(drawing, session, snapshot, vec![], target, Value::Null, vec![], String::new(), None, started)
+        let target = PreviewTarget::Whip(whip);
+        self.preview_open(drawing, session, snapshot, vec![], target, Value::Null, vec![], String::new(), context, started)
     }
     #[allow(clippy::too_many_arguments)]
     fn preview_open(

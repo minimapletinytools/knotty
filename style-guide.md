@@ -25,7 +25,7 @@ rules should be fixed, not kept for compatibility.
 
 ## Unravel rules
 
-A function that can be attached with `@unravel` starts with 🧶. Nothing else
+A function that can be attached with `#unravel` starts with 🧶. Nothing else
 does.
 
 | The rule is for | Its name | Examples |
@@ -62,8 +62,16 @@ constructors are what to do next.
 | --- | --- |
 | `Unravel s` | Ask `s` of the inputs |
 | `Splice` | Replace the call itself with the printed, materialized request |
-| `Snag` | This cannot be done here. A `@splice` use on the way back is replaced, or the request is sent to another input |
+| `Snag` | This cannot be done here. A `#splice` use on the way back is replaced, or the request is sent to another input |
 
+- Where a rule asks nothing of a value, it answers `anything`, not a constructor
+  with `anything` in every field: `Sensitivity.Main.Point.Any`, not
+  `Sensitivity.Main.Point.Point { x = anything, y = anything }`. This applies
+  where the two accept the same values, which is the case for a record, a tuple
+  and any other type with one constructor. For a type with several
+  constructors, `Circle anything anything` still asks for a `Circle`, so keep
+  it where the rule needs one. See the open request law in
+  [Unravel laws](unravel-design.md#unravel-laws).
 - Write a rule's answers natively. Where the working-out is naturally in
   `Maybe`, finish with `orSnag`, which turns `Nothing` into `Snag`.
 - A rule that takes a callback decides what the callback's `Splice` means.
@@ -110,6 +118,7 @@ is no current value to adjust.
 | --- | --- | --- |
 | constraint | constriction | For the unravel idea. The type checker's own "constraint", meaning a class requirement such as `Eq a =>`, is a different thing and keeps its name. |
 | `...Back`, `back` | 🧶 for a rule, `rule` for a rule passed as an argument, `...Unravel` for a module | |
+| control, whipping handle | becket | For the handle of a whip |
 | `...Request` as a type name | `...Constriction` | "Request" is for values |
 | seed | default | For the starting value of something being created |
 | replace, fail (as a rule's answer) | splice, snag | |
@@ -124,26 +133,27 @@ settled.
 | --- | --- |
 | tension, slack, taut | Evaluation order, or whether a field is under demand |
 | tug | A rope-themed replacement for "request" |
-| stock | `@stock`, a per-function override of `Default` |
+| stock | `#stock`, a per-function override of `Default` |
 
 ## Annotations
 
-A mark with no value is written bare: `@lasher`. Arguments must follow the
-name directly, so `@cleat (e)` marks the expression `(e)`.
+A mark with no value is written bare: `#lasher`. Arguments must follow the
+name directly, so `#cleat (e)` marks the expression `(e)`.
 
 | Annotation | On | Meaning |
 | --- | --- | --- |
-| `@unravel(🧶rule)` | A function or instance method | The rule that unravels it |
-| `@whip(control)` | A top-level binding | A control the application binds to that value |
-| `@position(x, y)` | An expression or definition | Where its knot sits in Tangle |
-| `@story("Group")`, `@story("Group", "Description")` | A definition | Lists it in the Tangle storybook, with the description shown above its source |
-| `@lasher`, `@lasher("name")` | A function | A request that names it may have it lashed on right after a cleat, or written as a call to make a new value. Unnamed, its name is the function's |
-| `@belay` | A definition | Its source is read-only: nothing inside it is edited, and an edit that would land there is a snag |
-| `@splice` | A definition | A use of it may be replaced by the printed request when unravelling through it snags |
-| `@cleat`, `@cleat("name")` | An expression or definition | The only place a lash goes: right after it. On a definition, every use of it is a cleat. A cleat with a name is only used by a request that asks for that name |
+| `#unravel(🧶rule)` | A function or instance method | The rule that unravels it |
+| `#whip(becket)` | A top-level binding | A becket that the application binds to that value |
+| `#position(x, y)` | An expression or definition | Where its knot sits in Tangle |
+| `#story("Group")`, `#story("Group", "Description")` | A definition | Lists it in the Tangle storybook, with the description shown above its source |
+| `#lasher`, `#lasher("name")` | A function | A request that names it may have it lashed on right after a cleat, or written as a call to make a new value. Unnamed, its name is the function's |
+| `#belay` | A definition | Its source is read-only: nothing inside it is edited, and an edit that would land there is a snag |
+| `#splice` | A definition | A use of it may be replaced by the printed request when unravelling through it snags |
+| `#cleat`, `#cleat("name")` | An expression or definition | The only place a lash goes: right after it. On a definition, every use of it is a cleat. A cleat with a name is only used by a request that asks for that name |
 
-Whip controls are named for what the control is (`IntSlider`, `ScaleHandle`),
-and their anchors for where it appears (`OnNode`, `OnNodes`).
+The handle of a whip is called a **becket**. Beckets are named for what they are
+(`IntSlider`, `ScaleHandle`). Anchors are named for where the becket appears
+(`OnNode`, `OnNodes`).
 
 ## Tangle vocabulary
 

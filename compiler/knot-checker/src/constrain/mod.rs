@@ -40,6 +40,8 @@ pub enum Constraint {
     Lookup {
         span: Span,
         reference: Ref,
+        /// The types that type arguments (`f @Int`) give, in order.
+        type_args: Vec<(Span, TypeVarId)>,
         expected: TypeVarId,
     },
     /// The `let`-bound counterpart of `Lookup`, keyed by the binding's own
@@ -48,6 +50,8 @@ pub enum Constraint {
     LookupLocal {
         span: Span,
         key: TypeVarId,
+        /// As for `Lookup`.
+        type_args: Vec<(Span, TypeVarId)>,
         expected: TypeVarId,
     },
     And(Vec<Constraint>),
@@ -74,6 +78,11 @@ pub enum Constraint {
         fields: Vec<(String, TypeVarId)>,
         result: TypeVarId,
         complete: bool,
+    },
+    /// An error that constraint generation finds.
+    Invalid {
+        span: Span,
+        kind: crate::error::TypeErrorKind,
     },
     /// A typed hole: always an error, reported with its solved type.
     Hole {
@@ -145,6 +154,7 @@ impl Constraint {
                 | Self::Lookup { .. }
                 | Self::LookupLocal { .. }
                 | Self::Install(_)
+                | Self::Invalid { .. }
                 | Self::Field { .. }
                 | Self::RecordFields { .. }
                 | Self::Hole { .. } => {}
@@ -186,7 +196,10 @@ pub struct LetMember {
 /// at each instantiation instead.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DeclaredScheme {
+    /// In the order in which type arguments give them.
     pub rigid_vars: Vec<TypeVarId>,
+    /// The names of `rigid_vars`.
+    pub names: Vec<String>,
     pub given: Vec<(TypeVarId, String)>,
 }
 
@@ -231,11 +244,14 @@ impl LocalBinding {
 #[derive(Debug, Default)]
 pub struct LocalScope {
     frames: Vec<HashMap<String, LocalBinding>>,
+    /// The type variables that a type argument can name, each with the type
+    /// it stands for: those of the enclosing signature, instance head or class.
+    pub type_vars: HashMap<String, TypeVarId>,
 }
 
 impl LocalScope {
     pub fn new() -> Self {
-        LocalScope { frames: Vec::new() }
+        LocalScope::default()
     }
 
     pub fn push(&mut self) {

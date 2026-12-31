@@ -93,6 +93,54 @@ pub(super) fn as_sensitivity(
     }
     Ok(converts(probes, ty, leaf)?.then(|| format!("Prelude.toSensitivity {request}")))
 }
+/// The conversion of `as_sensitivity` for a traversal that locates
+/// (`locate.rs`), which also converts the following requests:
+///
+/// | Request | Result |
+/// | --- | --- |
+/// | a tuple of requests for the parts of a tuple | the `Sensitivity` request that holds the converted request of each part |
+/// | any other, where `current` is an expression for the value that the request is for | `exactly` of that value |
+///
+/// An unravel such as `🧶fst` returns a tuple of requests of different types,
+/// for which the Prelude has no instance. Returns `None` where a part does
+/// not convert and `current` is `None`.
+pub(super) fn located_sensitivity(
+    probes: &mut Probes,
+    request: &str,
+    ty: &Ty,
+    leaf: &Ty,
+    current: Option<&str>,
+) -> Result<Option<String>, EditError> {
+    if let Some(converted) = as_sensitivity(probes, request, ty, leaf)? {
+        return Ok(Some(converted));
+    }
+    if let (Ty::Tuple(requests), Ty::Tuple(leaves)) = (ty, leaf) {
+        if requests.len() == leaves.len() && matches!(leaves.len(), 2 | 3) {
+            let names = |kind: &str| {
+                (0..leaves.len())
+                    .map(|i| format!("{request}{kind}{i}"))
+                    .collect::<Vec<_>>()
+            };
+            let (parts, values, wanted) = (names("Part"), names("Value"), names("Wanted"));
+            let constructor = format!("Sensitivity.Tuple{0}.Tuple{0}", leaves.len());
+            let mut result = format!("Just ({constructor} {})", wanted.join(" "));
+            for i in (0..leaves.len()).rev() {
+                let value = current.map(|_| values[i].as_str());
+                let Some(converted) =
+                    located_sensitivity(probes, &parts[i], &requests[i], &leaves[i], value)?
+                else {
+                    return Ok(None);
+                };
+                result = format!("({converted}) >>= (\\{} -> {result})", wanted[i]);
+            }
+            if let Some(current) = current {
+                result = format!("(\\{} -> {result}) ({current})", group(&values));
+            }
+            return Ok(Some(format!("(\\{} -> {result}) {request}", group(&parts))));
+        }
+    }
+    Ok(current.map(|current| format!("Just (Prelude.exactly ({current}))")))
+}
 /// Returns true if the program has the instance `ToSensitivity request
 /// value`: the checker resolves it for the two types
 /// (`knot_checker::annotation::unravel::converts_to_sensitivity`).
@@ -472,7 +520,17 @@ impl Walker<'_> {
         }
         let aggregate = self.source_value(&site)?;
         let value = Ty::from_value(aggregate.value_type());
-        if site.whole != Whole::Yes && !exact(request_type, &leaf) {
+        // A request that an edit makes for the whole value names parts that the
+        // object does not come from: locate the projected part alone.
+        if self.locating.is_some() {
+            let flat = self.flat_request(request.clone(), request_type.clone())?;
+            let (request, ty) = flat.ok_or(EditError::RuleFailed)?;
+            if let Some((request, output)) =
+                self.lift_request(&path, &aggregate, &value, &leaf, &request, &ty)?
+            {
+                return Ok(Ok((site, request, output)));
+            }
+        } else if site.whole != Whole::Yes && !exact(request_type, &leaf) {
             if let Some((request, output)) =
                 self.lift_request(&path, &aggregate, &value, &leaf, request, request_type)?
             {
@@ -512,7 +570,8 @@ impl Walker<'_> {
     /// `value`, that holds `request` for the part that `path` selects, and
     /// the type of that request. Returns `None` for a request that does not
     /// convert to a `Sensitivity` request and for a value whose type has no
-    /// `Sensitivity` instance.
+    /// `Sensitivity` instance. A traversal that locates converts every request
+    /// (`located_sensitivity`).
     fn lift_request(
         &mut self,
         path: &[projections::Projection],
@@ -525,8 +584,13 @@ impl Walker<'_> {
         if self.sensitivity_problem(value).is_some() {
             return Ok(None);
         }
-        let Some(conversion) = as_sensitivity(&mut self.probes, "request", request_type, leaf)?
-        else {
+        let conversion = if self.locating.is_some() {
+            let part = projections::render("current".into(), path, None)?;
+            located_sensitivity(&mut self.probes, "request", request_type, leaf, Some(&part))?
+        } else {
+            as_sensitivity(&mut self.probes, "request", request_type, leaf)?
+        };
+        let Some(conversion) = conversion else {
             return Ok(None);
         };
         let requested = self.sensitivity_requests();

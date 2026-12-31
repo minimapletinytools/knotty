@@ -664,7 +664,7 @@ impl Lower<'_> {
                     )
                 {
                     self.derived_method(inst, name, o)
-                } else if let (Some(fieldwise), "fits" | "materialize") =
+                } else if let (Some(fieldwise), "fits" | "materialize" | "combine") =
                     (&inst.fieldwise, name.as_str())
                 {
                     self.fieldwise_method(fieldwise, name, o)

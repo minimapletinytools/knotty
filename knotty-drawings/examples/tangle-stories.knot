@@ -3,15 +3,15 @@ module TangleStories where
 import qualified Map as M
 import qualified String
 
-@story("Start Here")
+#story("Start Here")
 primitives :: (Int, Float, String, Bool)
 primitives = (42, 3.14, "linen", True)
 
-@story("Start Here")
+#story("Start Here")
 calling_functions :: Int -> String -> (Int, Int, String)
 calling_functions n word = (negate n, max n 4, String.replace "l" "r" word)
 
-@story("Start Here")
+#story("Start Here")
 defining_functions :: Int -> Int
 defining_functions n =
     let
@@ -20,36 +20,40 @@ defining_functions n =
         both x = increment (double x)
     in both n
 
-@story("Start Here")
+#story("Start Here")
 slubbing :: Int -> Int
 slubbing x = x |> (+) 1 |> (*) 2 |> subtract 3
 
-@story("Start Here")
+#story("Start Here")
 operator_sections :: List Int -> List Int
 operator_sections xs = map (+ 2) (map (10 -) xs)
 
-@story("Start Here")
+#story("Start Here", "A type argument is part of the label of the name that it follows.")
+type_arguments :: forall a. (Show a, Monoid a) => a -> String
+type_arguments x = show (mempty @a) <> maybe "" id (fmap @Maybe @a show (Just x))
+
+#story("Start Here")
 conditionals :: Int -> String
 conditionals n = if n > 0 then "positive" else "not positive"
 
-@story("Start Here")
+#story("Start Here")
 pattern_matching :: List Int -> Int
 pattern_matching xs = case xs of
     [] -> 0
     [x] -> x
     first : second : _ -> first + second
 
-@story("Start Here")
+#story("Start Here")
 higher_order_functions :: List Int -> List Int
 higher_order_functions xs =
     let twice f x = f (f x)
     in map (twice (\x -> x * 2)) xs
 
-@story("Start Here")
+#story("Start Here")
 recursion :: Int -> Int
 recursion n = if n <= 1 then 1 else n * recursion (n - 1)
 
-@story("Start Here")
+#story("Start Here")
 monadic_do :: Maybe Int -> Maybe Int -> Maybe Int
 monadic_do first second = do
     a <- first
@@ -57,120 +61,120 @@ monadic_do first second = do
     let total = a + b
     pure (total * 2)
 
-@story("Values")
+#story("Values")
 numbers :: (Int, Float)
 numbers = (0x10, 2.5)
 
-@story("Values")
+#story("Values")
 grouped_numbers :: (Int, Float)
 grouped_numbers = ((({- warp -} 0x10)), (2.5))
 
-@story("Values")
+#story("Values")
 text_and_booleans :: (String, Bool)
 text_and_booleans = ("linen", True)
 
-@story("Values")
+#story("Values")
 lists_and_tuples :: List (Int, String)
 lists_and_tuples = [(1, "warp"), (2, "weft")]
 
-@story("Values")
+#story("Values")
 long_text :: String
 long_text = "Over two, under one, and over two again until the row is done"
 
-@story("Functions")
+#story("Functions")
 inferred_swap x y = (y, x)
 
-@story("Functions")
+#story("Functions")
 named_call :: Int -> Int
 named_call x = max x 4
 
-@story("Functions")
+#story("Functions")
 named_callsites :: Int -> (Int, Int)
 named_callsites n =
     let twice x = x + x
     in (twice n, twice 4)
 
-@story("Functions")
+#story("Functions")
 operators :: Int -> Int -> Int
 operators a b = a + b * 3
 
-@story("Functions")
+#story("Functions")
 infix_function :: Int -> Int -> Int
 infix_function a b = a `max` b
 
-@story("Functions")
+#story("Functions")
 qualified_infix :: String -> M.Map String Int -> Bool
 qualified_infix key table = key `M.member` table
 
-@story("Functions")
+#story("Functions")
 infix_callback :: (Int -> Int -> Int) -> Int -> Int -> Int
 infix_callback choose a b = a `choose` b
 
-@story("Functions")
+#story("Functions")
 composed_functions :: String -> Int
 composed_functions = String.length |>> max 1
 
-@story("Functions")
+#story("Functions")
 dollar_and_dot :: List Int -> Int
 dollar_and_dot xs = sum . map (+ 1) $ reverse xs
 
-@story("Functions")
+#story("Functions")
 called_lambda :: Int -> Int
 called_lambda n = (\x -> x + 1) n
 
-@story("Functions")
+#story("Functions")
 unused_parameter :: Int -> Int -> Int
 unused_parameter a _ = a
 
-@story("Functions")
+#story("Functions")
 composed_callbacks :: (Int -> Int) -> (Int -> Int) -> Int -> Int
 composed_callbacks f g = f |>> g |>> (\x -> x + 1)
 
-@story("Functions")
+#story("Functions")
 composed_expression_argument :: Int -> Int -> Int -> Int
 composed_expression_argument a b = negate |>> max (a + b)
 
-@story("Functions")
+#story("Functions")
 piped_expression_argument :: Int -> Int -> Int -> Int
 piped_expression_argument a b x = x |> negate |> max (a + b)
 
-@story("Functions")
+#story("Functions")
 positioned_composition_stage :: (Int -> Int) -> Int -> Int
-positioned_composition_stage f = f |>> @position(8, 8) negate |>> max 1
+positioned_composition_stage f = f |>> #position(8, 8) negate |>> max 1
 
-@story("Functions")
+#story("Functions")
 qualified_call :: String -> Int
 qualified_call word = String.length word
 
-@story("Functions")
+#story("Functions")
 function_value :: Int -> Int -> Int
 function_value = (+)
 
-@story("Functions")
+#story("Functions")
 partial_application :: Int -> Int
 partial_application = max 4
 
-@story("Functions")
+#story("Functions")
 function_input :: (Int -> Int) -> Int -> Int
 function_input f x = f x
 
-@story("Functions")
+#story("Functions")
 captured_lambda :: Int -> List Int -> List Int
 captured_lambda offset xs = map (\x -> x + offset) xs
 
-@story("Functions")
+#story("Functions")
 slub_chain :: List Int -> List Int
 slub_chain xs = xs |> reverse |> take 3
 
-@story("Functions")
+#story("Functions")
 pipeline_with_lambda :: Int -> Int
 pipeline_with_lambda x = x |> \n -> n + 1
 
-@story("Branches and patterns")
+#story("Branches and patterns")
 conditional :: Bool -> String
 conditional bright = if bright then "gold" else "indigo"
 
-@story("Branches and patterns")
+#story("Branches and patterns")
 else_if_chain :: Int -> Int
 else_if_chain n =
     if n < 0 then 0
@@ -180,90 +184,90 @@ else_if_chain n =
 
 data Stitch = Knit Int | Purl
 
-@story("Branches and patterns")
+#story("Branches and patterns")
 constructor_values :: List Stitch
 constructor_values = [Knit 3, Purl]
 
-@story("Branches and patterns")
+#story("Branches and patterns")
 constructor_function :: Int -> Stitch
 constructor_function n = Knit n
 
-@story("Branches and patterns")
+#story("Branches and patterns")
 constructor_as_value :: Int -> Stitch
 constructor_as_value = Knit
 
-@story("Branches and patterns")
+#story("Branches and patterns")
 constructor_callback :: List Int -> List Stitch
 constructor_callback counts = map Knit counts
 
-@story("Branches and patterns")
+#story("Branches and patterns")
 case_arms :: Stitch -> Int
 case_arms stitch = case stitch of
     Knit count -> count
     Purl -> 0
 
-@story("Branches and patterns")
+#story("Branches and patterns")
 pattern_inputs :: (Int, Int) -> Int
 pattern_inputs (x, y) = x + y
 
-@story("Branches and patterns")
+#story("Branches and patterns")
 list_patterns :: List Int -> Int
 list_patterns xs = case xs of
     [] -> 0
     first : _ -> first
 
-@story("Branches and patterns")
+#story("Branches and patterns")
 list_spine_pattern :: List (Maybe Int) -> Int
 list_spine_pattern xs = case xs of
     first : Just second : third : rest -> second
     [only] -> 0
     _ -> 0
 
-@story("Branches and patterns")
+#story("Branches and patterns")
 fixed_length_pattern :: List Int -> Int
 fixed_length_pattern items = case items of
     [a, b] -> a + b
     _ -> 0
 
-@story("Branches and patterns")
+#story("Branches and patterns")
 incomplete_case :: Maybe Int -> Int
 incomplete_case value = case value of
     Just n -> n
 
-@story("Branches and patterns")
+#story("Branches and patterns")
 unreachable_case :: Maybe Int -> Int
 unreachable_case value = case value of
     Just n -> n
     Nothing -> 0
     Just 1 -> 1
 
-@story("Branches and patterns")
+#story("Branches and patterns")
 aliased_pattern :: List Int -> List Int
 aliased_pattern xs = case xs of
     ones@(1 : _) -> ones
     _ -> []
 
-@story("Branches and patterns")
+#story("Branches and patterns")
 nested_alias_pattern :: (Maybe Int, Int) -> List (Maybe Int) -> Int
 nested_alias_pattern (pair@(inner@(Just n), m)) ((head@first) : rest) = n + m
 
-@story("Branches and patterns")
+#story("Branches and patterns")
 nested_tuple_pattern :: Maybe (Int, Int) -> Int
 nested_tuple_pattern pair = case pair of
     Just (x, y) -> x + y
     Nothing -> 0
 
-@story("Branches and patterns")
+#story("Branches and patterns")
 nested_list_pattern :: List (Maybe Int) -> List (Maybe Int)
 nested_list_pattern values = case values of
     all@(Just n : rest) -> if n > 0 then all else rest
     _ -> []
 
-@story("Recursion")
+#story("Recursion")
 self_recursion :: Int -> Int
 self_recursion n = if n <= 0 then 0 else 1 + self_recursion (n - 1)
 
-@story("Recursion")
+#story("Recursion")
 local_self_recursion :: List Int -> Int
 local_self_recursion xs =
     let count items = case items of
@@ -271,7 +275,7 @@ local_self_recursion xs =
             _ : rest -> 1 + count rest
     in count xs
 
-@story("Recursion")
+#story("Recursion")
 mutual_recursion :: Int -> Bool
 mutual_recursion n =
     let
@@ -279,7 +283,7 @@ mutual_recursion n =
         odd k = if k <= 0 then False else even (k - 1)
     in even n
 
-@story("Recursion")
+#story("Recursion")
 recursive_values :: (a -> a) -> a
 recursive_values f =
     let
@@ -287,13 +291,13 @@ recursive_values f =
         y = x
     in x
 
-@story("Branches and patterns")
+#story("Branches and patterns")
 literal_patterns :: String -> Bool
 literal_patterns name = case name of
     "wool" -> True
     _ -> False
 
-@story("Branches and patterns")
+#story("Branches and patterns")
 patterns_without_names :: Maybe Int -> (Int, Int) -> Int
 patterns_without_names value pair = case value of
     Nothing -> 0
@@ -303,7 +307,7 @@ patterns_without_names value pair = case value of
         (_, 0) -> 3
         _ -> 4
 
-@story("Branches and patterns")
+#story("Branches and patterns")
 nested_case :: Maybe (Maybe Int) -> Int
 nested_case value = case value of
     Just inner -> case inner of
@@ -311,37 +315,37 @@ nested_case value = case value of
         Nothing -> 1
     Nothing -> 0
 
-@story("Branches and patterns")
+#story("Branches and patterns")
 lambda_pattern :: List (Int, Int) -> List Int
 lambda_pattern pairs = map (\(a, b) -> a + b) pairs
 
-@story("Do blocks")
+#story("Do blocks")
 pattern_bind :: Maybe (Int, Int) -> Maybe Int
 pattern_bind pair = do
     (a, b) <- pair
     pure (a + b)
 
-@story("Do blocks")
+#story("Do blocks")
 monadic_bind :: Maybe Int -> Maybe Int
 monadic_bind mx = do
     x <- mx
     pure (x + 1)
 
-@story("Do blocks")
+#story("Do blocks")
 sequence_without_values :: Maybe Int -> Maybe Int -> Maybe Int
 sequence_without_values first second = do
     first
     second
     Just 3
 
-@story("Do blocks")
+#story("Do blocks")
 discard_and_let :: Maybe Int -> Maybe Int
 discard_and_let action = do
     action
     let n = 4
     pure n
 
-@story("Do blocks")
+#story("Do blocks")
 grouped_do_let :: Int -> Maybe Int
 grouped_do_let margin = do
     let
@@ -349,14 +353,14 @@ grouped_do_let margin = do
         margin = 4
     pure total
 
-@story("Do blocks")
+#story("Do blocks")
 sequential_do_lets :: Int -> Maybe Int
 sequential_do_lets margin = do
     let total = margin + 1
     let margin = 4
     pure total
 
-@story("Do blocks")
+#story("Do blocks")
 effect_only_binds :: Maybe Int -> Maybe Int
 effect_only_binds action = do
     _ <- action
@@ -364,19 +368,19 @@ effect_only_binds action = do
     used <- action
     pure used
 
-@story("Do blocks")
+#story("Do blocks")
 monadic_then :: Maybe Int -> Maybe Int -> Maybe Int
 monadic_then first second = first >> second
 
-@story("Do blocks")
+#story("Do blocks")
 bind_operator :: Maybe Int -> (Int -> Maybe Int) -> Maybe Int
 bind_operator m f = m >>= f >>= (\x -> Just (x + 1))
 
-@story("Do blocks")
+#story("Do blocks")
 reverse_bind_operator :: Maybe Int -> (Int -> Maybe Int) -> Maybe Int
 reverse_bind_operator m f = f =<< m
 
-@story("Do blocks")
+#story("Do blocks")
 nested_do :: Maybe Int -> Maybe Int
 nested_do m = do
     x <- m
@@ -385,43 +389,43 @@ nested_do m = do
         pure (z + x)
     pure (x + y)
 
-@story("Do blocks")
+#story("Do blocks")
 io_actions :: IO Unit
 io_actions = do
     line <- getLine
     putStrLn line
     print (String.length line)
 
-@story("Do blocks")
+#story("Do blocks")
 final_expression :: Maybe Int
 final_expression = do
     Just 3
 
-@story("Layout")
-@position(24, 18)
+#story("Layout")
+#position(24, 18)
 positioned_node :: Int -> Int
-positioned_node x = x + @position(32, 12) 4
+positioned_node x = x + #position(32, 12) 4
 
-@story("Layout")
+#story("Layout")
 computed_position :: Int -> Int
-computed_position x = x + @position(x, 12) 1
+computed_position x = x + #position(x, 12) 1
 
-@story("Values")
+#story("Values")
 unary_minus_and_unit :: Int -> (Int, Unit)
 unary_minus_and_unit n = (-n, ())
 
-@story("Bindings")
+#story("Bindings")
 grouped_reference :: Int -> Int -> List Int -> List Int
 grouped_reference offset spare xs =
     map (\x -> let spare = x + x in spare + (offset)) xs
 
-@story("Bindings")
+#story("Bindings")
 shared_binding :: Int -> (Int, Int)
 shared_binding x =
     let doubled = x * 2
     in (doubled, doubled + 1)
 
-@story("Bindings")
+#story("Bindings")
 binding_group :: Int -> Int
 binding_group width =
     let
@@ -429,56 +433,56 @@ binding_group width =
         margin = 4
     in total
 
-@story("Bindings")
+#story("Bindings")
 pattern_binding :: (Int, Int) -> Int
 pattern_binding pair =
     let (warp, weft) = pair
     in warp + weft
 
-@story("Bindings")
+#story("Bindings")
 local_function :: Int -> List Int -> List Int
 local_function offset xs =
     let shift n = n + offset
     in map shift xs
 
-@story("Bindings")
+#story("Bindings")
 discarded_binding :: Int -> Int
 discarded_binding n =
     let _ = n + 1
     in n
 
-@story("Bindings")
+#story("Bindings")
 nested_shadow :: Int -> (Int, Int)
 nested_shadow n = (n, (let n = 4 in n + 1))
 
 data Point = Point { x :: Float, y :: Float }
 data Canvas = Canvas { origin :: Point }
 
-@story("Records")
+#story("Records")
 record_literal :: Float -> Point
 record_literal x = Point { x = x, y = 12 }
 
-@story("Records")
+#story("Records")
 field_read :: Point -> Float
 field_read p = p.x
 
-@story("Records")
+#story("Records")
 record_update :: Point -> Point
 record_update p = p { y = p.x + 3 }
 
-@story("Records")
+#story("Records")
 nested_record_update :: Canvas -> Canvas
 nested_record_update c = c { origin = c.origin { y = 3 } }
 
-@story("Records")
+#story("Records")
 record_pattern :: Point -> Float
 record_pattern (Point { x, y }) = x + y
 
-@story("Records")
+#story("Records")
 nested_fields :: Canvas -> Float
 nested_fields canvas = canvas.origin.x
 
-@story("Compositions")
+#story("Compositions")
 woven_grid :: List (Int, Int, Int)
 woven_grid = do
     x <- [1, 2, 3]
@@ -486,21 +490,21 @@ woven_grid = do
     let weight = x + y
     pure (x, y, weight)
 
-@story("Compositions")
+#story("Compositions")
 thread_lengths :: Int -> List Stitch -> List Int
 thread_lengths scale stitches =
     map (\stitch -> case stitch of
         Knit n -> if n > 0 then n * scale else 0
         Purl -> scale) stitches
 
-@story("Compositions")
+#story("Compositions")
 nested_captures :: Int -> List Int -> List (List Int)
 nested_captures bias xs = map (\x -> map (\y -> x + y + bias) xs) xs
 
 point :: Float -> Float -> Point
 point x y = Point { x = x, y = y }
 
-@story("Compositions")
+#story("Compositions")
 cubic_point :: Point -> Point -> Point -> Point -> Float -> Point
 cubic_point a b c d t =
     let

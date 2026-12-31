@@ -11,7 +11,7 @@ today, and what does not, is shown one case at a time by the
 The migration tracked here until 2026-11-16 is finished: constructor and
 product rules run through the ordinary rule framework, materialization belongs
 to `Constriction` instances, generated callbacks return ordinary `Maybe`
-requests for one or several arguments, and `BodyRequest`, `@materialize` and
+requests for one or several arguments, and `BodyRequest`, `#materialize` and
 the decomposer registrations are removed. Those sections are deleted from this
 file.
 
@@ -40,21 +40,21 @@ described at the top of `tests/unravel_corpus.rs`. Also `tests/splice.rs` and
 
 - **A rule answers `Unravel`, `Splice` or `Snag`.**
 - **Read-only is one test** (`Walker::editable`): library source, and source
-  in a definition marked `@belay`. An edit that would land there is a snag.
+  in a definition marked `#belay`. An edit that would land there is a snag.
   Read-only source may read a value that is not read-only, and that value is
   edited.
 - **A splice happens only where it is written**: at a literal, at a call
-  whose rule answers `Splice`, or at a use of a `@splice` definition after a
+  whose rule answers `Splice`, or at a use of a `#splice` definition after a
   snag. A use is a call to it, or its name when it has no parameters. It must
   be written in source that can be edited, so a splice never bubbles.
 - **A snag** (`Walker::snag`) goes back up one level at a time. Under a rule
   argument that is not pinned yet, that argument is pinned and the whole
   request is unravelled again, so its rule may send the request to another
   input. When the rule has nowhere else to send it, unravelling has failed at
-  that call: a use of a `@splice` definition is replaced with its own
+  that call: a use of a `#splice` definition is replaced with its own
   request, and any other call has itself snagged, one level up.
-- **A lash goes only right after a cleat**: `@cleat (e)`, `@cleat("name")`,
-  a use of a definition marked `@cleat`, or `e |> cleat` from the Prelude.
+- **A lash goes only right after a cleat**: `#cleat (e)`, `#cleat("name")`,
+  a use of a definition marked `#cleat`, or `e |> cleat` from the Prelude.
   The request carries the lasher names it is willing to use, in order, and
   optionally patterns for cleat names (`SourceEditor::with_lashing`). When the unravel
   reaches a matching cleat the lashers are tried before anything inside the
@@ -70,7 +70,7 @@ described at the top of `tests/unravel_corpus.rs`. Also `tests/splice.rs` and
   ordinary edit, a value two branches share) is the ordinary unravel of the
   source with the lasher in it. Two branches that reach one cleat lash it
   once if they ask the same, and are refused if they do not.
-- **A lasher's name** is `@lasher("name")`, or the function's own name. The
+- **A lasher's name** is `#lasher("name")`, or the function's own name. The
   drawing library names each setter after the property it sets
   (`"stroke.width"`), and the editor sends the property being edited.
 - **A new list element** is written by a lasher that makes a value, if the
@@ -78,9 +78,9 @@ described at the top of `tests/unravel_corpus.rs`. Also `tests/splice.rs` and
 
 ### Known limits
 
-- **A `@splice` value is replaced before its neighbours are tried.** It has
+- **A `#splice` value is replaced before its neighbours are tried.** It has
   no inputs, so a snag inside it has failed at that use. In `mix ten shared`
-  with `ten` a `@splice` library value, `ten` is replaced; `shared` is not
+  with `ten` a `#splice` library value, `ten` is replaced; `shared` is not
   asked. Without the mark on `ten` the request goes to `shared`.
 - **A pin is by where the argument is written**, not by activation. An
   argument inside a function body is pinned for every call of that function.
@@ -102,22 +102,22 @@ described at the top of `tests/unravel_corpus.rs`. Also `tests/splice.rs` and
   after the setter (story `02-04`).
 - **A lasher that suits the cleat's type may still not be what was meant.**
   `set_fill` lashed onto a group answers a request for one child by changing
-  them all. In the drawing library `group` is `@cleat("transform")` for this
+  them all. In the drawing library `group` is `#cleat("transform")` for this
   reason: only a request that asks for that name uses it.
-- **`@cleat` with `@lasher` on one function is a checker warning**: each call
+- **`#cleat` with `#lasher` on one function is a checker warning**: each call
   a lash adds would itself be a cleat.
 - **A splice needs a request that materializes.** A `Sensitivity` request
   with an open part materializes where the type of the value, or the type of
   every open part, has a `Default` instance (§2, "Materializing a request that leaves a part
   open"). A request that does not materialize has nothing to print, so the
   use has snagged, one level up. Not built: finding
-  at check time that a `@splice` definition's type can never be printed.
+  at check time that a `#splice` definition's type can never be printed.
 - **A lasher whose `default` already is the request is written as
   `|> paint default`**, with the word `default` left in the source.
 - **What a request says about lashing is set on the engine**
   (`set_lashing`), not passed with each request. The editor sets it before
   every edit.
-- **A cleat or a `@splice` use inside a callback is not used.** Source there
+- **A cleat or a `#splice` use inside a callback is not used.** Source there
   is pinned.
 - **The lasher is written by editing text.** Whether parentheses are needed
   is decided from the neighbouring characters, and a new list element is
@@ -138,14 +138,14 @@ described at the top of `tests/unravel_corpus.rs`. Also `tests/splice.rs` and
   the rest can be offered to the next one.
 - **Half lashing, half unravelling.** A request at one cleat where a lasher
   can take part and the rest can be edited inside the cleat wants
-  `@cleat (shape 9) |> outline 4`. Refused today (corpus case 89; in case 78
+  `#cleat (shape 9) |> outline 4`. Refused today (corpus case 89; in case 78
   the outer cleat is passed over for the same reason). Needs the same thing:
   a lasher that is known to have taken part of the request.
   Both are refused for now to keep one rule: a lash takes everything that
   reaches the cleat, or it is not made. Supporting either is likely to bring
   more edge cases (the order of stacked lashers, what a shared value inside
   the cleat may do, which of several valid answers is chosen).
-- "Always splice": replacing a `@splice` use without unravelling through it.
+- "Always splice": replacing a `#splice` use without unravelling through it.
 - A whip that names its lashers.
 - Naming the Prelude's pipeline cleat (`e |> cleat` is the unnamed cleat).
 
@@ -333,8 +333,7 @@ Ideas, none decided:
   it. Which value to pick is arbitrary.
 - **Carry the condition as a limit on the edit.** In `if x > 5 then x else
   0`, unravelling into the `then` branch would know that `x` must stay above
-  5 and snag early. This needs requests that combine, which arbitrary `fits`
-  functions do not allow.
+  5 and snag early. This needs a request for "above 5" and a `combine` for it.
 
 ### Candidate: removing and replacing a lash
 
@@ -342,13 +341,13 @@ The engine can add a call to a pipeline with a lash. It cannot remove a call
 from a pipeline, and it cannot swap one call for another.
 
 ```knot
-program = @cleat (circle 120 80 30) |> set_stroke blue |> rotate 30
+program = #cleat (circle 120 80 30) |> set_stroke blue |> rotate 30
 
 -- removing the stroke
-program = @cleat (circle 120 80 30) |> rotate 30
+program = #cleat (circle 120 80 30) |> rotate 30
 
 -- replacing the stroke with a dash
-program = @cleat (circle 120 80 30) |> set_dash 4 |> rotate 30
+program = #cleat (circle 120 80 30) |> set_dash 4 |> rotate 30
 ```
 
 Replacing a lash is removing it and then lashing a different lasher at the
@@ -359,7 +358,7 @@ What works today:
 | Request | Result |
 | --- | --- |
 | A different argument for a call that is already there, e.g. a red stroke | The engine unravels through `set_stroke` and writes `set_stroke red` |
-| A value in place of the call, when the call's unravel returns `Splice` or its definition is `@splice` | The engine replaces the call and everything before it in the pipeline with a literal. `f |> g |> h` becomes `<literal> |> h`, so `f` is lost |
+| A value in place of the call, when the call's unravel returns `Splice` or its definition is `#splice` | The engine replaces the call and everything before it in the pipeline with a literal. `f |> g |> h` becomes `<literal> |> h`, so `f` is lost |
 | A different call in the same place, e.g. `set_dash 4` in place of `set_stroke blue` | Not supported |
 | No call in that place | Not supported |
 
@@ -371,7 +370,7 @@ Questions to answer before designing it:
   the call to go, or the engine needs to decide that a call whose result
   equals its last argument can go.
 - **Which calls may be removed.** A candidate: only a call to a function
-  marked `@lasher`, directly after a cleat, whose last argument has the type
+  marked `#lasher`, directly after a cleat, whose last argument has the type
   of its result. That is exactly what a lash writes, so the engine removes
   only what it could have added.
 - **Whether a lasher that now does nothing is removed without being asked.**
@@ -493,7 +492,7 @@ pinned as now, and open bodies only when that is refused. Not built.
 
 - A reference to a top-level value always edits the definition, never the one
   use. Detaching one shape from a shared size needs the definition marked
-  `@splice`, and then only happens on a snag.
+  `#splice`, and then only happens on a snag.
 - `if` always follows the branch that ran (§6, branch choice).
 - Replacement throws away the argument expressions (§7, wrapping).
 
@@ -915,7 +914,7 @@ Limits of what is built:
   request for their result is refused. `foldr` and `foldrWithKey` have none
   either, but the engine follows a request through their code.
 - **A `Map` written into source.** The engine has no source text for a new map,
-  so an edit that adds a map to a list or a constructor fails, and `@splice`
+  so an edit that adds a map to a list or a constructor fails, and `#splice`
   on a map is a snag. `Map.fromList` of the pairs would be the text.
 - **An error message for a `Map` with values that have no `Sensitivity`**, such
   as a tuple of four. The engine reports a `RegistrationError` with the name of
@@ -1771,9 +1770,9 @@ changes edits that the engine solves today by a snag and another input:
 | --- | --- | --- |
 | `upto xs n = take n xs`, whose companion asks `n` once `xs` is pinned; one element of `upto [1.0 + 1, 2.0, 3.0] n` | `n = (1)` | the literal loses its other elements |
 | `(upto ys n, ys)`, one element of the first and any three of the second | `n = (1)` | fails validation: the second use of `ys` changes |
-| a `@splice` function `two q = [q, q + 1]`, one element of its result | replaces the call | rewrites the body of `two` |
+| a `#splice` function `two q = [q, q + 1]`, one element of its result | replaces the call | rewrites the body of `two` |
 
-In a random batch of programs with such companions and `@splice` functions,
+In a random batch of programs with such companions and `#splice` functions,
 134 of 921 solved programs gave another edit and 41 failed.
 
 Two faults stand in the way as well:
@@ -1894,7 +1893,7 @@ and `🧶snd` returns `(Sensitivity a, s)`: a tuple literal takes each. `zip`, `
   candidate is validated against both, so an instance that widens a request
   fails validation.
 - **A conversion that answers `Nothing` is a snag** at the call, so a pin, a
-  `@splice` definition or a lash may still answer the request. The constant
+  `#splice` definition or a lash may still answer the request. The constant
   `conversions::UNANSWERED` holds this choice; `Unanswered::Fail` makes it a
   failure of the edit.
 - `RequestAdapter` and `SourceEditor::with_request_adapters` are removed. A
@@ -1975,11 +1974,10 @@ class Constriction s t where
 
 - The type of `anything` does not mention `t`, so a use does not determine the
   instance. GHC accepts such a method with `AllowAmbiguousTypes`, and a use
-  names the types with `TypeApplications`: `anything @s @t`. Knot has neither.
-  `@` in a Knot expression starts an annotation, as in `(@cleat x)`, so a type
-  argument needs its own syntax or a parsing rule. The body of a generic
-  function also has to name the type variables of its signature, which GHC
-  allows with `ScopedTypeVariables`.
+  names the types with `TypeApplications`: `anything @s @t`. Knot has type
+  arguments (language-spec-notes.md §6.4), and the Prelude can declare such a
+  method, as it does for `combine`. The body of a generic function names the
+  type variables of its signature with `forall`.
 - Without type arguments, a method can take a value of the type `t` to
   determine the instance: `open :: t -> s`.
 - Some request types lack one of the two requests:
@@ -2040,19 +2038,11 @@ with the request of one node keeps that request as it is.
 `exactly` closes every part of the value, so the request for the part names a
 value for an element that every node left open.
 
-A function that combines two `Sensitivity` requests for one type would
-replace the combination through a value and keep such an element open:
+`combine` (unravel-design.md §1) would replace the
+combination through a value and keep such an element open. The companion would
+snag where `combine` returns `Nothing`. `combine` exists, and the companion
+does not call it yet.
 
-| The two requests | The combined request |
-| --- | --- |
-| `Any` and a request `r` | `r` |
-| the same constructor | that constructor with the requests of each field combined |
-| two different constructors | none: the companion snags |
-| two scalar requests | the request, where both hold the same value or one is open; none where the values differ |
-| two list requests | the list request with the requests of each element combined |
-
-It needs a method of the `Sensitivity` instance of every type, which the
-compiler would generate with the instance. It is not built.
 
 ## 3. Callbacks
 
@@ -2183,13 +2173,14 @@ needs no reverse rule (see unravel-design.md §4). Still missing:
 
 ## 5. Whips
 
-`@whip` is implemented in the drawing application, not in the engine. The
+`#whip` is implemented in the drawing application, not in the engine. The
 engine parses the annotation and hands it over; the application evaluates the
-control, places it and turns a gesture into a request on the bound value.
+becket (the handle of the whip), places it and turns a gesture into a request on
+the annotated expression.
 
-Working today: `IntSlider` and `ScaleHandle` controls; `OnNode` and `OnNodes`
-anchors; a live preview for every whip through
-the same preview session as other edits.
+Working today: the `IntSlider` and `ScaleHandle` beckets; `Fancy` with an
+`IntSlider`; `OnNode` and `OnNodes` anchors; a live preview for every whip
+through the same preview session as other edits.
 
 Decided but not exercised: several whips on one expression are allowed.
 
@@ -2199,14 +2190,81 @@ Open:
   evaluation identity, so an application can resolve repeated or absent output
   occurrences and reject or refresh stale handles. Define evaluation
   dependencies before execution; do not introduce output cycles. With two
-  controls written, it is time to decide what is general and what is the
+  beckets written, it is time to decide what is general and what is the
   drawing library's own.
+- **Types for annotation values.** Do this soon. The checker does not type the
+  value of an annotation (language-spec-notes.md §15.5). A fancy whip needs it:
+  the types of the whipping function, the becket and the annotated
+  expression must agree.
+- **Fancy whips for more beckets.** The drawing application takes `Fancy` with
+  an `IntSlider` only. It finds the current value by trying every value of the
+  slider, which a `Float` becket such as `ScaleHandle` cannot do. The whipping
+  function must be a name: the application does not take an application such as
+  `object_center_dragger "x"`.
+- **Relative constrictions.** A request cannot express a change relative to the
+  current value, such as "1.5 times as wide". A `ScaleHandle` therefore
+  requests one absolute value. To scale several objects together, a program
+  binds the handle to one scale variable and multiplies by it in the code, as
+  `shapeScale` in the example drawing does.
+
+  To explore: give `fits` the original value, as `materialize` has it.
+
+  ```knot
+  class Constriction s t where
+    fits :: s -> t -> Maybe t -> Bool
+    materialize :: s -> Maybe t -> Maybe t
+  ```
+
+  `fits request value original` returns true if `value` fits `request` for a
+  value that was `original` before the edit. `original` is `Nothing` where no
+  value existed, e.g. for a new element of a list. An absolute request ignores
+  `original`. A value `v` that `materialize request original` returns fits:
+  `fits request v original` is true.
+
+  Open questions:
+  - **Which value is the original.** The engine edits and evaluates again
+    several times for one request (unravel-design.md §3). The original must
+    stay the value from before the first edit, for `fits` and `materialize`
+    alike. Otherwise the engine applies a relative request twice.
+  - **When the current value fits.** An unravel stops where the current value
+    fits the request. The original value does not fit "1.5 times as wide", so
+    the engine must pass the value and the original separately everywhere.
+  - **How a relative request unravels.** Making `x + 3` 1.5 times as large does
+    not make `x` 1.5 times as large. Each unravel needs the original output to
+    return a request for its input. The alternative is to convert a relative
+    request to an absolute one before the unravel starts, where the original is
+    known. `fits` then stays as it is.
+  - **What `combine` returns** for a relative and an absolute request for one
+    part. `combine` does not take the original.
+- **Locating a name that a callback captures.** A whip on `k` in
+  `map (\x -> x + k) xs` locates nothing, because the engine does not unravel
+  through a callback to a name that the callback captures.
+- **Locating through a nested callback.** The engine does not unravel from a
+  callback inside a callback to the argument of the outer one, e.g. `p` in
+  `map (\p -> map (\n -> n + p) ns) ps`. The located request leaves `p` open.
+- **Return `anything`, not a constructor with every field open.** Several
+  unravels break the open request law (unravel-design.md §2):
+  - `🧶set_fill` takes the paint out of a request for a fill and returns a
+    `Fill` with every field open, not `Sensitivity.Types.Fill.Any`. The other
+    unravels of `DrawingUnravel.knot` that go through `ofFill`, `ofStroke` or
+    `ofFont` build their requests in the same way.
+  - `toSensitivity` of a tuple of requests returns `Sensitivity.Tuple2.Tuple2`
+    for two open requests, not `Sensitivity.Tuple2.Any`.
+
+  A whip locating unravel from `exactly` an object does not meet the first
+  case, because that request leaves no field of the fill open. It treats a
+  tuple of open requests as open. A request that an application starts from
+  instead can meet the first case.
+
+  Check the unravels that the engine generates too. The engine does not rewrite
+  these requests, so each unravel needs the fix. Add a test that the request
+  for the untouched part is `Any`.
 - **Non-proportional scale handles.** `ScaleHandle` asks for a new value by
   proportion, which is only right when size is proportional to the bound
   value. Anything else needs a numeric solve.
-- **More controls.** A colour control (`09-06-a-colour-whip`) and a point
+- **More beckets.** A colour picker (`09-06-a-colour-whip`) and a point
   handle bound to two numbers (`09-05-a-position-handle`).
-- **Whips on local values.** `@whip` attaches to top-level bindings only
+- **Whips on local values.** `#whip` attaches to top-level bindings only
   (`09-07-a-whip-on-a-local`).
 - **Gestures that change their own frame.** A resize that also rescales the
   view can never follow the pointer, so the canvas refuses it
@@ -2227,7 +2285,7 @@ Open:
   which branch of a callback runs, so creation only reaches outputs on that
   branch. Lifting this needs the engine to try other branches, not a different
   default.
-- **`@stock(value)`** (V2, to consider). An annotation on a function that
+- **`#stock(value)`** (V2, to consider). An annotation on a function that
   overrides the default for its input, for when one type needs different
   starting values in different places. Deferred because `materialize`
   instances are ordinary code: they can call `default` but cannot see an
@@ -2364,7 +2422,7 @@ holds the code, the specification text and corpus cases `200` to `303`.
 
 What that build found, for whoever builds it again:
 
-- **One unravel per list function.** Each list function had one `@unravel`,
+- **One unravel per list function.** Each list function had one `#unravel`,
   typed on `ListConstriction`, and converted a positional request with a
   Prelude helper. Two unravels per function were not needed.
 - **The engine still knew the type by name.** It looked for an arrangement

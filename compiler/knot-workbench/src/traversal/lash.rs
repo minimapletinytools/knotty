@@ -4,7 +4,7 @@
 //! `e` becomes `e |> set_stroke default`, and the ordinary rule for
 //! `set_stroke` then routes the request to the new argument. Nothing here
 //! knows about any particular function. Candidates are the functions marked
-//! `@lasher`, by the names the request lists, in that order. A lash only
+//! `#lasher`, by the names the request lists, in that order. A lash only
 //! ever goes right after a cleat.
 //!
 //! Also here: what happens to a snag. See [`Walker::snag`].
@@ -88,7 +88,7 @@ pub(super) const MAX_SNAG_PINS: usize = 16;
 /// with `MAX_SNAG_PINS` inputs pinned.
 pub(super) const TOO_MANY_PINS: &str = "more than 16 inputs were pinned after snags";
 
-/// The name written in `@cleat("name")` or `@lasher("name")`.
+/// The name written in `#cleat("name")` or `#lasher("name")`.
 pub(super) fn annotation_name(annotations: &[knot_canonical::ast::CAnnotation], key: &str) -> Option<String> {
     annotations.iter().find(|a| a.key == key).and_then(|a| match &a.value.node {
         CExpr::StringLit(name) => Some(name.clone()),
@@ -104,7 +104,7 @@ pub(super) fn has(annotations: &[knot_canonical::ast::CAnnotation], key: &str) -
 
 impl Walker<'_> {
     /// The one test of whether unravel may change the source at `site`: it
-    /// is in the entry file and not in a definition marked `@belay`.
+    /// is in the entry file and not in a definition marked `#belay`.
     /// Library source and belayed source are the same thing to an edit.
     pub(super) fn editable(&self, site: &Site) -> bool {
         site.module == self.snapshot.graph.entry().program.canonical.name
@@ -164,10 +164,16 @@ impl Walker<'_> {
     /// - under a rule argument that is not pinned yet, that argument is
     ///   remembered, so the next attempt pins it and asks the rule again;
     /// - otherwise unravelling has failed at the call that was unravelled
-    ///   into. If that call is a use of a `@splice` definition written in
+    ///   into. If that call is a use of a `#splice` definition written in
     ///   source that can be edited, it is replaced with its own request.
     ///   If not, the call itself has snagged, one level up.
+    ///
+    /// A traversal that locates (`locate.rs`) pins and replaces nothing:
+    /// `Walker::stop_part` ends the part of the output that snagged.
     pub(super) fn snag(&mut self, site: &Site) -> Result<(), EditError> {
+        if self.locating.is_some() {
+            return Err(EditError::RuleFailed);
+        }
         let mut site = site.clone();
         loop {
             let depth = site.depth();
@@ -261,7 +267,7 @@ fn open(site: &Site) -> bool {
 }
 
 struct Lasher {
-    /// What a request calls it: `@lasher("name")`, or the function's name.
+    /// What a request calls it: `#lasher("name")`, or the function's name.
     name: String,
     reference: String,
     /// Arguments before the wrapped value; every argument for a maker.
@@ -293,7 +299,7 @@ fn arity(ty: &knot_canonical::ast::CType) -> usize {
     }
 }
 
-/// Every `@lasher` function the entry module can name, with the spelling to
+/// Every `#lasher` function the entry module can name, with the spelling to
 /// use there.
 fn lashers(snapshot: &ProjectSnapshot) -> Vec<Lasher> {
     let entry = &snapshot.graph.entry().program.canonical;
@@ -519,7 +525,7 @@ impl SourceEditor {
         }
     }
 
-    /// Unravel with no lashing. A snag that no `@splice` use takes pins the
+    /// Unravel with no lashing. A snag that no `#splice` use takes pins the
     /// rule input it came from and the request is unravelled again, so the
     /// rule may send it elsewhere. With `make`, a new list element is
     /// written by a maker the request names.

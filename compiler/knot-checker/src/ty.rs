@@ -36,6 +36,11 @@ pub enum Structure {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Scheme {
     pub vars: Vec<TypeVarId>,
+    /// True if type arguments (`f @Int`) may give the types of `vars`, in the
+    /// order of `vars`. True for a signature, a class method and a
+    /// constructor; false for an inferred type, whose variables have no order
+    /// that the source shows.
+    pub specified: bool,
     pub constraints: Vec<(TypeVarId, String)>,
     pub ty: TypeVarId,
 }
@@ -45,6 +50,7 @@ impl Scheme {
     pub fn monomorphic(ty: TypeVarId) -> Self {
         Scheme {
             vars: Vec::new(),
+            specified: false,
             constraints: Vec::new(),
             ty,
         }

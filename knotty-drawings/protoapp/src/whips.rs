@@ -23,6 +23,37 @@ pub struct Slider {
     pub min: i32,
     pub max: i32,
     pub value: Option<serde_json::Number>,
+    /// True if this is a fancy whip. `value` is `None`, because the value
+    /// depends on the selected object: `Editor::whip_value` returns it.
+    pub fancy: bool,
+    /// The whipping function of a fancy whip, or the reason that the
+    /// annotation has no usable one.
+    #[serde(skip)]
+    pub whipping: Option<Result<Whipping, String>>,
+    /// The located request of a fancy whip for the selected object, as source
+    /// text of the type `Whipping::takes` (`Editor::ready_whip`).
+    #[serde(skip)]
+    pub located: Option<String>,
+}
+
+/// The whipping function of a fancy whip (unravel-design.md §8), a function of
+/// the type `Int -> takes -> gives`. Every field is source text that names
+/// types and functions by their modules.
+#[derive(Clone)]
+pub struct Whipping {
+    function: String,
+    /// The type of the located request.
+    pub takes: String,
+    /// The type of the request for the binding.
+    gives: String,
+}
+
+/// A fancy whip and the object that it is asked about.
+#[derive(serde::Deserialize)]
+pub struct WhipObject {
+    pub snapshot: String,
+    pub index: usize,
+    pub key: String,
 }
 
 #[derive(serde::Deserialize)]
@@ -47,6 +78,15 @@ impl Slider {
     /// its binding directly; nothing is reversed through the drawing.
     pub fn request(&self, value: f64) -> Result<knot_workbench::traversal::Request, String> {
         use knot_workbench::traversal::Request;
+        if self.fancy {
+            self.in_range(value)?;
+            let whipping = self.whipping()?;
+            let located = self.located.as_ref().ok_or("Select an object first.")?;
+            return Ok(Request {
+                expression: format!("{} ({}) ({located})", whipping.function, value as i64),
+                type_name: whipping.gives.clone(),
+            });
+        }
         if self.kind == "scale" {
             if self.value.is_none() || !value.is_finite() || value <= 0.0 {
                 return Err(format!("{} requires a positive number.", self.label));
@@ -56,19 +96,46 @@ impl Slider {
                 type_name: "Sensitivity Float".into(),
             });
         }
-        if self.value.is_none()
-            || value.fract() != 0.0
-            || !(f64::from(self.min)..=f64::from(self.max)).contains(&value)
-        {
-            return Err(format!(
-                "{} requires a value from {} to {}.",
-                self.label, self.min, self.max
-            ));
+        if self.value.is_none() {
+            return Err(format!("{} cannot be edited right now.", self.label));
         }
+        self.in_range(value)?;
         Ok(Request {
             expression: format!("Sensitivity.Int (Just ({}))", value as i64),
             type_name: "Sensitivity Int".into(),
         })
+    }
+    fn in_range(&self, value: f64) -> Result<(), String> {
+        let range = f64::from(self.min)..=f64::from(self.max);
+        if value.fract() == 0.0 && range.contains(&value) {
+            return Ok(());
+        }
+        Err(format!(
+            "{} requires a value from {} to {}.",
+            self.label, self.min, self.max
+        ))
+    }
+    /// The number of values of this slider.
+    pub fn positions(&self) -> usize {
+        (i64::from(self.max) - i64::from(self.min) + 1) as usize
+    }
+    /// The whipping function of a fancy whip.
+    pub fn whipping(&self) -> Result<&Whipping, String> {
+        match &self.whipping {
+            Some(Ok(whipping)) => Ok(whipping),
+            Some(Err(reason)) => Err(format!("{}: {reason}", self.label)),
+            None => Err(format!("{} is not a fancy whip.", self.label)),
+        }
+    }
+    /// The expression for the list of the values of this slider for which the
+    /// binding fits the request of the whipping function.
+    pub fn fitting_values(&self, module: &str) -> Result<String, String> {
+        let whipping = self.whipping()?;
+        let located = self.located.as_ref().ok_or("Select an object first.")?;
+        Ok(format!(
+            "Prelude.filter (\\h -> Prelude.fits ({} h ({located})) {module}.{}) (Prelude.enumFromTo ({}) ({}))",
+            whipping.function, self.binding, self.min, self.max
+        ))
     }
 }
 
@@ -129,6 +196,9 @@ fn slider(e: &CExpr, binding: &str, program: &TypedProgram) -> Option<Slider> {
                 min: 0,
                 max: 0,
                 value: None,
+                fancy: false,
+                whipping: None,
+                located: None,
             });
         }
     }
@@ -158,7 +228,50 @@ fn slider(e: &CExpr, binding: &str, program: &TypedProgram) -> Option<Slider> {
         min,
         max,
         value: None,
+        fancy: false,
+        whipping: None,
+        located: None,
     })
+}
+
+/// The whipping function and the plain whip of `Fancy function whip`.
+fn fancy(e: &CExpr) -> Option<(&CExpr, &CExpr)> {
+    let CExpr::App(rest, whip) = e else {
+        return None;
+    };
+    match &rest.node {
+        CExpr::App(ctor, function) if drawing_ctor(&ctor.node, "Fancy") => {
+            Some((&function.node, &whip.node))
+        }
+        _ => None,
+    }
+}
+
+/// Check the parts of a fancy whip that the checker does not: it gives no type
+/// to the value of an annotation.
+fn whipping(function: &CExpr, whip: &Slider, program: &TypedProgram) -> Result<Whipping, String> {
+    if whip.keys.is_none() {
+        return Err("a fancy whip needs OnNode or OnNodes.".into());
+    }
+    if whip.kind != "slider" {
+        return Err("a fancy whip takes an IntSlider only.".into());
+    }
+    let CExpr::Var(Ref::TopLevel(name)) = function else {
+        return Err("the whipping function must be the name of a function in this file.".into());
+    };
+    let ty = ValueType::of_binding(program, name)
+        .map_err(|_| format!("{name} needs a signature with concrete types."))?;
+    let int = ValueType::Named(knot_core::prelude("Int"), vec![]);
+    if let ValueType::Function(value, rest) = ty {
+        if let (true, ValueType::Function(takes, gives)) = (*value == int, *rest) {
+            return Ok(Whipping {
+                function: format!("{}.{name}", program.canonical.name.join(".")),
+                takes: takes.source(),
+                gives: gives.source(),
+            });
+        }
+    }
+    Err(format!("{name} must take an Int and a located request."))
 }
 
 pub fn declared(program: &TypedProgram) -> Vec<Slider> {
@@ -166,6 +279,14 @@ pub fn declared(program: &TypedProgram) -> Vec<Slider> {
     for decl in &program.canonical.decls {
         let CDecl::Fn(f) = &decl.node else { continue };
         for a in f.annotations.iter().filter(|a| a.key == "whip") {
+            if let Some((function, plain)) = fancy(&a.value.node) {
+                if let Some(mut control) = slider(plain, &f.name, program) {
+                    control.fancy = true;
+                    control.whipping = Some(whipping(function, &control, program));
+                    whips.push(control);
+                }
+                continue;
+            }
             if let Some(control) = slider(&a.value.node, &f.name, program) {
                 let wanted = if control.kind == "scale" { "Float" } else { "Int" };
                 if ValueType::of_binding(program, &f.name)
@@ -226,6 +347,9 @@ pub fn read_values(
                 }
             }
             whip.keys = Some(keys);
+        }
+        if whip.fancy {
+            continue;
         }
         if let Ok(handle) = session.evaluate(&global(&whip.binding)) {
             match session.read_values().view(handle) {

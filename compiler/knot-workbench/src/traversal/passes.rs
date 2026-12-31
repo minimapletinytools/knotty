@@ -53,7 +53,7 @@ impl Walker<'_> {
     /// | `RuleFailed` at a cleat that a lasher has been written after | none: the lasher did not take the request | `None` |
     /// | any other, such as a runtime error or an expression that nests too deep | the next order | `None`: the caller reports the failure from before the passes |
     ///
-    /// If the edit of the first order replaces a use of a `@splice` definition
+    /// If the edit of the first order replaces a use of a `#splice` definition
     /// after a snag, also try the other order, and prefer its edit if it
     /// replaces none: unravelling comes before splicing.
     pub(super) fn solve_in_passes(
@@ -296,7 +296,7 @@ impl Walker<'_> {
                             ..s.clone()
                         }]
                     }
-                    // A use of a `@splice` value is itself what would be replaced.
+                    // A use of a `#splice` value is itself what would be replaced.
                     Some(f) if f.params.is_empty() && lash::has(&f.annotations, "splice") => {
                         self.hold_node(s);
                         return;
@@ -305,6 +305,7 @@ impl Walker<'_> {
                 }
             }
             CExpr::App(a, b) | CExpr::BinOp(_, a, b) => vec![s.child(a), s.child(b)],
+            CExpr::TypeApp(..) => vec![s.clone().without_type_arguments()],
             CExpr::Annotated(_, e)
             | CExpr::Negate(e)
             | CExpr::Section(_, _, e)
@@ -367,7 +368,7 @@ impl Walker<'_> {
                                 seen,
                             )
                     }
-                    // A use of a `@splice` value can be replaced where it is used.
+                    // A use of a `#splice` value can be replaced where it is used.
                     Some(f) => !lash::has(&f.annotations, "splice"),
                     None => true,
                 }
@@ -376,6 +377,7 @@ impl Walker<'_> {
             CExpr::Annotated(_, e)
             | CExpr::Negate(e)
             | CExpr::Section(_, _, e)
+            | CExpr::TypeApp(e, _)
             | CExpr::FieldAccess(e, _) => all(&mut std::iter::once(&**e)),
             CExpr::List(es) | CExpr::Tuple(es) => all(&mut es.iter()),
             CExpr::Record(_, fields) => all(&mut fields.iter().map(|(_, e)| e)),

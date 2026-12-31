@@ -444,7 +444,7 @@ impl Walker<'_> {
         let mut metadata = format!("{prefix}{metadata_helpers}{output}request :: {}\nrequest = undefined\nframe = (\\fun {} -> (hold ({applied}), {})) ({fnsource}) {}\n", request_type.source(), params.join(" "), group(&params), provided.join(" "));
         self.probes.declarations.clear();
         let initial = self.probes.call_plan(&metadata, args.len())?;
-        let (name, definition) = match &fun.expr.node {
+        let (name, definition) = match fun.expr.node.without_type_arguments() {
             CExpr::Ctor(r) => (reference(r, &fun.module), None),
             CExpr::Var(r)
                 if reference(r, &fun.module)
@@ -519,6 +519,13 @@ impl Walker<'_> {
         for (arg, ty) in args.iter_mut().zip(&plan.arguments) {
             arg.ty = Some(ty.clone());
         }
+        let definition = definition.map(|mut f| {
+            let actual = plan.arguments.iter().rev().fold(plan.output.clone(), |rest, arg| {
+                Ty::Function(Box::new(arg.clone()), Box::new(rest))
+            });
+            f.body = type_arguments::specialized_body(&f, Some(&actual));
+            f
+        });
         Ok(CheckedCall {
             fun,
             args,

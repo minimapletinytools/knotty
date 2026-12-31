@@ -14,12 +14,15 @@ pub struct ParseState<'a> {
     /// Reference column for the innermost open layout block. `None` means no layout
     /// constraint is active yet (e.g. before the first top-level declaration).
     pub indent: Option<u32>,
-    /// True while parsing the value expression of an annotation (`@name(...)` or
-    /// `@{...}`), at any depth — set only around those two call sites in
+    /// True while parsing a type argument (`f @(Maybe _)`), the one place where
+    /// a type may be the wildcard `_`.
+    pub(crate) in_type_argument: bool,
+    /// True while parsing the value expression of an annotation (`#name(...)` or
+    /// `#{...}`), at any depth — set only around those two call sites in
     /// `annotation.rs`, never inside the shared `expr_record_field`/
     /// `expr_record_field_list` helpers those reuse (which must stay unrestricted
     /// for plain record construction). `expr_atom` consults this to reject a
-    /// nested `@` anywhere inside an annotation's own value, since an unravel
+    /// nested `#` anywhere inside an annotation's own value, since an unravel
     /// function (or any other annotation value) has no node-graph representation
     /// of its own for a nested annotation to attach to.
     pub in_annotation_value: bool,
@@ -32,6 +35,7 @@ impl<'a> ParseState<'a> {
             pos: Cursor::start(),
             indent: None,
             in_annotation_value: false,
+            in_type_argument: false,
         }
     }
 
@@ -139,6 +143,16 @@ impl<'a> ParseState<'a> {
                 b')' | b']' | b'"' | b'\'' | b'_' => true,
                 b => b.is_ascii_alphanumeric() || !b.is_ascii(),
             }
+    }
+
+    /// True if an annotation starts at the cursor: a `#` with no token directly
+    /// before it, and a name or `{` directly after it. Any other `#` is an
+    /// operator character, so `a # b` and `a #+ b` are operators. GHC reads
+    /// `#name` by the same rule for `OverloadedLabels`.
+    pub(crate) fn at_annotation(&self) -> bool {
+        self.peek() == Some(b'#')
+            && (self.peek_at(1) == Some(b'{') || self.value_ident_at(1))
+            && !self.touches_previous_token()
     }
 
     /// Skip whitespace and comments (`--` line comments, nestable `{- -}` block
@@ -252,7 +266,7 @@ impl<'a> ParseState<'a> {
     /// Run `f` with `in_annotation_value` set, restoring the previous value
     /// afterward. Used only around the two spots in `annotation.rs` that parse
     /// an annotation's own value expression, so `expr_atom` can reject a nested
-    /// `@` anywhere within it (spec: annotation values, including pullback/
+    /// `#` anywhere within it (spec: annotation values, including pullback/
     /// unravel functions, cannot themselves carry annotations).
     pub fn with_no_nested_annotations<T>(
         &mut self,

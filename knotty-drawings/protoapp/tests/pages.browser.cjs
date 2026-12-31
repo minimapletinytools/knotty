@@ -274,6 +274,28 @@ async function checkLanternWaddle(page) {
     assert(await page.getByRole("navigation", { name: "Unravelling stories" }).isHidden());
     assert.equal(await listToggle.getAttribute("aria-expanded"), "false");
     // Every source edit is linted for line length, including ones the drawing makes.
+    // A fancy whip shows and changes the panes of the selected window alone.
+    await page.goto(base + "drawings/unravel-a-whip-on-one-window/");
+    await page.locator('#stage svg [data-key="2"]').first().waitFor();
+    const panes = page.getByRole("slider", { name: "Panes" });
+    const panesShown = value => page.waitForFunction(value => {
+      const range = document.querySelector('.drawing-slider input[type="range"]');
+      return range && !range.disabled && range.value === value;
+    }, value);
+    for (const [key, value] of [["1", "2"], ["2", "3"]]) {
+      await page.evaluate(key => select(key), key);
+      await panesShown(value);
+    }
+    await panes.evaluate(range => {
+      range.value = "5";
+      range.dispatchEvent(new Event("input", { bubbles: true }));
+      range.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await page.waitForFunction(() => document.querySelectorAll('#stage svg [data-key^="2."]').length === 6);
+    await panesShown("5");
+    const edited = await page.evaluate(async () =>
+      (await (await window.drawingGraphHost.request("/api/scene")).json()).source);
+    assert.deepEqual([...edited.matchAll(/^    [\[,].*panes = \(?(\d)\)? }$/gm)].map(m => m[1]), ["2", "5", "2"]);
     await page.goto(base + "unravel/?story=tidy-source-after-growth");
     assert(await page.getByRole("navigation", { name: "Unravelling stories" }).isHidden());
     const grown = page.frameLocator("#drawing");
@@ -404,7 +426,7 @@ async function checkLanternWaddle(page) {
     await page.goto(base + "tangle/?definition=incomplete_case");
     await page.getByText("⚠ Incomplete match").waitFor();
     const stories = page.locator("#stories a");
-    assert.equal(await stories.count(), 96);
+    assert.equal(await stories.count(), 97);
     await stories.filter({ hasText: "unreachable case" }).click();
     await page.getByText("⚠ Unreachable arm").waitFor();
     // Wheel zooms about the cursor; the middle button pans.

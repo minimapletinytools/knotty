@@ -2,7 +2,7 @@
 -- group: 4. Lists
 -- status: works
 -- try: Draw a circle. It is appended to the list literal as `circle 160 80 25`, the code a person
---   would write. circle is marked @lasher, so the engine may write a call to it for a new value.
+--   would write. circle is marked #lasher, so the engine may write a call to it for a new value.
 -- check: create circle - 160 80 25
 -- source: , circle (160.0) (80.0) (25.0)]
 module Story where

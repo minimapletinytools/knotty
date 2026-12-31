@@ -676,7 +676,7 @@ async function closeWhipPreview(keep) {
   return failed;
 }
 function scaleWhip(key) {
-  const index = key === null ? -1 : state.whips.findIndex(w => w.kind === "scale" && w.keys?.includes(key));
+  const index = key === null ? -1 : state.whips.findIndex(w => w.kind === "scale" && !w.fancy && w.keys?.includes(key));
   return index < 0 ? null : { index, whip: state.whips[index] };
 }
 function scaleFactor(drag, event) {
@@ -949,6 +949,29 @@ let savingWhip = false;
 // The slider being dragged. Redrawing the panel would replace it mid-drag.
 let sliding = null;
 
+// The value of a fancy whip depends on the selected object, and the server finds it
+// only when asked. Holds the answers for one object of one revision.
+let fancyValues = { of: null, answers: new Map() };
+function fancyValue(index, key) {
+  const of = JSON.stringify([state.snapshot, key]);
+  if (fancyValues.of !== of) fancyValues = { of, answers: new Map() };
+  const { answers } = fancyValues;
+  // A preview draws a new revision at every step: ask when it ends.
+  if (!answers.has(index) && paintPicker) return { pending: true };
+  if (!answers.has(index)) {
+    answers.set(index, { pending: true });
+    drawingRequest("/api/whip/value", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ snapshot: state.snapshot, index, key }) })
+      .then(response => response.json())
+      .catch(error => ({ ok: false, reason: error.message }))
+      .then(answer => {
+        answers.set(index, answer);
+        if (fancyValues.answers === answers && state.selected === key) renderProperties();
+      });
+  }
+  return answers.get(index);
+}
+
 function drawingControls(controls, title) {
   const section = document.createElement("section");
   section.className = "property-group drawing-controls";
@@ -961,7 +984,7 @@ function drawingControls(controls, title) {
     const row = document.createElement("div");
     row.className = "drawing-slider";
     const label = document.createElement("label");
-    if (whip.kind === "scale") {
+    if (whip.kind === "scale" && !whip.fancy) {
       // The canvas handle is the main control; this field sets the same value exactly.
       const input = document.createElement("input");
       input.type = "number"; input.min = "0"; input.step = "0.05";
@@ -979,6 +1002,8 @@ function drawingControls(controls, title) {
       section.append(row);
       return;
     }
+    const fancy = whip.fancy && state.whipsEditable ? fancyValue(index, key) : null;
+    const value = fancy ? fancy.value ?? null : whip.value;
     const range = document.createElement("input");
     const count = document.createElement("output");
     range.type = "range";
@@ -986,12 +1011,13 @@ function drawingControls(controls, title) {
     range.min = whip.min;
     range.max = whip.max;
     range.step = 1;
-    range.value = whip.value ?? whip.min;
-    range.disabled = savingWhip || !state.whipsEditable || whip.value === null;
+    range.value = value ?? whip.min;
+    // A fancy whip whose current value is outside the slider can still be moved.
+    range.disabled = savingWhip || !state.whipsEditable || (fancy ? !fancy.ok : value === null);
     label.htmlFor = range.id;
     label.textContent = whip.label;
     count.htmlFor.add(range.id);
-    count.value = whip.value ?? "Unavailable";
+    count.value = value ?? (fancy?.pending ? "…" : fancy?.ok ? "Outside the slider" : "Unavailable");
     // Each step previews live; letting go keeps it as one undo step.
     range.addEventListener("input", () => {
       count.value = range.value;
@@ -1014,6 +1040,12 @@ function drawingControls(controls, title) {
       }
     });
     row.append(label, count, range);
+    if (fancy?.reason) {
+      const reason = document.createElement("p");
+      reason.className = "drawing-slider-reason";
+      reason.textContent = fancy.reason;
+      row.append(reason);
+    }
     section.append(row);
   });
   return section;

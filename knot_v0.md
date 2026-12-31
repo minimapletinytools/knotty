@@ -72,7 +72,7 @@ cover reverse editing. The compiler loads the [bundled Prelude](compiler/knot-ca
 
 - The front end parses annotations, resolves names and retains metadata. General
   annotation value checking is deferred. The source editor
-  checks selected `@unravel` rules. Direct request-type matches, including
+  checks selected `#unravel` rules. Direct request-type matches, including
   polymorphic specializations, follow attachment order. Failure of the selected rule is final.
 - Functions, constructors, tuples and records use the same feed/request contract.
   Hosts can attach constructor and product rules.
@@ -130,7 +130,7 @@ cover reverse editing. The compiler loads the [bundled Prelude](compiler/knot-ca
   first-order call whose unravels do not take the type of its request converts the request once
   through one of these instances, so a `Sensitivity (List a)` request reaches the list unravels,
   which take `ListConstriction s`. A call with a callback converts no request.
-- The [drawing app](README.md#run-locally) implements `@whip` sliders
+- The [drawing app](README.md#run-locally) implements `#whip` sliders
   for top-level `Int` bindings. A slider can appear drawing-wide or on selection
   of a referenced output node. The app handles placement and Undo.
 - Process-local cross-edit identities and opt-in demand tracking are available

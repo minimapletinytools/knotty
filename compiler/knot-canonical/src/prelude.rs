@@ -408,6 +408,7 @@ fn add_module(prelude: &mut Prelude, name: &str, module: &Module) -> Result<(), 
         }
     };
     let fix_sig = |sig: &TypeSignature| TypeSignature {
+        forall: sig.forall.clone(),
         constraints: sig.constraints.clone(),
         ty: fix(&sig.ty),
     };
@@ -449,6 +450,7 @@ fn add_module(prelude: &mut Prelude, name: &str, module: &Module) -> Result<(), 
                         decl: index,
                         arity: fields.len(),
                         sig: TypeSignature {
+                            forall: None,
                             constraints: Vec::new(),
                             ty,
                         },
@@ -480,6 +482,7 @@ fn add_module(prelude: &mut Prelude, name: &str, module: &Module) -> Result<(), 
                             decl: index,
                             arity: fields.len(),
                             sig: TypeSignature {
+                                forall: None,
                                 constraints: Vec::new(),
                                 ty,
                             },

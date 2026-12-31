@@ -2,6 +2,7 @@
 //! Checked call frames select exact dictionary evidence; ordinary companion
 //! policies carry callback constraints.
 use super::*;
+use knot_checker::interface::table::instance_method_type;
 use knot_checker::{
     ast::TExpr,
     program::{DictExpr, EvidenceSite, ResolvedReference, TypedProgram},
@@ -105,6 +106,7 @@ impl Walker<'_> {
             CExpr::Annotated(_, e)
             | CExpr::Negate(e)
             | CExpr::Section(_, _, e)
+            | CExpr::TypeApp(e, _)
             | CExpr::FieldAccess(e, _) => pinned(e),
             CExpr::List(es) | CExpr::Tuple(es) => es.iter().all(pinned),
             CExpr::Record(_, fs) => fs.iter().all(|(_, e)| pinned(e)),
@@ -206,7 +208,9 @@ impl Walker<'_> {
                 fun = self.focus_callable(fun)?;
                 continue;
             }
-            match &fun.expr.node {
+            // A called function keeps its type arguments: the checked call
+            // needs them where nothing else gives the type.
+            match fun.expr.node.without_type_arguments() {
                 CExpr::App(_, _) | CExpr::BinOp(_, _, _) => {
                     let (f, mut prefix) = flatten(&fun);
                     if fun.locked {
@@ -235,6 +239,7 @@ impl Walker<'_> {
                         &mut args,
                         params,
                         body,
+                        None,
                         &fun.module,
                         ambient,
                     )?;
@@ -272,6 +277,7 @@ impl Walker<'_> {
                                 &mut args,
                                 &f.params,
                                 &f.body,
+                                f.signature.as_ref().map(|s| &s.node.ty),
                                 &g.module,
                                 ambient,
                             )?;
@@ -280,6 +286,10 @@ impl Walker<'_> {
                         // An annotation on a zero-parameter alias still belongs
                         // to that binding and must win before following its RHS.
                         if f.params.is_empty() && f.annotations.iter().all(|a| a.key != "unravel") {
+                            // The body does not hold the type arguments.
+                            if fun.ty.is_none() && matches!(fun.expr.node, CExpr::TypeApp(..)) {
+                                self.type_callable(context, &mut fun, &mut args, ambient)?;
+                            }
                             fun = Site {
                                 recipe: None,
                                 candidate_source: false,
@@ -288,7 +298,7 @@ impl Walker<'_> {
                                 synthetic: false,
                                 projections: vec![],
                                 module: g.module,
-                                expr: Arc::new(f.body),
+                                expr: Arc::new(type_arguments::specialized_body(&f, fun.ty.as_ref())),
                                 scope: 0,
                                 locked: fun.locked,
                                 fixed: fun.fixed,
@@ -316,11 +326,16 @@ impl Walker<'_> {
         args: &mut Vec<Site>,
         params: &[Spanned<CPattern>],
         body: &Spanned<CExpr>,
+        declared: Option<&knot_canonical::ast::CType>,
         module: &[String],
         ambient: &str,
     ) -> Result<Site, EditError> {
         self.type_callable(context, &mut fun, args, ambient)?;
         let mut output = fun.ty.clone().unwrap();
+        let body = match declared {
+            Some(declared) => type_arguments::specialized(body.clone(), declared, &output),
+            None => body.clone(),
+        };
         let scope = self.scopes.len();
         self.scopes.push(self.scopes[fun.scope].clone());
         for (param, arg) in params.iter().zip(args.drain(..params.len())) {
@@ -334,7 +349,7 @@ impl Walker<'_> {
             module: module.to_vec(),
             scope,
             ty: Some(output),
-            ..fun.child(body)
+            ..fun.child(&body)
         })
     }
     /// Keep the original aggregate's checked callable/argument specialization
@@ -435,6 +450,7 @@ impl Walker<'_> {
         else {
             return unsupported("selected callable needs a concrete instance dictionary");
         };
+        let actual = Ty::read(&mut query.substitution.clone(), callable.ty).ok();
         let found = self.find_declaration(head, |program| {
             let instance = program
                 .instances
@@ -443,12 +459,16 @@ impl Walker<'_> {
             let CDecl::Instance(decl) = &program.canonical.decls[instance.declaration].node else {
                 return None;
             };
-            let f = decl.methods.iter().find(|f| f.name == *method)?;
+            let mut f = decl.methods.iter().find(|f| f.name == *method)?.clone();
+            let declared = instance_method_type(interface, method, &decl.targets);
+            if let (Some(declared), Some(actual)) = (declared, &actual) {
+                f.body = type_arguments::specialized(f.body, &declared, actual);
+            }
             let name = GlobalName {
                 module: program.canonical.name.clone(),
                 name: method.clone(),
             };
-            Some((name, f.clone()))
+            Some((name, f))
         });
         match found {
             Some(found) => Ok(found),

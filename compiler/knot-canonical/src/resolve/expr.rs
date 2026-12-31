@@ -90,6 +90,20 @@ pub fn resolve_expr(
             Arc::new(resolve_expr(env, f, errors)),
             Arc::new(resolve_expr(env, a, errors)),
         ),
+        Expr::TypeApp(f, types) => {
+            let head = resolve_expr(env, f, errors);
+            let types = types
+                .iter()
+                .map(|ty| crate::resolve::ty::resolve_type_argument(env, ty, errors));
+            match head.node {
+                // `(f @Int) @Bool` is `f @Int @Bool`.
+                CExpr::TypeApp(inner, mut first) => {
+                    first.extend(types);
+                    CExpr::TypeApp(inner, first)
+                }
+                _ => CExpr::TypeApp(Arc::new(head), types.collect()),
+            }
+        }
         Expr::OpChain(first, rest) => {
             return crate::resolve::operator::resolve_chain(env, first, rest, errors);
         }

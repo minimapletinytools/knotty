@@ -200,18 +200,19 @@ impl Compiler<'_, '_> {
         };
         self.declarations.push_str(&declarations);
         let meets = self.meets(path);
-        let wanted = match projection_updates::as_sensitivity(
-            &mut self.walker.probes,
-            "request",
-            request,
-            leaf,
-        )? {
+        let wanted = match self.as_sensitivity(request, leaf, forward)? {
             Some(converted) => format!("  wanted <- {converted}\n"),
             None => {
                 let chosen = self.chosen_part(leaf, request, forward)?;
                 format!("  chosen <- {chosen}\n  let wanted = Prelude.exactly chosen\n")
             }
         };
+        if self.walker.locating.is_some() {
+            // `Compiler::combined` combines the collected requests.
+            return Ok(format!(
+                "do\n{wanted}  case current of\n    (held, landed, closes) -> Just ((held, {setter} False wanted {open} : landed, closes), {fitting})"
+            ));
+        }
         // The part holds the request of an earlier node where the function
         // of `compile_request` puts a request there only with `over`.
         let occupied = if meets {
@@ -226,6 +227,28 @@ impl Compiler<'_, '_> {
         Ok(format!(
             "do\n{wanted}  case current of\n    (held, landed, closes) -> case {setter} False wanted held ({original}) of\n      Just asked -> Just ((asked, {setter} False wanted {open} : landed, closes), {fitting})\n      Nothing -> {occupied}"
         ))
+    }
+    /// `projection_updates::as_sensitivity` of `request`, the request of the
+    /// node whose value the function `forward` gives. In a traversal that
+    /// locates, `projection_updates::located_sensitivity`.
+    fn as_sensitivity(
+        &mut self,
+        request: &Ty,
+        leaf: &Ty,
+        forward: &str,
+    ) -> Result<Option<String>, EditError> {
+        let current = format!("{forward} {}", self.current_value());
+        let probes = &mut self.walker.probes;
+        match self.walker.locating.is_some() {
+            true => projection_updates::located_sensitivity(
+                probes,
+                "request",
+                request,
+                leaf,
+                Some(&current),
+            ),
+            false => projection_updates::as_sensitivity(probes, "request", request, leaf),
+        }
     }
     /// The expression for the value that the policy of
     /// `Walker::candidate_policy` chooses for the node whose value the
@@ -303,6 +326,10 @@ impl Compiler<'_, '_> {
     /// | no part has the requests of two nodes | the request so far |
     /// | a part has the requests of two nodes or more | the request so far with `exactly` of the part of `value` at each such part, where `value` fits every collected request; `Nothing` where it fits one of them not, or where `materialize` returns `Nothing` |
     ///
+    /// In a traversal that locates, the function returns `combine` of every
+    /// collected request, and stops with an error where `combine` returns
+    /// `Nothing`.
+    ///
     /// `value` is the value that the function starts at the value of the
     /// input and passes through `materialize` with each collected request,
     /// in the order of the nodes.
@@ -312,6 +339,26 @@ impl Compiler<'_, '_> {
         let value = requested.source();
         let request = constructor_rules::sensitivity_of(&requested).source();
         let carried = self.carried().source();
+        if self.walker.locating.is_some() {
+            let Some(open) = (self.walker.sensitivity_requests().open)(&requested) else {
+                return Err(EditError::Internal("open request of a callback input".into()));
+            };
+            self.declarations.push_str(&format!(
+                "{name} :: {value} -> {carried} -> Maybe {request}\n\
+                 {name} original carried = case carried of\n\
+                 \x20 (_, landed, _) -> {name}All original landed {open}\n\
+                 {name}All :: {value} -> List ({value} -> Maybe {request}) -> {request} -> Maybe {request}\n\
+                 {name}All original landed held = case landed of\n\
+                 \x20 [] -> Just held\n\
+                 \x20 lift : rest -> case lift original of\n\
+                 \x20   Nothing -> {name}All original rest held\n\
+                 \x20   Just lifted -> case Prelude.combine @{request} @{value} lifted held of\n\
+                 \x20     Nothing -> error \"{}\"\n\
+                 \x20     Just both -> {name}All original rest both\n",
+                "two requests for one part of the argument of a callback have no combined request"
+            ));
+            return Ok(name);
+        }
         if !self.closing {
             // No node adds a closing function: the request so far is the
             // request for the input.
@@ -372,13 +419,17 @@ impl Compiler<'_, '_> {
         let fitting = format!("fits request ({forward} value)");
         // A request that names one whole value gives one for the computed
         // value (`Walker::lift_projection`).
-        let structural = match base.whole == Whole::Yes || projection_updates::exact(request, leaf) {
+        let locating = self.walker.locating.is_some();
+        let structural = match !locating
+            && (base.whole == Whole::Yes || projection_updates::exact(request, leaf))
+        {
             true => None,
             false => self.request_setter(
                 path,
                 &value,
                 leaf,
                 request,
+                forward,
                 &format!("{forward}AggregateAsk"),
             )?,
         };
@@ -431,15 +482,14 @@ impl Compiler<'_, '_> {
         value: &Ty,
         leaf: &Ty,
         asked: &Ty,
+        forward: &str,
         prefix: &str,
     ) -> Result<Option<(String, String)>, EditError> {
         if self.walker.sensitivity_problem(value).is_some() {
             return Ok(None);
         }
         let ambient = self.metadata();
-        let Some(converted) =
-            projection_updates::as_sensitivity(&mut self.walker.probes, "request", asked, leaf)?
-        else {
+        let Some(converted) = self.as_sensitivity(asked, leaf, forward)? else {
             return Ok(None);
         };
         let requested = self.walker.sensitivity_requests();

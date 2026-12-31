@@ -51,6 +51,7 @@ fn collect(e: &Spanned<Expr>, out: &mut Vec<(Span, &'static str)>, shape: &mut S
         Expr::Hole => 'h',
         Expr::Lambda(..) => 'l',
         Expr::App(..) => 'a',
+        Expr::TypeApp(..) => 'm',
         Expr::OpChain(..) => 'o',
         Expr::OpRef(_) => 'r',
         Expr::Negate(_) => 'n',
@@ -93,6 +94,7 @@ fn collect(e: &Spanned<Expr>, out: &mut Vec<(Span, &'static str)>, shape: &mut S
         Expr::Negate(b)
         | Expr::Section(_, _, b)
         | Expr::Annotated(_, b)
+        | Expr::TypeApp(b, _)
         | Expr::FieldAccess(b, _) => collect(b, out, shape),
         Expr::Let(bindings, b) => {
             for (_, value) in bindings {

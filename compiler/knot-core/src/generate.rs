@@ -221,6 +221,39 @@ impl Lower<'_> {
         }
         body
     }
+    /// `\first second -> case first of <product> -> case second of <product> ->
+    /// ..`: the `combine` that returns `Just` the product of `combine` of each
+    /// two fields with `dicts`, or `Nothing` where one of them is `Nothing`.
+    fn combine_fields(&mut self, product: &Product, dicts: &[ExprId], o: Origin) -> ExprId {
+        let (first, second) = (self.fresh(), self.fresh());
+        let lefts = self.fresh_fields(product);
+        let rights = self.fresh_fields(product);
+        let outputs = self.fresh_fields(product);
+        let fields = outputs.iter().map(|output| self.local_expr(*output, o)).collect();
+        let value = self.product_value(product, fields, o);
+        let just = self.add(o, Kind::Ctor(prelude("Just"), 1));
+        let mut body = self.app(o, just, vec![value]);
+        for (i, dict) in dicts.iter().enumerate().rev() {
+            let args = vec![self.local_expr(lefts[i], o), self.local_expr(rights[i], o)];
+            let combined = self.method(*dict, "Constriction", "combine", args, o);
+            let nothing = self.tag("Nothing", o);
+            body = self.add(
+                o,
+                Kind::Case(
+                    combined,
+                    vec![
+                        (Pattern::Ctor(prelude("Just"), vec![Pattern::Bind(outputs[i])]), body),
+                        (Pattern::Ctor(prelude("Nothing"), vec![]), nothing),
+                    ],
+                ),
+            );
+        }
+        let value = self.local_expr(second, o);
+        let inner = self.add(o, Kind::Case(value, vec![(product.pattern(&rights), body)]));
+        let value = self.local_expr(first, o);
+        let body = self.add(o, Kind::Case(value, vec![(product.pattern(&lefts), inner)]));
+        self.lambdas(o, vec![first, second], body)
+    }
     /// `\request current -> case request of <from inputs> -> case current of
     /// Just <to fields> -> ..; Nothing -> ..`: the `materialize` that builds
     /// a `to` from `materialize` of each of `sources` with `dicts`. It passes
@@ -265,11 +298,19 @@ impl Lower<'_> {
         let body = self.add(o, Kind::Case(value, vec![(from.pattern(inputs), body)]));
         self.lambdas(o, vec![request, current], body)
     }
-    /// `fits` or `materialize` between two records, field by field in the
-    /// value record's declaration order.
+    /// `fits`, `materialize` or `combine` between two records, field by field:
+    /// in the declaration order of the value record, and for `combine` in that
+    /// of the request record.
     pub(crate) fn fieldwise_method(&mut self, fieldwise: &Fieldwise, name: &str, o: Origin) -> ExprId {
         let request = Product::Constructor(fieldwise.request.0.clone(), fieldwise.request.1);
         let value = Product::Constructor(fieldwise.value.clone(), fieldwise.fields.len());
+        if name == "combine" {
+            // `fields` follows the value record. The result is a request.
+            let mut fields: Vec<_> = fieldwise.fields.iter().collect();
+            fields.sort_by_key(|(index, _)| *index);
+            let dicts: Vec<_> = fields.iter().map(|(_, d)| self.dictionary(d, o)).collect();
+            return self.combine_fields(&request, &dicts, o);
+        }
         let inputs = self.fresh_fields(&request);
         let sources: Vec<_> = fieldwise.fields.iter().map(|(i, _)| inputs[*i]).collect();
         let dicts: Vec<_> = fieldwise
@@ -306,6 +347,9 @@ impl Lower<'_> {
             // none: `default` of a tuple is the tuple of the `default` of
             // each element.
             return self.materialize_fields(product, &inputs, &inputs, product, &dictionaries[0], None, o);
+        }
+        if name == "combine" {
+            return self.combine_fields(&products[0], &dictionaries[0], o);
         }
         if name == "default" {
             let fields = dictionaries[0]
@@ -449,7 +493,7 @@ impl Lower<'_> {
             for (name, _) in &iface.methods {
                 let body = if matches!(
                     name.as_str(),
-                    "==" | "compare" | "showsPrec" | "fits" | "materialize" | "default"
+                    "==" | "compare" | "showsPrec" | "fits" | "materialize" | "combine" | "default"
                 ) {
                     self.generated_method(
                         std::slice::from_ref(&product),

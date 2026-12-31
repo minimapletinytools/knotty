@@ -36,14 +36,22 @@ impl Walker<'_> {
                     "invalid MaybeRequest constructor".into(),
                 ));
             }
-            self.probes.declarations.clear();
-            let request = self.probes.call_typed(
-                    "\\request -> case request of\n  JustRequest wanted -> wanted\n  NoRequest -> error \"NoRequest holds no request\"",
-                    &[request],
-                    inner,
-                )?;
+            let request = self.held_request(request, inner)?;
             return self.schedule(site, request, inner.clone());
         }
         self.walk_one(site, request, ty)
+    }
+    /// The request of the type `inner` that `request`, a `JustRequest`, holds.
+    pub(super) fn held_request(
+        &mut self,
+        request: TypedValue,
+        inner: &Ty,
+    ) -> Result<TypedValue, EditError> {
+        self.probes.declarations.clear();
+        self.probes.call_typed(
+            "\\request -> case request of\n  JustRequest wanted -> wanted\n  NoRequest -> error \"NoRequest holds no request\"",
+            &[request],
+            inner,
+        )
     }
 }

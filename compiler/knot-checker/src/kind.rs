@@ -12,12 +12,15 @@
 
 use std::collections::HashMap;
 
-use knot_canonical::ast::{CConstraint, CDecl, CType, CTypeSignature, Ref};
+use knot_canonical::ast::{CConstraint, CDecl, CExpr, CType, CTypeSignature, Ref};
 use knot_canonical::prelude::prelude;
 use knot_syntax::span::{Span, Spanned};
 
 use crate::error::{TypeError, TypeErrorKind};
 use crate::interface::table::{interface, parameter_arity};
+use crate::solve::SchemeEnv;
+use crate::ty::{Scheme, Structure};
+use crate::var::{Substitution, TypeVarId};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Kind {
@@ -313,6 +316,163 @@ fn check_constrained_vars_used(
             }
         }
     }
+}
+
+impl Kinds<'_> {
+    /// The kind of a checked type. `vars` holds the kinds of the variables
+    /// seen so far, by union-find root.
+    fn infer_checked(
+        &mut self,
+        sub: &mut Substitution,
+        ty: TypeVarId,
+        vars: &mut HashMap<TypeVarId, Kind>,
+    ) -> Kind {
+        let root = sub.find(ty);
+        let (head, args) = match sub.resolve_structure(root) {
+            None => {
+                let fresh = self.fresh();
+                return vars.entry(root).or_insert(fresh).clone();
+            }
+            Some(Structure::App(r, args) | Structure::Ctor(r, args)) => {
+                let head = self.kind_of(&r).cloned();
+                (head.unwrap_or_else(|| self.fresh()), args)
+            }
+            Some(Structure::VarApp(f, args)) => (self.infer_checked(sub, f, vars), args),
+            Some(other) => {
+                for part in crate::unify::structure_children(&other) {
+                    let kind = self.infer_checked(sub, part, vars);
+                    self.unify(&kind, &Kind::Type);
+                }
+                return Kind::Type;
+            }
+        };
+        args.into_iter().fold(head, |head, arg| {
+            let arg = self.infer_checked(sub, arg, vars);
+            let result = self.fresh();
+            self.unify(&head, &Kind::Arrow(Box::new(arg), Box::new(result.clone())));
+            result
+        })
+    }
+
+    /// The kinds of the variables that type arguments give for `scheme`.
+    fn of_scheme(&mut self, sub: &mut Substitution, scheme: &Scheme) -> Vec<Kind> {
+        let mut vars = HashMap::new();
+        self.infer_checked(sub, scheme.ty, &mut vars);
+        for (ty, interface) in &scheme.constraints {
+            let args = match sub.resolve_structure(*ty) {
+                Some(Structure::Predicate(args)) => args,
+                _ => vec![*ty],
+            };
+            for (position, arg) in args.into_iter().enumerate() {
+                let kind = self.infer_checked(sub, arg, &mut vars);
+                self.unify(&kind, &arrows(parameter_arity(interface, position)));
+            }
+        }
+        scheme
+            .vars
+            .iter()
+            .map(|v| self.infer_checked(sub, *v, &mut vars))
+            .collect()
+    }
+
+    /// The kinds of the type variables of a signature that `check_signature`
+    /// has checked already.
+    fn of_signature(&mut self, sig: &Spanned<CTypeSignature>) -> HashMap<String, Kind> {
+        let reported = self.errors.len();
+        let mut vars = HashMap::new();
+        self.check_constraints(sig.span, &sig.node.constraints, &mut vars, "");
+        self.check_type(sig.span, &sig.node.ty, &mut vars, "");
+        self.errors.truncate(reported);
+        vars
+    }
+}
+
+/// Checks the kind of each type argument (`f @Int`) in the bodies of `decls`
+/// against the variable that it is for. `kinds` holds the kinds of the types
+/// that the module declares or imports, and `env` the schemes of the names
+/// that it uses and does not declare.
+pub(crate) fn check_type_arguments(
+    decls: &[Spanned<CDecl>],
+    kinds: [&HashMap<Ref, Kind>; 2],
+    sub: &mut Substitution,
+    env: &SchemeEnv,
+) -> Vec<TypeError> {
+    let mut checker = Kinds {
+        slots: Vec::new(),
+        env: kinds[0].clone(),
+        imported: kinds[1],
+        errors: Vec::new(),
+    };
+    let signatures: HashMap<&str, &Spanned<CTypeSignature>> = decls
+        .iter()
+        .filter_map(|d| match &d.node {
+            CDecl::Fn(f) => Some((f.name.as_str(), f.signature.as_ref()?)),
+            CDecl::Primitive(name, sig) => Some((name.as_str(), sig)),
+            _ => None,
+        })
+        .collect();
+    let mut check = |body: &Spanned<CExpr>, scope: &dyn Fn(&mut Kinds) -> HashMap<String, Kind>| {
+        knot_canonical::ast::walk(body, &mut |e| {
+            let CExpr::TypeApp(head, types) = &e.node else { return };
+            if let (CExpr::List(_), Some(ty)) = (&head.node, types.first()) {
+                let mut vars = scope(&mut checker);
+                checker.check_type(ty.span, &ty.node, &mut vars, "a type argument of []");
+                return;
+            }
+            let (CExpr::Var(r) | CExpr::Ctor(r)) = &head.node else { return };
+            let own = match r {
+                Ref::TopLevel(name) => signatures.get(name.as_str()),
+                _ => None,
+            };
+            let expected: Vec<Kind> = if let Some(sig) = own {
+                let vars = checker.of_signature(sig);
+                let of = |name| vars.get(name).cloned().unwrap_or(Kind::Type);
+                sig.node.vars.iter().map(of).collect()
+            } else {
+                let Some(scheme) = crate::solve::scheme_key(r).and_then(|key| env.get(&key)) else {
+                    return;
+                };
+                checker.of_scheme(sub, scheme)
+            };
+            let context = format!("a type argument of {}", crate::print::ref_name(r));
+            let scope = scope(&mut checker);
+            for (ty, expected) in types.iter().zip(expected) {
+                // The wildcards of one type argument mean nothing in the next.
+                let mut vars = scope.clone();
+                let kind = checker.infer(ty.span, &ty.node, &mut vars, &context);
+                checker.expect(ty.span, &kind, &expected, &context);
+            }
+        });
+    };
+    for d in decls {
+        match &d.node {
+            CDecl::Fn(f) => check(&f.body, &|kinds| {
+                f.signature.as_ref().map_or_else(HashMap::new, |sig| kinds.of_signature(sig))
+            }),
+            CDecl::Instance(inst) => {
+                for method in &inst.methods {
+                    check(&method.body, &|kinds| {
+                        let mut vars = HashMap::new();
+                        for target in &inst.targets {
+                            kinds.infer(d.span, target, &mut vars, "");
+                        }
+                        vars
+                    });
+                }
+            }
+            CDecl::Interface(iface) => {
+                for default in &iface.defaults {
+                    check(&default.body, &|_| {
+                        let arity = |(i, _): (usize, &String)| arrows(parameter_arity(&iface.name, i));
+                        let names = iface.vars.iter().cloned();
+                        names.zip(iface.vars.iter().enumerate().map(arity)).collect()
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    checker.errors
 }
 
 pub fn check_kinds(decls: &[Spanned<CDecl>]) -> Vec<TypeError> {

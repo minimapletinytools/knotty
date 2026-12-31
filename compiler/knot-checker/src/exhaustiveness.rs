@@ -378,7 +378,7 @@ pub enum WarningKind {
     /// This arm can never be reached — every earlier arm already matches
     /// everything it would.
     RedundantMatchArm,
-    /// A function marked both `@cleat` and `@lasher` that wraps a value:
+    /// A function marked both `#cleat` and `#lasher` that wraps a value:
     /// every call a lash adds is itself a cleat, so lashings pile up after it.
     CleatOnLasher,
 }
@@ -557,6 +557,7 @@ fn walk_expr(ctors: &CtorTable, expr: &Spanned<CExpr>, warnings: &mut Vec<Warnin
             }
         }
         CExpr::FieldAccess(base, _) => walk_expr(ctors, base, warnings),
+        CExpr::TypeApp(..) => {}
         CExpr::Annotated(_, target) => walk_expr(ctors, target, warnings),
     }
 }
@@ -730,12 +731,12 @@ mod tests {
 
     #[test]
     fn a_lasher_that_is_also_a_cleat_is_a_warning() {
-        let cs = decls("@cleat\n@lasher\npaint :: Int -> Int -> Int\npaint a b = b\n");
+        let cs = decls("#cleat\n#lasher\npaint :: Int -> Int -> Int\npaint a b = b\n");
         let warnings = check_module_exhaustiveness(&cs);
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert_eq!(warnings[0].kind, WarningKind::CleatOnLasher);
         // One that makes a value is fine.
-        let cs = decls("@cleat\n@lasher\nmake :: Int -> Bool\nmake a = True\n");
+        let cs = decls("#cleat\n#lasher\nmake :: Int -> Bool\nmake a = True\n");
         assert!(check_module_exhaustiveness(&cs).is_empty());
     }
 

@@ -78,6 +78,7 @@ pub fn constrain_pattern(
                 sub.fresh_bound(Structure::Fn(sub_pat.ty, acc))
             });
             constraints.push(Constraint::Lookup {
+                type_args: Vec::new(),
                 span,
                 reference: reference.clone(),
                 expected: curried,
@@ -126,6 +127,7 @@ pub fn constrain_pattern(
             let ctor_ty = sub.fresh_unbound();
             let record_ty = sub.fresh_unbound();
             constraints.push(Constraint::Lookup {
+                type_args: Vec::new(),
                 span,
                 reference: ctor.clone(),
                 expected: ctor_ty,

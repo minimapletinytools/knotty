@@ -23,7 +23,7 @@ use knot_syntax::{ParseState, Span};
 use serde::{Deserialize, Serialize};
 
 /// Each layer belongs to one declaration or annotated expression. Keep the
-/// checked keys in order, including repeatable attachments such as @whip.
+/// checked keys in order, including repeatable attachments such as #whip.
 #[derive(Serialize)]
 struct AnnotationLayer {
     owner: Span,
@@ -575,10 +575,10 @@ impl Projection<'_> {
                         TExpr::Var(Ref::Imported { .. } | Ref::Builtin(_) | Ref::TopLevel(_))
                             | TExpr::Ctor(_)
                     ) {
-                    (
-                        "call",
-                        &self.source[head.span.start as usize..head.span.end as usize],
-                    )
+                    let name = &self.source[head.span.start as usize..head.span.end as usize];
+                    // The parentheses of `(f @Int) x` group the type argument.
+                    let name = if name.contains('@') { ungrouped(name) } else { name };
+                    ("call", name)
                 } else {
                     inputs.push(self.expr(head));
                     ("callsite", "Call")
@@ -665,7 +665,19 @@ impl Projection<'_> {
             TExpr::Var(Ref::Local(name) | Ref::TopLevel(name))
                 if self.binding_port(e.id).is_some() =>
             {
-                token_span = crate::lint::grouped_name_span(source, name, e.span.start);
+                // The span of `f @Int` holds the type arguments too.
+                let whole = ungrouped(source);
+                let typed = whole
+                    .strip_prefix(name.as_str())
+                    .is_some_and(|rest| rest.trim_start().starts_with('@'));
+                token_span = if typed {
+                    // `ungrouped` returns a part of `source`.
+                    let offset = whole.as_ptr() as usize - source.as_ptr() as usize;
+                    let start = e.span.start + offset as u32;
+                    Some(Span::new(start, start + name.len() as u32))
+                } else {
+                    crate::lint::grouped_name_span(source, name, e.span.start)
+                };
                 if source == name || token_span.is_some() {
                     parameter = self.binding_port(e.id);
                     let mut names = std::collections::BTreeSet::new();
@@ -681,14 +693,17 @@ impl Projection<'_> {
                     } else {
                         "source"
                     },
-                    if parameter.is_some() {
+                    if parameter.is_some() && !typed {
                         name.as_str()
+                    } else if typed {
+                        whole
                     } else {
                         source
                     },
                 )
             }
             TExpr::Var(Ref::Local(_)) => ("source", source),
+            TExpr::Var(_) | TExpr::Ctor(_) if source.contains('@') => ("value", ungrouped(source)),
             TExpr::Var(_) | TExpr::Ctor(_) | TExpr::StringLit(_) => ("value", source),
             TExpr::IntLit(_) | TExpr::FloatLit(_) => {
                 token_span = crate::lint::grouped_token_span(source, e.span.start, |p| {
@@ -966,4 +981,22 @@ pub fn candidate(
         ));
     }
     Patch::apply(patches, source.clone())
+}
+
+/// `source` without the parentheses around the whole of it: `f @Int` for
+/// `(f @Int)`, and `(f) @(Maybe a)` as it is.
+fn ungrouped(source: &str) -> &str {
+    let mut text = source.trim();
+    while let Some(inner) = text.strip_prefix('(').and_then(|t| t.strip_suffix(')')) {
+        let mut depth = 0i32;
+        let whole = inner.bytes().all(|b| {
+            depth += i32::from(b == b'(') - i32::from(b == b')');
+            depth >= 0
+        });
+        if !whole {
+            break;
+        }
+        text = inner.trim();
+    }
+    text
 }

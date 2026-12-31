@@ -207,7 +207,7 @@ impl Walker<'_> {
                     reference(&Ref::Builtin("negate".into()))?;
                     pending.push((site.child(e), bound));
                 }
-                CExpr::Annotated(_, e) | CExpr::FieldAccess(e, _) => {
+                CExpr::Annotated(_, e) | CExpr::FieldAccess(e, _) | CExpr::TypeApp(e, _) => {
                     pending.push((site.child(e), bound))
                 }
                 CExpr::If(c, t, f) => {

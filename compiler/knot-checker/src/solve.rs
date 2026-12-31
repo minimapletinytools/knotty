@@ -220,8 +220,28 @@ impl Solver<'_> {
         entry.insert(interface.to_string());
     }
 
-    fn instantiate_into(&mut self, span: Span, scheme: &Scheme, expected: TypeVarId) {
-        let (fresh_ty, fresh_constraints) = instantiate(self.sub, scheme);
+    fn instantiate_into(
+        &mut self,
+        span: Span,
+        scheme: &Scheme,
+        type_args: &[(Span, TypeVarId)],
+        expected: TypeVarId,
+    ) {
+        let (fresh_ty, fresh_vars, fresh_constraints) = instantiate_vars(self.sub, scheme);
+        let given = if scheme.specified { fresh_vars.as_slice() } else { &[] };
+        for (&(span, argument), &var) in type_args.iter().zip(given) {
+            self.unify_or_report(span, argument, var);
+        }
+        if let Some((span, _)) = type_args.get(given.len()) {
+            self.error(
+                *span,
+                TypeErrorKind::TooManyTypeArguments {
+                    expected: given.len(),
+                    actual: type_args.len(),
+                    inferred: !scheme.specified && !scheme.vars.is_empty(),
+                },
+            );
+        }
         self.unify_or_report(span, expected, fresh_ty);
         self.obligations.insert(
             expected,
@@ -260,11 +280,12 @@ impl Solver<'_> {
                 Constraint::Lookup {
                     span,
                     reference,
+                    type_args,
                     expected,
                 } => match scheme_key(reference).and_then(|k| self.env.get(&k).cloned()) {
-                    Some(scheme) => self.instantiate_into(*span, &scheme, *expected),
+                    Some(scheme) => self.instantiate_into(*span, &scheme, type_args, *expected),
                     None => match self.request_scheme(reference) {
-                        Some(scheme) => self.instantiate_into(*span, &scheme, *expected),
+                        Some(scheme) => self.instantiate_into(*span, &scheme, type_args, *expected),
                         None => self.error(
                             *span,
                             TypeErrorKind::UnboundValue(crate::print::ref_name(reference)),
@@ -274,12 +295,13 @@ impl Solver<'_> {
                 Constraint::LookupLocal {
                     span,
                     key,
+                    type_args,
                     expected,
                 } => {
                     // A missing entry only happens after an earlier error left a
                     // binding unsolved; treat the reference as unconstrained.
                     if let Some(scheme) = self.local_env.get(key).cloned() {
-                        self.instantiate_into(*span, &scheme, *expected);
+                        self.instantiate_into(*span, &scheme, type_args, *expected);
                     }
                 }
                 Constraint::And(cs) => {
@@ -292,6 +314,7 @@ impl Solver<'_> {
                         self.env.insert(key.clone(), scheme.clone());
                     }
                 }
+                Constraint::Invalid { span, kind } => self.error(*span, kind.clone()),
                 Constraint::Hole { span, ty } => self.holes.push((*span, *ty)),
                 Constraint::Field {
                     span,
@@ -789,6 +812,7 @@ impl Solver<'_> {
             .map(|m| match &m.declared {
                 Some(d) => Scheme {
                     vars: d.rigid_vars.clone(),
+                    specified: true,
                     constraints: d.given.clone(),
                     ty: m.header_ty,
                 },
@@ -822,6 +846,7 @@ impl Solver<'_> {
                     }
                     Scheme {
                         vars,
+                        specified: false,
                         constraints,
                         ty: m.header_ty,
                     }
@@ -1055,14 +1080,26 @@ pub fn instantiate(
     sub: &mut Substitution,
     scheme: &Scheme,
 ) -> (TypeVarId, Vec<(TypeVarId, String)>) {
+    let (ty, _, constraints) = instantiate_vars(sub, scheme);
+    (ty, constraints)
+}
+
+/// Does the work of `instantiate`, and also returns the fresh variable of
+/// each of `scheme.vars`, in their order.
+fn instantiate_vars(
+    sub: &mut Substitution,
+    scheme: &Scheme,
+) -> (TypeVarId, Vec<TypeVarId>, Vec<(TypeVarId, String)>) {
     if scheme.vars.is_empty() {
-        return (scheme.ty, scheme.constraints.clone());
+        return (scheme.ty, Vec::new(), scheme.constraints.clone());
     }
     let mut mapping = HashMap::new();
+    let mut fresh_vars = Vec::with_capacity(scheme.vars.len());
     for &v in &scheme.vars {
         let root = sub.find(v);
         let fresh = sub.fresh_unbound();
         mapping.insert(root, fresh);
+        fresh_vars.push(fresh);
     }
     let fresh_ty = copy_structure(sub, scheme.ty, &mapping);
     let fresh_constraints = scheme
@@ -1073,7 +1110,7 @@ pub fn instantiate(
             (copy_structure(sub, root, &mapping), interface.clone())
         })
         .collect();
-    (fresh_ty, fresh_constraints)
+    (fresh_ty, fresh_vars, fresh_constraints)
 }
 
 fn copy_structure(

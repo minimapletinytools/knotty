@@ -387,12 +387,18 @@ impl Walker<'_> {
                 return Ok(Focus::Direct(next));
             }
             site = match &site.expr.node {
+                CExpr::TypeApp(..) => site.without_type_arguments(),
                 CExpr::Annotated(_, e) => Site {
                     ty: site.ty.clone(),
                     ..site.child(e)
                 },
                 CExpr::Var(r) => {
                     let name = reference(r, &site.module);
+                    // The request for the part goes on as a request for the
+                    // whole target.
+                    if self.is_target(&name) {
+                        return Ok(Focus::Computed(site.projected(projection.clone(), None)));
+                    }
                     let entry = &self.snapshot.graph.entry().program.canonical.name;
                     let Some(f) = self.definition(&name) else {
                         // A library name with no source to read.
@@ -409,7 +415,7 @@ impl Walker<'_> {
                     }
                     Site {
                         module: name.module,
-                        expr: Arc::new(f.body),
+                        expr: Arc::new(type_arguments::specialized_body(&f, site.ty.as_ref())),
                         scope: 0,
                         ..site
                     }
@@ -473,6 +479,10 @@ impl Walker<'_> {
                     continue;
                 }
                 match &base.expr.node {
+                    CExpr::TypeApp(..) => {
+                        base = base.without_type_arguments();
+                        continue;
+                    }
                     CExpr::Annotated(_, expr) => {
                         base = base.child(expr);
                         continue;
@@ -533,7 +543,7 @@ pub(super) fn direct(
         // A field of a record built positionally.
         (CExpr::App(_, _), ProjectionKind::Field(field)) => {
             let (fun, args) = flatten(site);
-            let CExpr::Ctor(constructor) = &fun.expr.node else {
+            let CExpr::Ctor(constructor) = fun.expr.node.without_type_arguments() else {
                 return None;
             };
             let shape = records.of_ctor(&reference(constructor, &fun.module))?;
@@ -569,7 +579,7 @@ pub(super) fn direct(
             ProjectionKind::Constructor { name, arity, index },
         ) => {
             let (fun, args) = flatten(site);
-            match &fun.expr.node {
+            match fun.expr.node.without_type_arguments() {
                 CExpr::Ctor(r) | CExpr::Var(r)
                     if reference(r, &fun.module) == *name && args.len() == *arity =>
                 {

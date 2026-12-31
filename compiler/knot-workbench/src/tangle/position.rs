@@ -76,7 +76,7 @@ impl Placement {
             return Ok(());
         }
         let Span { start, end } = self.span;
-        let mut prefix = format!("@position({}, {})", xy[0], xy[1]);
+        let mut prefix = format!("#position({}, {})", xy[0], xy[1]);
         if definition {
             let before = &source[..start as usize];
             let line = before.rsplit('\n').next().unwrap_or("");

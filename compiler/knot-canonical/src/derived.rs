@@ -910,6 +910,16 @@ impl Build {
         self.apply(head, args)
     }
 
+    /// `combine @(Sensitivity field) @field first second`. The type of
+    /// `combine` does not name the type of the value, so the call gives it.
+    fn combine(&self, field: &CType, first: &str, second: &str) -> Spanned<CExpr> {
+        let head = self.at(CExpr::TypeApp(
+            self.expr(CExpr::Var(Ref::Builtin("combine".to_string()))),
+            vec![self.at(request(field.clone())), self.at(field.clone())],
+        ));
+        self.apply(head, vec![self.local(first), self.local(second)])
+    }
+
     fn apply(&self, head: Spanned<CExpr>, args: Vec<Spanned<CExpr>>) -> Spanned<CExpr> {
         args.into_iter().fold(head, |f, arg| {
             self.at(CExpr::App(Arc::new(f), Arc::new(arg)))
@@ -966,6 +976,8 @@ impl Build {
 /// `Nothing` for a field. `materialize` matches on `default` itself and does
 /// not call itself for it, so it ends where neither the current value nor
 /// `default` has the constructor of the request.
+///
+/// `combine_method` describes `combine`.
 fn class_instance(ty: &RequestType, scope: &Requests) -> CDecl {
     let b = Build { span: ty.span };
     let request_ctor = |ctor: &str| scope.own(&derived_name(&scope.module, &ty.name, ctor));
@@ -1109,11 +1121,80 @@ fn class_instance(ty: &RequestType, scope: &Requests) -> CDecl {
         b.case(b.local("request"), materialize_arms),
     );
 
-    relation_instance(ty, scope, vec![fits, materialize])
+    relation_instance(ty, scope, vec![fits, materialize, combine_method(&b, ty, scope)])
 }
 
-/// The methods `fits` and `materialize` of a type with `RequestType::keyed`.
-/// Both send the request for the list to the entries of the value:
+/// The method `combine` of the `Constriction` instance of `ty`. It returns:
+///
+/// | the two requests | result |
+/// |---|---|
+/// | `Any` and a request | `Just` the request |
+/// | two requests with one constructor | `Just` the constructor applied to `combine` of the two requests for each field, or `Nothing` where `combine` returns `Nothing` for a field |
+/// | two requests with different constructors | `Nothing` |
+///
+/// ```text
+/// combine first second = case first of
+///   Con r0 r1 -> case second of
+///     Con s0 s1 -> case combine r0 s0 of
+///       Nothing -> Nothing
+///       Just c0 -> case combine r1 s1 of
+///         Nothing -> Nothing
+///         Just c1 -> Just (Con c0 c1)
+///     Any -> Just first
+///     _ -> Nothing
+///   Any -> Just second
+/// ```
+///
+/// The method of a type with `RequestType::keyed` has the same form: its one
+/// constructor is `Entries`, and its field the list of the entries.
+fn combine_method(b: &Build, ty: &RequestType, scope: &Requests) -> CFnDef {
+    let request_ctor = |ctor: &str| scope.own(&derived_name(&scope.module, &ty.name, ctor));
+    let names = |prefix: &str, count: usize| -> Vec<String> {
+        (0..count).map(|i| format!("{prefix}{i}")).collect()
+    };
+    let just = |value: Spanned<CExpr>| b.apply(b.prelude_ctor("Just"), vec![value]);
+    let any = || b.ctor_pattern(request_ctor(WILDCARD), &[]);
+    let mut arms = Vec::new();
+    for (ctor, fields) in &ty.variants {
+        let firsts = names("r", fields.len());
+        let seconds = names("s", fields.len());
+        let combined = names("c", fields.len());
+        let mut body = just(b.apply(
+            b.at(CExpr::Ctor(request_ctor(ctor))),
+            combined.iter().map(|c| b.local(c)).collect(),
+        ));
+        for (i, field) in fields.iter().enumerate().rev() {
+            let some = Ref::Builtin("Just".to_string());
+            body = b.case(
+                b.combine(field, &firsts[i], &seconds[i]),
+                vec![
+                    (
+                        b.ctor_pattern(Ref::Builtin("Nothing".to_string()), &[]),
+                        b.prelude_ctor("Nothing"),
+                    ),
+                    (b.ctor_pattern(some, std::slice::from_ref(&combined[i])), body),
+                ],
+            );
+        }
+        let mut inner = vec![
+            (b.ctor_pattern(request_ctor(ctor), &seconds), body),
+            (any(), just(b.local("first"))),
+        ];
+        if ty.variants.len() > 1 {
+            inner.push((b.at(CPattern::Wildcard(None)), b.prelude_ctor("Nothing")));
+        }
+        arms.push((
+            b.ctor_pattern(request_ctor(ctor), &firsts),
+            b.case(b.local("second"), inner),
+        ));
+    }
+    arms.push((any(), just(b.local("second"))));
+    b.method("combine", &["first", "second"], b.case(b.local("first"), arms))
+}
+
+/// The methods of `CLASS` for a type with `RequestType::keyed`. `fits` and
+/// `materialize` send the request for the list to the entries of the value,
+/// and `combine_method` gives `combine`:
 ///
 /// ```text
 /// fits request actual = case request of
@@ -1158,6 +1239,7 @@ fn keyed_methods(b: &Build, ty: &RequestType, scope: &Requests) -> Vec<CFnDef> {
     vec![
         b.method("fits", &["request", "actual"], body(fits, b.prelude_ctor("True"))),
         b.method("materialize", &["request", "current"], body(built, b.local("current"))),
+        combine_method(b, ty, scope),
     ]
 }
 

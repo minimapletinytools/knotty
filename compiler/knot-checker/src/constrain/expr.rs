@@ -21,6 +21,7 @@ use knot_syntax::span::{Span, Spanned};
 use crate::ast::{TDoStmt, TExpr, Typed, TypedExpr};
 use crate::constrain::pattern::constrain_pattern;
 use crate::constrain::{Constraint, LocalBinding, LocalScope};
+use crate::error::TypeErrorKind;
 use crate::ty::Structure;
 use crate::var::{Substitution, TypeVarId};
 
@@ -43,6 +44,7 @@ fn lookup_builtin(
     constraints.push(Constraint::Lookup {
         span,
         reference: Ref::Builtin(name.to_string()),
+        type_args: Vec::new(),
         expected: ty,
     });
     ty
@@ -85,21 +87,38 @@ fn constrain_name_ref(
     sub: &mut Substitution,
     scope: &LocalScope,
     reference: &Ref,
+    type_args: Vec<(Span, TypeVarId)>,
     span: knot_syntax::span::Span,
     constraints: &mut Vec<Constraint>,
 ) -> TypeVarId {
+    // A parameter, and a binding of the group being checked, has one type and
+    // no type variables of its own.
+    let mut monomorphic = |ty| {
+        if let Some((span, _)) = type_args.first() {
+            constraints.push(Constraint::Invalid {
+                span: *span,
+                kind: TypeErrorKind::TooManyTypeArguments {
+                    expected: 0,
+                    actual: type_args.len(),
+                    inferred: false,
+                },
+            });
+        }
+        ty
+    };
     match reference {
         Ref::Local(name) => match scope.try_lookup(name) {
             // Canonicalization guarantees the name is bound somewhere; if
             // constraint generation hasn't bound it, an earlier error is
             // already being reported, so leave the reference unconstrained.
             None => sub.fresh_unbound(),
-            Some(LocalBinding::Monomorphic(ty)) => ty,
+            Some(LocalBinding::Monomorphic(ty)) => monomorphic(ty),
             Some(LocalBinding::Generalizable(key)) => {
                 let ty = sub.fresh_unbound();
                 constraints.push(Constraint::LookupLocal {
                     span,
                     key,
+                    type_args,
                     expected: ty,
                 });
                 ty
@@ -107,13 +126,14 @@ fn constrain_name_ref(
         },
         Ref::Unresolved(_) => sub.fresh_unbound(),
         Ref::TopLevel(name) if scope.try_lookup(name).is_some() => {
-            scope.try_lookup(name).map(LocalBinding::header_ty).unwrap()
+            monomorphic(scope.try_lookup(name).map(LocalBinding::header_ty).unwrap())
         }
         _ => {
             let ty = sub.fresh_unbound();
             constraints.push(Constraint::Lookup {
                 span,
                 reference: reference.clone(),
+                type_args,
                 expected: ty,
             });
             ty
@@ -166,11 +186,11 @@ pub fn constrain_expr(
             wrap(ty, TExpr::Hole)
         }
         CExpr::Var(r) => {
-            let ty = constrain_name_ref(sub, scope, r, span, constraints);
+            let ty = constrain_name_ref(sub, scope, r, Vec::new(), span, constraints);
             wrap(ty, TExpr::Var(r.clone()))
         }
         CExpr::Ctor(r) => {
-            let ty = constrain_name_ref(sub, scope, r, span, constraints);
+            let ty = constrain_name_ref(sub, scope, r, Vec::new(), span, constraints);
             wrap(ty, TExpr::Ctor(r.clone()))
         }
         CExpr::Lambda(params, body) => {
@@ -287,6 +307,7 @@ pub fn constrain_expr(
             let ctor_ty = sub.fresh_unbound();
             let ty = sub.fresh_unbound();
             constraints.push(Constraint::Lookup {
+                type_args: Vec::new(),
                 span,
                 reference: ctor.clone(),
                 expected: ctor_ty,
@@ -347,10 +368,54 @@ pub fn constrain_expr(
                 TExpr::Annotated(annotations.clone(), Box::new(typed_target)),
             )
         }
+        // A reference whose span takes in its type arguments. The types that
+        // they give are part of the type of the reference.
+        CExpr::TypeApp(head, types) => {
+            let type_args: Vec<(Span, TypeVarId)> = types
+                .iter()
+                .map(|t| {
+                    let mut vars = scope.type_vars.clone();
+                    let ty = crate::constrain::decl::instantiate_flexible(sub, &t.node, &mut vars);
+                    (t.span, ty)
+                })
+                .collect();
+            match &head.node {
+                CExpr::Var(r) => {
+                    let ty = constrain_name_ref(sub, scope, r, type_args, span, constraints);
+                    wrap(ty, TExpr::Var(r.clone()))
+                }
+                CExpr::Ctor(r) => {
+                    let ty = constrain_name_ref(sub, scope, r, type_args, span, constraints);
+                    wrap(ty, TExpr::Ctor(r.clone()))
+                }
+                // `[]` is a constructor with one type variable.
+                CExpr::List(elems) if elems.is_empty() => {
+                    if let Some((extra, _)) = type_args.get(1) {
+                        constraints.push(Constraint::Invalid {
+                            span: *extra,
+                            kind: TypeErrorKind::TooManyTypeArguments {
+                                expected: 1,
+                                actual: type_args.len(),
+                                inferred: false,
+                            },
+                        });
+                    }
+                    let elem_ty = type_args[0].1;
+                    wrap(app1(sub, "List", elem_ty), TExpr::List(Vec::new()))
+                }
+                _ => {
+                    constraints.push(Constraint::Invalid {
+                        span: types.first().map_or(span, |t| t.span),
+                        kind: TypeErrorKind::TypeArgumentOnExpression,
+                    });
+                    constrain_expr(sub, scope, head, constraints)
+                }
+            }
+        }
         CExpr::BinOp(op, l, r) => {
             let typed_l = constrain_expr(sub, scope, l, constraints);
             let typed_r = constrain_expr(sub, scope, r, constraints);
-            let op_ty = constrain_name_ref(sub, scope, op, span, constraints);
+            let op_ty = constrain_name_ref(sub, scope, op, Vec::new(), span, constraints);
             let ty = apply(sub, op_ty, &[typed_l.ty, typed_r.ty], span, constraints);
             wrap(
                 ty,
@@ -359,7 +424,7 @@ pub fn constrain_expr(
         }
         CExpr::Section(side, op, e) => {
             let typed_e = constrain_expr(sub, scope, e, constraints);
-            let op_ty = constrain_name_ref(sub, scope, op, span, constraints);
+            let op_ty = constrain_name_ref(sub, scope, op, Vec::new(), span, constraints);
             let ty = match side {
                 SectionSide::Left => apply(sub, op_ty, &[typed_e.ty], span, constraints),
                 SectionSide::Right => {
@@ -578,7 +643,7 @@ mod tests {
 
     #[test]
     fn annotations_look_through_to_their_target() {
-        assert_eq!(type_of("it = @label(\"n\") 5\n"), "Int");
+        assert_eq!(type_of("it = #label(\"n\") 5\n"), "Int");
     }
 
     #[test]

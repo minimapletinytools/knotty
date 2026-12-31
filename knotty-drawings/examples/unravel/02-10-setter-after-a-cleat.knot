@@ -6,7 +6,7 @@
 --   it. A cleat is only used when the request gets to it.
 -- check: edit 0 fill.paint [10,120,200]
 -- source: paint = (Types.Rgb (10) (120) (200))
--- source: [@cleat (rect 20 40 90 80) |> set_fill paint, @cleat
+-- source: [#cleat (rect 20 40 90 80) |> set_fill paint, #cleat
 module Story where
 
 import KnottyDrawings
@@ -15,4 +15,4 @@ import Types
 paint :: Color
 paint = tomato
 
-program = svg 240 160 [@cleat (rect 20 40 90 80) |> set_fill paint, @cleat (rect 130 40 90 80) |> set_fill paint]
+program = svg 240 160 [#cleat (rect 20 40 90 80) |> set_fill paint, #cleat (rect 130 40 90 80) |> set_fill paint]

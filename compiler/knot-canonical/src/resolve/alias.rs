@@ -21,10 +21,11 @@
 //! in dependency order. Without a registry, imported definitions remain unknown.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use knot_syntax::span::{Span, Spanned};
 
-use crate::ast::{CDecl, CFnDef, CType, Ref};
+use crate::ast::{CDecl, CDoStmt, CExpr, CFnDef, CType, Ref};
 use crate::error::{CanonError, CanonErrorKind};
 
 /// One alias's own declaration: its parameters and body. `params.len()` is
@@ -232,10 +233,10 @@ fn topo_order(
     }
 }
 
-/// Replaces every `CType::Var` named in `mapping` — an alias's own body,
-/// substituting its declared parameters for the real type arguments at one
-/// particular use site. Plain structural recursion otherwise.
-fn substitute_vars(
+/// Returns `ty` with each type variable that `mapping` names replaced by its
+/// type. Alias expansion passes the parameters of an alias with the types that
+/// one use gives them.
+pub fn substitute_vars(
     ty: &CType,
     mapping: &HashMap<String, CType>,
 ) -> CType {
@@ -397,6 +398,9 @@ fn rewrite_decl(
             for (_, sig) in i.methods.iter_mut() {
                 sig.node.ty = substitute(&sig.node.ty, expanded, errors, sig.span);
             }
+            for default in i.defaults.iter_mut() {
+                rewrite_fndef(default, expanded, errors);
+            }
         }
         CDecl::Primitive(_, sig) => {
             sig.node.ty = substitute(&sig.node.ty, expanded, errors, sig.span);
@@ -412,6 +416,91 @@ fn rewrite_fndef(
     if let Some(sig) = &mut fndef.signature {
         let span = sig.span;
         sig.node.ty = substitute(&sig.node.ty, expanded, errors, span);
+    }
+    let mut expand = |ty: &mut Spanned<CType>| {
+        ty.node = substitute(&ty.node, expanded, errors, ty.span);
+    };
+    for annotation in &mut fndef.annotations {
+        visit_type_arguments(&mut annotation.value, &mut expand);
+    }
+    visit_type_arguments(&mut fndef.body, &mut expand);
+}
+
+/// Calls `f` on every type argument (`g @T`) in `expr`.
+pub fn visit_type_arguments(expr: &mut Spanned<CExpr>, f: &mut dyn FnMut(&mut Spanned<CType>)) {
+    let mut each = |e: &mut Arc<Spanned<CExpr>>| visit_type_arguments(Arc::make_mut(e), f);
+    match &mut expr.node {
+        CExpr::TypeApp(head, types) => {
+            each(head);
+            types.iter_mut().for_each(f);
+        }
+        CExpr::App(a, b) | CExpr::BinOp(_, a, b) => {
+            each(a);
+            each(b);
+        }
+        CExpr::Lambda(_, e)
+        | CExpr::Negate(e)
+        | CExpr::Section(_, _, e)
+        | CExpr::FieldAccess(e, _) => each(e),
+        CExpr::Annotated(annotations, e) => {
+            each(e);
+            for annotation in annotations {
+                visit_type_arguments(&mut annotation.value, f);
+            }
+        }
+        CExpr::If(a, b, c) => {
+            each(a);
+            each(b);
+            each(c);
+        }
+        CExpr::Let(bindings, body) => {
+            each(body);
+            for (_, e) in bindings {
+                visit_type_arguments(e, f);
+            }
+        }
+        CExpr::Case(value, arms) => {
+            each(value);
+            for (_, e) in arms {
+                visit_type_arguments(e, f);
+            }
+        }
+        CExpr::Do(statements, result) => {
+            each(result);
+            for statement in statements {
+                match statement {
+                    CDoStmt::Bind(_, e) | CDoStmt::Expr(e) => visit_type_arguments(e, f),
+                    CDoStmt::Let(bindings) => {
+                        for (_, e) in bindings {
+                            visit_type_arguments(e, f);
+                        }
+                    }
+                }
+            }
+        }
+        CExpr::List(es) | CExpr::Tuple(es) => {
+            for e in es {
+                visit_type_arguments(e, f);
+            }
+        }
+        CExpr::Record(_, fields) => {
+            for (_, e) in fields {
+                visit_type_arguments(e, f);
+            }
+        }
+        CExpr::RecordUpdate(base, fields) => {
+            each(base);
+            for (_, e) in fields {
+                visit_type_arguments(e, f);
+            }
+        }
+        CExpr::Var(_)
+        | CExpr::Ctor(_)
+        | CExpr::IntLit(_)
+        | CExpr::FloatLit(_)
+        | CExpr::StringLit(_)
+        | CExpr::Unit
+        | CExpr::Hole => {}
     }
 }
 

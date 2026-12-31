@@ -5,7 +5,10 @@
 //! here is restated by hand — instance-method checking, operator typing,
 //! and the prelude's value schemes all read the same parsed signatures.
 
-use knot_canonical::prelude::{prelude, BuiltinInterface};
+use std::collections::HashMap;
+
+use knot_canonical::ast::CType;
+use knot_canonical::prelude::{builtin_type_ref, prelude, BuiltinInterface};
 use knot_syntax::ast::ty::{Type, TypeSignature};
 
 pub fn interface(name: &str) -> Option<&'static BuiltinInterface> {
@@ -29,6 +32,44 @@ pub fn method_signature(interface_name: &str, method: &str) -> Option<&'static T
         .iter()
         .find(|(name, _)| name == method)
         .map(|(_, sig)| sig)
+}
+
+/// The type of `method` of `interface` in the instance on `targets`: the type
+/// that the class declares, with the types of the instance head in place of the
+/// class's variables. The names of the method's own type variables get a `'`
+/// at the end that keeps them apart from those of the instance head.
+pub fn instance_method_type(
+    interface_name: &str,
+    method: &str,
+    targets: &[CType],
+) -> Option<CType> {
+    fn build(ty: &Type, class: &HashMap<&str, &CType>) -> CType {
+        let all = |types: &[Type]| types.iter().map(|t| build(t, class)).collect::<Vec<_>>();
+        match ty {
+            Type::Var(name) => match class.get(name.as_str()) {
+                Some(target) => (*target).clone(),
+                None => CType::Var(format!("{name}'")),
+            },
+            Type::VarApp(name, args) => match class.get(name.as_str()) {
+                Some(CType::Named(head, leading)) => {
+                    let mut parts = leading.clone();
+                    parts.extend(all(args));
+                    CType::Named(head.clone(), parts)
+                }
+                _ => CType::VarApp(format!("{name}'"), all(args)),
+            },
+            Type::Named(name, args) if name == "Unit" && args.is_empty() => CType::Unit,
+            Type::Named(name, args) => CType::Named(builtin_type_ref(name), all(args)),
+            Type::Fn(a, b) => {
+                CType::Fn(Box::new(build(a, class)), Box::new(build(b, class)))
+            }
+            Type::Tuple(parts) => CType::Tuple(all(parts)),
+            Type::Unit => CType::Unit,
+        }
+    }
+    let class = interface(interface_name)?.vars.iter().map(String::as_str);
+    let class = class.zip(targets).collect();
+    Some(build(&method_signature(interface_name, method)?.ty, &class))
 }
 
 /// How many type arguments the interface's own variable takes in its

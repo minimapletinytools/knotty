@@ -55,7 +55,10 @@ impl Walker<'_> {
             }
             let siblings = self.pending.len();
             match work {
-                Work::Visit { site, request, ty } => self.run_maybe_request(site, request, ty)?,
+                Work::Visit { site, request, ty } => {
+                    let result = self.run_maybe_request(site, request, ty);
+                    self.stop_part(result)?
+                }
                 Work::ListRemainder(rest) => self.resume_list_route(*rest)?,
                 Work::Complete(entries) => self.unravel_cache.complete(entries),
             }

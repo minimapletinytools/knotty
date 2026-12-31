@@ -12,25 +12,25 @@ data Map k v = Tip | Bin Int k v (Map k v) (Map k v)
 empty :: Map k v
 empty = Tip
 
-@unravel(🧶singleton)
+#unravel(🧶singleton)
 singleton :: k -> v -> Map k v
 singleton k v = Bin 1 k v Tip Tip
 
-@unravel(🧶unchangeable)
+#unravel(🧶unchangeable)
 size :: Map k v -> Int
 size m =
   case m of
     Tip -> 0
     Bin n _ _ _ _ -> n
 
-@unravel(🧶unchangeable)
+#unravel(🧶unchangeable)
 null :: Map k v -> Bool
 null m =
   case m of
     Tip -> True
     _ -> False
 
-@unravel(🧶lookup)
+#unravel(🧶lookup)
 lookup :: Ord k => k -> Map k v -> Maybe v
 lookup k m =
   case m of
@@ -41,11 +41,11 @@ lookup k m =
         GT -> lookup k r
         EQ -> Just x
 
-@unravel(🧶member)
+#unravel(🧶member)
 member :: Ord k => k -> Map k v -> Bool
 member k m = maybe False (const True) (lookup k m)
 
-@unravel(🧶insert)
+#unravel(🧶insert)
 insert :: Ord k => k -> v -> Map k v -> Map k v
 insert kx x m =
   case m of
@@ -57,21 +57,21 @@ insert kx x m =
         EQ -> Bin n kx x l r
 
 -- `insertWith f k new m` combines with an existing value as `f new old`.
-@unravel(🧶insertWith)
+#unravel(🧶insertWith)
 insertWith :: Ord k => (v -> v -> v) -> k -> v -> Map k v -> Map k v
 insertWith f k new m =
   case lookup k m of
     Nothing -> insert k new m
     Just old -> insert k (f new old) m
 
-@unravel(🧶adjust)
+#unravel(🧶adjust)
 adjust :: Ord k => (v -> v) -> k -> Map k v -> Map k v
 adjust f k m =
   case lookup k m of
     Nothing -> m
     Just v -> insert k (f v) m
 
-@unravel(🧶delete)
+#unravel(🧶delete)
 delete :: Ord k => k -> Map k v -> Map k v
 delete k m =
   case m of
@@ -83,7 +83,7 @@ delete k m =
         EQ -> glue l r
 
 -- Left-biased: a key in both keeps the first map's value.
-@unravel(🧶union)
+#unravel(🧶union)
 union :: Ord k => Map k v -> Map k v -> Map k v
 union a b = foldrWithKey insert b a
 
@@ -93,19 +93,19 @@ foldrWithKey f z m =
     Tip -> z
     Bin _ k v l r -> foldrWithKey f (f k v (foldrWithKey f z r)) l
 
-@unravel(🧶toList)
+#unravel(🧶toList)
 toList :: Map k v -> List (k, v)
 toList m = foldrWithKey (\k v acc -> (k, v) : acc) [] m
 
-@unravel(🧶keys)
+#unravel(🧶keys)
 keys :: Map k v -> List k
 keys m = foldrWithKey (\k _ acc -> k : acc) [] m
 
-@unravel(🧶elems)
+#unravel(🧶elems)
 elems :: Map k v -> List v
 elems m = foldrWithKey (\_ v acc -> v : acc) [] m
 
-@unravel(🧶fromList)
+#unravel(🧶fromList)
 fromList :: Ord k => List (k, v) -> Map k v
 fromList pairs = foldl (\m (k, v) -> insert k v m) empty pairs
 
@@ -219,14 +219,14 @@ instance (Show k, Show v) => Show (Map k v) where
   show m = "fromList " <> show (toList m)
 
 instance Ord k => Semigroup (Map k v) where
-  @unravel(🧶union)
+  #unravel(🧶union)
   (<>) = union
 
 instance Ord k => Monoid (Map k v) where
   mempty = Tip
 
 instance Functor (Map k) where
-  @unravel(🧶fmap)
+  #unravel(🧶fmap)
   fmap f m =
     case m of
       Tip -> Tip

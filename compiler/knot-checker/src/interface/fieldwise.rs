@@ -6,7 +6,9 @@
 //! `materialize` that the instance leaves out as well: it calls `materialize`
 //! of each field pair with `Just` of the current record's field. Where there
 //! is no current record, it passes `Just` of the field of `default` if the
-//! value record has a `Default` instance, and `Nothing` otherwise. Both
+//! value record has a `Default` instance, and `Nothing` otherwise. It writes a
+//! `combine` that the instance leaves out too: it returns the request record of
+//! `combine` of each two field requests, or `Nothing` where one is `Nothing`. Both
 //! records must have exactly the same field names, all in scope.
 
 use knot_canonical::ast::{CDecl, CInstanceDecl, CType};

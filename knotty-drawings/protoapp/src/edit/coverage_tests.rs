@@ -214,7 +214,7 @@ fn nodes_written_with_their_constructors_take_edits_in_place() {
 #[test]
 fn user_unravels_take_maybe_requests_for_the_types_of_the_library() {
     let functions = r#"
-@unravel(🧶spin)
+#unravel(🧶spin)
 spin :: Float -> TransformOp
 spin turns = Rotate (turns * 90) Nothing
 
@@ -224,7 +224,7 @@ spin turns = Rotate (turns * 90) Nothing
   Just (Rotate angle Nothing) -> Unravel (Just (angle / 90))
   _ -> Snag
 
-@unravel(🧶seg)
+#unravel(🧶seg)
 seg :: Float -> PathCommand
 seg x = LineTo x 0
 
@@ -234,7 +234,7 @@ seg x = LineTo x 0
   Just (LineTo x y) -> if y == 0 then Unravel (Just x) else Snag
   _ -> Snag
 
-@unravel(🧶fit)
+#unravel(🧶fit)
 fit :: Float -> Maybe ViewBox
 fit size = Just ViewBox { minX = 0, minY = 0, width = size, height = size }
 
@@ -890,15 +890,15 @@ import KnottyDrawings as D
 base :: Int
 base = 8
 
-@whip(D.IntSlider "Density" 1 32)
-@whip(IntSlider "Fine density" 4 12)
+#whip(D.IntSlider "Density" 1 32)
+#whip(IntSlider "Fine density" 4 12)
 decorations :: Int
 decorations = base
 
 unused :: Int
 unused = 6
 
-@whip(IntSlider "Wrong type" 1 8)
+#whip(IntSlider "Wrong type" 1 8)
 label :: String
 label = "text"
 
@@ -948,9 +948,9 @@ fn object_whips_follow_references_across_occurrences_and_revisions() {
     let mut f = Fixture::source(r#"module Drawing where
 import KnottyDrawings
 
-@whip(OnNode curve (IntSlider "Count" 1 16))
-@whip(OnNode anonymous (IntSlider "Anonymous" 1 16))
-@whip(OnNode absent (IntSlider "Absent" 1 16))
+#whip(OnNode curve (IntSlider "Count" 1 16))
+#whip(OnNode anonymous (IntSlider "Anonymous" 1 16))
+#whip(OnNode absent (IntSlider "Absent" 1 16))
 count :: Int
 count = 8
 
@@ -997,11 +997,11 @@ fn scale_whips_belong_to_every_node_of_a_list_and_multiply_a_float() {
         r#"module Drawing where
 import KnottyDrawings
 import Types
-@whip(OnNodes dots (ScaleHandle "Dot scale"))
-@whip(ScaleHandle "No anchor")
+#whip(OnNodes dots (ScaleHandle "Dot scale"))
+#whip(ScaleHandle "No anchor")
 scale :: Float
 scale = 1.0
-@whip(OnNodes dots (ScaleHandle "Wrong type"))
+#whip(OnNodes dots (ScaleHandle "Wrong type"))
 count :: Int
 count = 3
 dotAt :: Int -> Node
@@ -1051,10 +1051,10 @@ fn whips_preview_like_any_other_edit_and_keep_one_undo_entry() {
         r#"module Drawing where
 import KnottyDrawings
 import Types
-@whip(OnNodes dots (ScaleHandle "Dot scale"))
+#whip(OnNodes dots (ScaleHandle "Dot scale"))
 scale :: Float
 scale = 1.0
-@whip(IntSlider "Count" 1 8)
+#whip(IntSlider "Count" 1 8)
 count :: Int
 count = 3
 dotAt :: Int -> Node

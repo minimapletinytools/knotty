@@ -52,6 +52,10 @@ pub enum CExpr {
     Hole,
     Lambda(Vec<Spanned<CPattern>>, Arc<Spanned<CExpr>>),
     App(Arc<Spanned<CExpr>>, Arc<Spanned<CExpr>>),
+    /// `f @Int @(Maybe a)`. A variable of a type argument whose name starts
+    /// with `_` is a wildcard, `_0` for the first one of the type argument;
+    /// every other variable is in scope.
+    TypeApp(Arc<Spanned<CExpr>>, Vec<Spanned<CType>>),
     /// `l op r`, with `op` resolved like any other value name (a builtin
     /// operator, a user-defined one, or a backticked function). Kept apart
     /// from `App` because it was written infix; it means `op l r`. A bare
@@ -200,6 +204,9 @@ impl CConstraint {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct CTypeSignature {
+    /// The type variables in the order in which type arguments give them. See
+    /// `knot_syntax::ast::ty::TypeSignature::quantified_vars`.
+    pub vars: Vec<String>,
     pub constraints: Vec<CConstraint>,
     pub ty: CType,
 }
@@ -355,4 +362,94 @@ pub struct CModule {
     /// The data types of the module that have an instance of the derived
     /// data family, and the reason for each one that has none.
     pub requests: std::sync::Arc<crate::derived::Requests>,
+}
+
+impl CType {
+    /// Appends the type variables of the type to `out`, in the order of their
+    /// first use, without the ones that `out` already holds.
+    pub fn collect_vars(&self, out: &mut Vec<String>) {
+        let mut add = |name: &String| {
+            if !out.contains(name) {
+                out.push(name.clone());
+            }
+        };
+        match self {
+            CType::Var(name) => add(name),
+            CType::VarApp(name, args) => {
+                add(name);
+                args.iter().for_each(|a| a.collect_vars(out));
+            }
+            CType::Named(_, args) | CType::Tuple(args) => {
+                args.iter().for_each(|a| a.collect_vars(out));
+            }
+            CType::Fn(a, b) => {
+                a.collect_vars(out);
+                b.collect_vars(out);
+            }
+            CType::Unit => {}
+        }
+    }
+}
+
+/// Calls `f` on `expr` and on every expression in it, other than the values of
+/// annotations.
+pub fn walk<'a>(expr: &'a Spanned<CExpr>, f: &mut dyn FnMut(&'a Spanned<CExpr>)) {
+    f(expr);
+    match &expr.node {
+        CExpr::App(a, b) | CExpr::BinOp(_, a, b) => {
+            walk(a, f);
+            walk(b, f);
+        }
+        CExpr::Lambda(_, e)
+        | CExpr::Negate(e)
+        | CExpr::Section(_, _, e)
+        | CExpr::FieldAccess(e, _)
+        | CExpr::Annotated(_, e)
+        | CExpr::TypeApp(e, _) => walk(e, f),
+        CExpr::If(a, b, c) => {
+            walk(a, f);
+            walk(b, f);
+            walk(c, f);
+        }
+        CExpr::Let(bindings, body) => {
+            bindings.iter().for_each(|(_, e)| walk(e, f));
+            walk(body, f);
+        }
+        CExpr::Case(value, arms) => {
+            walk(value, f);
+            arms.iter().for_each(|(_, e)| walk(e, f));
+        }
+        CExpr::Do(statements, result) => {
+            for statement in statements {
+                match statement {
+                    CDoStmt::Bind(_, e) | CDoStmt::Expr(e) => walk(e, f),
+                    CDoStmt::Let(bindings) => bindings.iter().for_each(|(_, e)| walk(e, f)),
+                }
+            }
+            walk(result, f);
+        }
+        CExpr::List(es) | CExpr::Tuple(es) => es.iter().for_each(|e| walk(e, f)),
+        CExpr::Record(_, fields) => fields.iter().for_each(|(_, e)| walk(e, f)),
+        CExpr::RecordUpdate(base, fields) => {
+            walk(base, f);
+            fields.iter().for_each(|(_, e)| walk(e, f));
+        }
+        CExpr::Var(_)
+        | CExpr::Ctor(_)
+        | CExpr::IntLit(_)
+        | CExpr::FloatLit(_)
+        | CExpr::StringLit(_)
+        | CExpr::Unit
+        | CExpr::Hole => {}
+    }
+}
+
+impl CExpr {
+    /// The expression without its type arguments: `f` for `f @Int`.
+    pub fn without_type_arguments(&self) -> &CExpr {
+        match self {
+            CExpr::TypeApp(head, _) => &head.node,
+            other => other,
+        }
+    }
 }

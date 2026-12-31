@@ -10,4 +10,4 @@ module Story where
 import KnottyDrawings
 import Types
 
-program = svg 240 160 [@cleat (@cleat (rect 40 40 160 80) |> set_fill tomato) |> set_opacity 0.8]
+program = svg 240 160 [#cleat (#cleat (rect 40 40 160 80) |> set_fill tomato) |> set_opacity 0.8]

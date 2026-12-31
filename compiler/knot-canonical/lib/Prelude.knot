@@ -74,7 +74,7 @@ error :: String -> a
 undefined :: a
 undefined = error "Prelude.undefined"
 
-@unravel(🧶not)
+#unravel(🧶not)
 not :: Bool -> Bool
 not b =
   case b of
@@ -105,13 +105,13 @@ either f g r =
     Left e -> f e
     Right a -> g a
 
-@unravel(🧶fst)
+#unravel(🧶fst)
 fst :: (a, b) -> a
 fst p =
   case p of
     (a, _) -> a
 
-@unravel(🧶snd)
+#unravel(🧶snd)
 snd :: (a, b) -> b
 snd p =
   case p of
@@ -128,18 +128,18 @@ uncurry f p =
 
 -- Functions ------------------------------------------------------------------
 
-@unravel(🧶id)
+#unravel(🧶id)
 id :: a -> a
 id x = x
 
--- Marks the value so far as a cleat: `e |> cleat` is `@cleat (e)`. A lasher
--- is added right after it and `e` stays as written. `@cleat` on a function
+-- Marks the value so far as a cleat: `e |> cleat` is `#cleat (e)`. A lasher
+-- is added right after it and `e` stays as written. `#cleat` on a function
 -- makes every call to it a cleat.
-@cleat
+#cleat
 cleat :: a -> a
 cleat x = x
 
-@unravel(🧶const)
+#unravel(🧶const)
 const :: a -> b -> a
 const x _ = x
 
@@ -180,15 +180,26 @@ until p f x = if p x then x else until p f (f x)
 -- | `Just value`, and `value` does not fit | `value` changed only where the constriction requires a change |
 -- | `Nothing` | a value built from the constriction, and from `default` where the instance uses it |
 --
+-- `combine first second` returns a constriction that asks for what both
+-- constrictions ask for, or `Nothing` where the instance has none. If
+-- `combine first second` is `Just both`, every value that fits `both` fits
+-- `first` and `second`. `Nothing` does not say that no value fits both. The
+-- type of `combine` does not name `t`, so a call gives both types:
+-- `combine @(Maybe Int) @Int first second`.
+--
+-- The default `combine` returns `Nothing` for every two constrictions.
+--
 -- The default `materialize` builds no value: it returns `current` where the
 -- current value fits, and `Nothing` otherwise. An instance that defines
 -- `fits` alone therefore checks values and changes none. The compiler writes
--- both methods for an instance between two records that defines neither
+-- all three methods for an instance between two records that defines none
 -- (language-spec-notes.md §10.7).
 class Constriction s t where
   fits :: s -> t -> Bool
   materialize :: s -> Maybe t -> Maybe t
   materialize constriction current = fittingOr constriction current Nothing
+  combine :: s -> s -> Maybe s
+  combine _ _ = Nothing
 
 -- A function that takes a constriction, the current value, and a value built
 -- from the constriction alone. It returns `current` where the current value
@@ -203,6 +214,7 @@ fittingOr constriction current built = case current of
 instance Eq t => Constriction t t where
   fits expected actual = expected == actual
   materialize expected _ = Just expected
+  combine first second = if first == second then Just first else Nothing
 
 instance Eq t => Constriction (Maybe t) t where
   fits constriction actual = case constriction of
@@ -211,12 +223,20 @@ instance Eq t => Constriction (Maybe t) t where
   materialize request current = case request of
     Nothing -> current
     Just _ -> request
+  combine first second = case first of
+    Nothing -> Just second
+    Just expected -> if fits second expected then Just first else Nothing
 
 instance Eq t => Constriction (List t) t where
   fits alternatives actual = any (\expected -> expected == actual) alternatives
   materialize alternatives current = fittingOr alternatives current (case alternatives of
     [] -> Nothing
     first : _ -> Just first)
+  -- The alternatives that both lists have. No value fits a list with no
+  -- alternative, so two lists with none in common have no combined request.
+  combine first second = case filter (fits second) first of
+    [] -> Nothing
+    both -> Just both
 
 -- The requests for the built-in types. Each wraps the request type that the
 -- type already has: an exact value or none, a list request, one request for
@@ -380,44 +400,58 @@ instance Constriction (Sensitivity Int) Int where
     Sensitivity.Int inner -> fits inner actual
   materialize request current = case request of
     Sensitivity.Int inner -> materializeScalar inner current
+  combine (Sensitivity.Int first) (Sensitivity.Int second) =
+    fmap Sensitivity.Int (combine @(Maybe Int) @Int first second)
 
 instance Constriction (Sensitivity Integer) Integer where
   fits request actual = case request of
     Sensitivity.Integer inner -> fits inner actual
   materialize request current = case request of
     Sensitivity.Integer inner -> materializeScalar inner current
+  combine (Sensitivity.Integer first) (Sensitivity.Integer second) =
+    fmap Sensitivity.Integer (combine @(Maybe Integer) @Integer first second)
 
 instance Constriction (Sensitivity Float) Float where
   fits request actual = case request of
     Sensitivity.Float inner -> fits inner actual
   materialize request current = case request of
     Sensitivity.Float inner -> materializeScalar inner current
+  combine (Sensitivity.Float first) (Sensitivity.Float second) =
+    fmap Sensitivity.Float (combine @(Maybe Float) @Float first second)
 
 instance Constriction (Sensitivity String) String where
   fits request actual = case request of
     Sensitivity.String inner -> fits inner actual
   materialize request current = case request of
     Sensitivity.String inner -> materializeScalar inner current
+  combine (Sensitivity.String first) (Sensitivity.String second) =
+    fmap Sensitivity.String (combine @(Maybe String) @String first second)
 
 instance Constriction (Sensitivity ()) () where
   fits request actual = case request of
     Sensitivity.Unit inner -> fits inner actual
   materialize request current = case request of
     Sensitivity.Unit inner -> materializeScalar inner current
+  combine (Sensitivity.Unit first) (Sensitivity.Unit second) =
+    fmap Sensitivity.Unit (combine @(Maybe ()) @() first second)
 
 instance Constriction (Sensitivity (a -> b)) (a -> b) where
   fits _ _ = True
   materialize _ current = current
+  combine first _ = Just first
 
 instance Constriction (Sensitivity (IO a)) (IO a) where
   fits _ _ = True
   materialize _ current = current
+  combine first _ = Just first
 
 instance Constriction (Sensitivity a) a => Constriction (Sensitivity (List a)) (List a) where
   fits request actual = case request of
     Sensitivity.List inner -> fits inner actual
   materialize request current = case request of
     Sensitivity.List inner -> materialize inner current
+  combine (Sensitivity.List first) (Sensitivity.List second) =
+    fmap Sensitivity.List (combine @(ListConstriction (Sensitivity a)) @(List a) first second)
 
 instance (Constriction (Sensitivity a) a, Constriction (Sensitivity b) b, Sensitive a, Sensitive b) => Constriction (Sensitivity (a, b)) (a, b) where
   fits request actual = case request of
@@ -440,6 +474,14 @@ instance (Constriction (Sensitivity a) a, Constriction (Sensitivity b) b, Sensit
         x <- materialize ra Nothing
         y <- materialize rb Nothing
         pure (x, y)
+  combine first second = case first of
+    Sensitivity.Tuple2.Any -> Just second
+    Sensitivity.Tuple2.Tuple2 ra rb -> case second of
+      Sensitivity.Tuple2.Any -> Just first
+      Sensitivity.Tuple2.Tuple2 sa sb -> do
+        x <- combine @(Sensitivity a) @a ra sa
+        y <- combine @(Sensitivity b) @b rb sb
+        pure (Sensitivity.Tuple2.Tuple2 x y)
 
 instance (Constriction (Sensitivity a) a, Constriction (Sensitivity b) b, Constriction (Sensitivity c) c, Sensitive a, Sensitive b, Sensitive c) => Constriction (Sensitivity (a, b, c)) (a, b, c) where
   fits request actual = case request of
@@ -465,6 +507,15 @@ instance (Constriction (Sensitivity a) a, Constriction (Sensitivity b) b, Constr
         y <- materialize rb Nothing
         z <- materialize rc Nothing
         pure (x, y, z)
+  combine first second = case first of
+    Sensitivity.Tuple3.Any -> Just second
+    Sensitivity.Tuple3.Tuple3 ra rb rc -> case second of
+      Sensitivity.Tuple3.Any -> Just first
+      Sensitivity.Tuple3.Tuple3 sa sb sc -> do
+        x <- combine @(Sensitivity a) @a ra sa
+        y <- combine @(Sensitivity b) @b rb sb
+        z <- combine @(Sensitivity c) @c rc sc
+        pure (Sensitivity.Tuple3.Tuple3 x y z)
 
 -- A starting value for making one from nothing. A reverse edit that has to
 -- create a value, with no current one to adjust, refines this. Tuples, records
@@ -492,6 +543,11 @@ instance Constriction s a => Constriction (MaybeRequest s) a where
   materialize request current = case request of
     NoRequest -> current
     JustRequest constriction -> materialize constriction current
+  combine first second = case first of
+    NoRequest -> Just second
+    JustRequest one -> case second of
+      NoRequest -> Just first
+      JustRequest other -> fmap JustRequest (combine @s @a one other)
 
 -- Shared reverse-edit protocol. A wildcard tail never forces the remaining list.
 data ListConstriction s
@@ -518,6 +574,18 @@ instance Constriction s t => Constriction (ListConstriction s) (List t) where
     (case current of
       Just values -> values
       Nothing -> [])
+  combine first second = case first of
+    AnyRemainder -> Just second
+    ExactEnd -> case second of
+      Prepend _ _ -> Nothing
+      _ -> Just first
+    Prepend head tail -> case second of
+      AnyRemainder -> Just first
+      ExactEnd -> Nothing
+      Prepend otherHead otherTail -> do
+        x <- combine @s @t head otherHead
+        rest <- combine @(ListConstriction s) @(List t) tail otherTail
+        pure (Prepend x rest)
 
 -- A function that builds the list that fits `request` from the list
 -- `current`. `kept` takes the request for an element that `current` has and
@@ -906,17 +974,17 @@ instance Show Int where
     in if precedence > 6 && n < 0 then "(" <> text <> ")" else text
 
 instance Num Int where
-  @unravel(🧶plusIntegral)
+  #unravel(🧶plusIntegral)
   (+) = primIntAdd
-  @unravel(🧶minusIntegral)
+  #unravel(🧶minusIntegral)
   (-) = primIntSub
-  @unravel(🧶timesIntegral)
+  #unravel(🧶timesIntegral)
   (*) = primIntMul
   abs n = if n < 0 then negate n else n
   signum n = if n < 0 then negate 1 else if n == 0 then 0 else 1
-  @unravel(🧶integerToInt)
+  #unravel(🧶integerToInt)
   fromInteger = primIntegerToInt
-  @unravel(🧶negate)
+  #unravel(🧶negate)
   negate x = 0 - x
 
 instance Real Int where
@@ -928,7 +996,7 @@ instance Enum Int where
 
 instance Integral Int where
   quotRem n d = (primIntQuot n d, primIntRem n d)
-  @unravel(🧶intToInteger)
+  #unravel(🧶intToInteger)
   toInteger = primIntToInteger
 
 instance Eq Integer where
@@ -943,17 +1011,17 @@ instance Show Integer where
     in if precedence > 6 && n < 0 then "(" <> text <> ")" else text
 
 instance Num Integer where
-  @unravel(🧶plusIntegral)
+  #unravel(🧶plusIntegral)
   (+) = primIntegerAdd
-  @unravel(🧶minusIntegral)
+  #unravel(🧶minusIntegral)
   (-) = primIntegerSub
-  @unravel(🧶timesIntegral)
+  #unravel(🧶timesIntegral)
   (*) = primIntegerMul
   abs n = if n < 0 then negate n else n
   signum n = if n < 0 then negate 1 else if n == 0 then 0 else 1
-  @unravel(🧶id)
+  #unravel(🧶id)
   fromInteger n = n
-  @unravel(🧶negate)
+  #unravel(🧶negate)
   negate x = 0 - x
 
 instance Real Integer where
@@ -992,24 +1060,24 @@ instance Show Float where
     in if precedence > 6 && primStringTake 1 text == "-" then "(" <> text <> ")" else text
 
 instance Num Float where
-  @unravel(🧶plusFloat)
+  #unravel(🧶plusFloat)
   (+) = primFloatAdd
-  @unravel(🧶minusFloat)
+  #unravel(🧶minusFloat)
   (-) = primFloatSub
-  @unravel(🧶timesFloat)
+  #unravel(🧶timesFloat)
   (*) = primFloatMul
-  @unravel(🧶negateFloat)
+  #unravel(🧶negateFloat)
   negate = primFloatNegate
   abs = primFloatAbs
   signum = primFloatSignum
-  @unravel(🧶integralToFloat)
+  #unravel(🧶integralToFloat)
   fromInteger = primIntegerToFloat
 
 instance Real Float where
   toRational = primFloatToRational
 
 instance Fractional Float where
-  @unravel(🧶divideFloat)
+  #unravel(🧶divideFloat)
   (/) = primFloatDiv
   fromRational = primRationalToFloat
 
@@ -1061,7 +1129,7 @@ instance Show String where
   show = primStringShow
 
 instance Semigroup String where
-  @unravel(🧶appendString)
+  #unravel(🧶appendString)
   (<>) = primStringAppend
 
 instance Monoid String where
@@ -1235,14 +1303,14 @@ instance Show a => Show (List a) where
       "[" <> join (map show xs) <> "]"
 
 instance Semigroup (List a) where
-  @unravel(🧶appendList)
+  #unravel(🧶appendList)
   (<>) = (++)
 
 instance Monoid (List a) where
   mempty = []
 
 instance Functor List where
-  @unravel(🧶mapList)
+  #unravel(🧶mapList)
   fmap = map
 
 instance Applicative List where
@@ -1261,15 +1329,15 @@ instance Foldable List where
 instance Traversable List where
   traverse f xs = foldr (\x acc -> fmap (:) (f x) <*> acc) (pure []) xs
 
-@unravel(🧶mapList)
+#unravel(🧶mapList)
 map :: (a -> b) -> List a -> List b
 map f xs = foldr (\x acc -> f x : acc) [] xs
 
-@unravel(🧶appendList)
+#unravel(🧶appendList)
 (++) :: List a -> List a -> List a
 (++) xs ys = foldr (:) ys xs
 
-@unravel(🧶filter)
+#unravel(🧶filter)
 filter :: (a -> Bool) -> List a -> List a
 filter p xs = foldr (\x acc -> if p x then x : acc else acc) [] xs
 
@@ -1305,14 +1373,14 @@ init xs =
     [] -> error "Prelude.!!: index too large"
     x : rest -> if n == 0 then x else rest !! (n - 1)
 
-@unravel(🧶reverse)
+#unravel(🧶reverse)
 reverse :: List a -> List a
 reverse xs = foldl (flip (:)) [] xs
 
 concat :: Foldable t => t (List a) -> List a
 concat xss = foldr (<>) [] xss
 
-@unravel(🧶concatMap)
+#unravel(🧶concatMap)
 concatMap :: Foldable t => (a -> List b) -> t a -> List b
 concatMap f xs = foldr (\x acc -> f x <> acc) [] xs
 
@@ -1350,7 +1418,7 @@ cycle xs =
     [] -> error "Prelude.cycle: empty list"
     _ -> xs <> cycle xs
 
-@unravel(🧶take)
+#unravel(🧶take)
 take :: Int -> List a -> List a
 take n xs =
   if n <= 0 then []
@@ -1359,7 +1427,7 @@ take n xs =
       [] -> []
       x : rest -> x : take (n - 1) rest
 
-@unravel(🧶drop)
+#unravel(🧶drop)
 drop :: Int -> List a -> List a
 drop n xs =
   if n <= 0 then xs
@@ -1401,7 +1469,7 @@ zip xs ys = zipWith (\x y -> (x, y)) xs ys
 zip3 :: List a -> List b -> List c -> List (a, b, c)
 zip3 xs ys zs = zipWith3 (\x y z -> (x, y, z)) xs ys zs
 
-@unravel(🧶zipWith)
+#unravel(🧶zipWith)
 zipWith :: (a -> b -> c) -> List a -> List b -> List c
 zipWith f xs ys =
   case (xs, ys) of
@@ -1478,7 +1546,7 @@ intRange from step to =
 (^^) :: (Fractional a, Integral b) => a -> b -> a
 (^^) x n = if n >= 0 then x ^ n else recip (x ^ negate n)
 
-@unravel(🧶fromIntegral)
+#unravel(🧶fromIntegral)
 fromIntegral :: (Integral a, Num b) => a -> b
 fromIntegral x = fromInteger (toInteger x)
 
@@ -2336,7 +2404,7 @@ splitPin pin = case pin of
 -- A new element has no current value, so the callback's unravel runs on the
 -- `default` of the element type, and the source editor writes the `default`
 -- with the request that the unravel returns applied to it.
-@unravel(🧶growMap)
+#unravel(🧶growMap)
 growMap :: (a -> b) -> List a -> List b
 growMap f values = map f values
 

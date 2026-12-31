@@ -1,0 +1,53 @@
+-- story: A whip on one window
+-- group: 9. Whips
+-- status: works
+-- try: Select a window. Its Panes slider shows the panes of that window, and moving it changes
+--   the entry of that window alone. The windows share one list and one draw_window: the
+--   whipping function set_panes takes the part of the list that the window comes from.
+--   A window cannot be dragged here: draw_pane is a callback that captures the window.
+-- check: whip 0 2 4
+-- source: Opening { x = 105, y = 45, panes = (4) }
+-- check: whip 0 1 1
+-- source: Opening { x = 45, y = 45, panes = (1) }
+-- reject: whip 0 0 4
+-- reject: whip 0 1 9
+module Story where
+
+import KnottyDrawings
+import Types
+
+data Opening = Opening { x :: Float, y :: Float, panes :: Int } deriving (Eq)
+
+#whip(Fancy set_panes (OnNodes facade_windows (IntSlider "Panes" 1 6)))
+windows :: List Opening
+windows =
+    [ Opening { x = 45, y = 45, panes = 2 }
+    , Opening { x = 105, y = 45, panes = 3 }
+    , Opening { x = 165, y = 45, panes = 2 }
+    ]
+
+-- Ask for count panes in each window that the located request reaches.
+set_panes :: Int -> ListConstriction (Sensitivity Opening) -> ListConstriction (Sensitivity Opening)
+set_panes count located = case located of
+    Prepend Sensitivity.Story.Opening.Any rest -> Prepend anything (set_panes count rest)
+    Prepend _ rest -> Prepend (panes_only count) (set_panes count rest)
+    _ -> AnyRemainder
+
+panes_only :: Int -> Sensitivity Opening
+panes_only count = Sensitivity.Story.Opening.Opening { x = anything, y = anything, panes = exactly count }
+
+draw_window :: Opening -> Node
+draw_window w = group
+    ( [rect w.x w.y 40 50 |> set_fill (rgb 70 90 110)]
+        <> map (draw_pane w) (enumFromTo 0 (w.panes - 1))
+    )
+
+draw_pane :: Opening -> Int -> Node
+draw_pane w i =
+    let step = 37 / fromIntegral w.panes
+    in rect (w.x + 3 + fromIntegral i * step) (w.y + 3) (step - 3) 44 |> set_fill (rgb 170 210 230)
+
+facade_windows :: List Node
+facade_windows = map draw_window windows
+
+program = svg 250 160 ([rect 25 25 200 120 |> set_fill (rgb 200 120 90)] <> facade_windows)

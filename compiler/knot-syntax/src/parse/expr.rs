@@ -235,7 +235,8 @@ impl<'a> ParseState<'a> {
     /// one more argument of the previous one.
     fn expr_app(&mut self) -> Result<Spanned<Expr>, ParseError> {
         let start = self.pos.offset;
-        let head = self.expr_atom()?;
+        let mut head = self.expr_atom()?;
+        let mut type_args = Vec::new();
         let mut args = Vec::new();
         loop {
             let checkpoint = self.clone();
@@ -256,6 +257,20 @@ impl<'a> ParseState<'a> {
                 *self = checkpoint;
                 break;
             }
+            if self.peek() == Some(b'@') && !self.touches_previous_token() {
+                if !args.is_empty() {
+                    return Err(ParseError::new(
+                        ErrorKind::Custom(
+                            "a type argument comes before the value arguments: `f @Int x`"
+                                .to_string(),
+                        ),
+                        Span::new(self.pos.offset, self.pos.offset + 1),
+                    )
+                    .fatal());
+                }
+                type_args.push(self.type_argument()?);
+                continue;
+            }
             match self.expr_atom() {
                 Ok(arg) => args.push((arg, self.pos.offset)),
                 Err(err) if err.fatal => return Err(err),
@@ -264,6 +279,10 @@ impl<'a> ParseState<'a> {
                     break;
                 }
             }
+        }
+        if let Some(last) = type_args.last() {
+            let span = Span::new(start, last.span.end);
+            head = Spanned::new(span, Expr::TypeApp(Box::new(head), type_args));
         }
         let mut result = head;
         for (arg, end) in args {
@@ -282,15 +301,16 @@ impl<'a> ParseState<'a> {
     /// on top of a *value*, e.g. `point.x.y` or `(getPoint x).x`. Braces after
     /// a constructor build its record; after anything else they update one.
     ///
-    /// Also where prefix `@annotation`s attach (spec §13.3): a leading `@`
+    /// Also where prefix `#annotation`s attach (spec §13.3): a leading `#`
     /// here binds only to the single atom this call recurses into next
     /// (including its own field-access chain) — never to a wider application
     /// or operator expression, which is exactly why annotating one of those
-    /// needs explicit parens (`@{...} (f a b)`, not `@{...} f a b`). Holes
+    /// needs explicit parens (`#{...} (f a b)`, not `#{...} f a b`). Holes
     /// can't carry annotations at all (spec §15.3).
     fn expr_atom(&mut self) -> Result<Spanned<Expr>, ParseError> {
         self.skip_trivia()?;
-        if self.peek() == Some(b'@') {
+        self.reject_at_sign()?;
+        if self.at_annotation() {
             if self.in_annotation_value {
                 return Err(ParseError::new(
                     ErrorKind::Custom(
@@ -659,7 +679,7 @@ impl<'a> ParseState<'a> {
     }
 
     /// `field = expr, ...`: the entries of record construction and of an
-    /// `@{ key = value, ... }` annotation block.
+    /// `#{ key = value, ... }` annotation block.
     pub(crate) fn expr_record_field_list(
         &mut self,
     ) -> Result<Vec<(String, Spanned<Expr>)>, ParseError> {
@@ -736,7 +756,7 @@ impl<'a> ParseState<'a> {
     }
 
     /// A `let`-bound value has no dedicated declaration struct to hold
-    /// annotations the way `FnDef` does, so a leading `@` here (spec §13.1's
+    /// annotations the way `FnDef` does, so a leading `#` here (spec §13.1's
     /// stacked/block forms, above the binding just like a top-level
     /// signature) wraps the *value* in `Expr::Annotated` instead — the same
     /// representation prefix inline annotations already use, rather than
@@ -757,7 +777,8 @@ impl<'a> ParseState<'a> {
     ) -> Result<(Spanned<crate::ast::pattern::Pattern>, Spanned<Expr>), ParseError> {
         self.skip_trivia()?;
         let start = self.pos;
-        let annotations = if self.peek() == Some(b'@') {
+        self.reject_at_sign()?;
+        let annotations = if self.at_annotation() {
             self.annotation_list()?
         } else {
             Vec::new()
@@ -1535,11 +1556,25 @@ mod tests {
 
     #[test]
     fn an_annotation_needs_a_space_before_it() {
-        assert!(matches!(ex("f @cleat x"), Expr::App(..)));
-        assert!(matches!(ex("(@cleat x)"), Expr::Annotated(..)));
-        for src in ["f@cleat x", "f (x)@cleat", "@splice@cleat x"] {
+        assert!(matches!(ex("f #cleat x"), Expr::App(..)));
+        assert!(matches!(ex("(#cleat x)"), Expr::Annotated(..)));
+        for src in ["f@cleat x", "f (x)@cleat", "@cleat x", "#splice#cleat x"] {
             assert!(err(src).fatal, "{src}");
         }
+    }
+
+    #[test]
+    fn a_hash_that_starts_no_annotation_is_an_operator() {
+        for (src, op) in [
+            ("a # b", "#"),
+            ("a#b", "#"),
+            ("a # #cleat b", "#"),
+            ("a #+ b", "#+"),
+            ("a +# b", "+#"),
+        ] {
+            assert_eq!(chain_ops(&ex(src)), [op], "{src}");
+        }
+        assert!(matches!(ex("(# b)"), Expr::Section(..)));
     }
 
     #[test]
@@ -1548,7 +1583,7 @@ mod tests {
         assert!(matches!(ex("let p@(a, b) = q in p"), Expr::Let(..)));
         assert!(matches!(ex("do\n  m@(Just x) <- q\n  pure m"), Expr::Do(..)));
         assert!(matches!(
-            ex("case q of\n  m@(Just _) -> @cleat m\n  other -> other"),
+            ex("case q of\n  m@(Just _) -> #cleat m\n  other -> other"),
             Expr::Case(..)
         ));
         let message = format!("{:?}", err("case q of\n  (x : _) as all -> all").kind);
@@ -1853,9 +1888,9 @@ mod tests {
 
     #[test]
     fn prefix_annotation_binds_to_the_immediately_following_atom() {
-        // "@nodeId("n1") f y" -- the annotation attaches to `f`, the closest
+        // "#nodeId("n1") f y" -- the annotation attaches to `f`, the closest
         // *following* atom, not to the whole `f y` application.
-        let Expr::App(annotated_f, y) = ex(r#"@nodeId("n1") f y"#) else {
+        let Expr::App(annotated_f, y) = ex(r#"#nodeId("n1") f y"#) else {
             panic!("expected App")
         };
         assert_eq!(y.node, Expr::Var("y".to_string()));
@@ -1869,8 +1904,8 @@ mod tests {
 
     #[test]
     fn prefix_annotation_on_an_argument() {
-        // "f @nodeId("n1") y" -- annotates `y`, not the whole `f y`.
-        let Expr::App(f, annotated_y) = ex(r#"f @nodeId("n1") y"#) else {
+        // "f #nodeId("n1") y" -- annotates `y`, not the whole `f y`.
+        let Expr::App(f, annotated_y) = ex(r#"f #nodeId("n1") y"#) else {
             panic!("expected App")
         };
         assert_eq!(f.node, Expr::Var("f".to_string()));
@@ -1882,7 +1917,7 @@ mod tests {
 
     #[test]
     fn parens_widen_annotation_scope_to_a_whole_application() {
-        let Expr::Annotated(_, target) = ex(r#"@{ nodeId = "n1" } (f a b)"#) else {
+        let Expr::Annotated(_, target) = ex(r#"#{ nodeId = "n1" } (f a b)"#) else {
             panic!("expected Annotated")
         };
         assert!(matches!(target.node, Expr::App(_, _)));
@@ -1890,7 +1925,7 @@ mod tests {
 
     #[test]
     fn annotation_desugars_single_and_multi_arg_the_same_as_block_form() {
-        let single = ex(r#"@label("My Function") f"#);
+        let single = ex(r#"#label("My Function") f"#);
         let Expr::Annotated(anns, _) = &single else {
             panic!("expected Annotated")
         };
@@ -1899,7 +1934,7 @@ mod tests {
             Expr::StringLit("My Function".to_string())
         );
 
-        let multi = ex("@position(100, 200) f");
+        let multi = ex("#position(100, 200) f");
         let Expr::Annotated(anns, _) = &multi else {
             panic!("expected Annotated")
         };
@@ -1908,14 +1943,14 @@ mod tests {
 
     #[test]
     fn hole_cannot_carry_an_annotation() {
-        let mut s = ParseState::new(r#"@nodeId("x") _"#);
+        let mut s = ParseState::new(r#"#nodeId("x") _"#);
         let e = s.expr().unwrap_err();
         assert!(e.fatal);
     }
 
     #[test]
     fn let_binding_annotation_wraps_the_value_in_annotated() {
-        let src = "let\n  @nodeId(\"n1\")\n  @position(150, 300)\n  result = myFunc 42\nin result";
+        let src = "let\n  #nodeId(\"n1\")\n  #position(150, 300)\n  result = myFunc 42\nin result";
         let Expr::Let(bindings, _) = ex(src) else {
             panic!("expected Let")
         };

@@ -268,6 +268,9 @@ pub struct Env<'a> {
     /// ever locally scoped -- types and constructors are always module- or
     /// import-level.
     scopes: Vec<HashSet<String>>,
+    /// The type variables in scope: those of the enclosing signature's
+    /// `forall`, of the enclosing instance's head, or of the enclosing class.
+    type_vars: HashSet<String>,
     top_level_values: HashSet<String>,
     /// Fixity declarations for this module's own operators.
     top_level_fixities: HashMap<String, Fixity>,
@@ -318,6 +321,7 @@ impl<'a> Env<'a> {
         }
         Env {
             scopes: Vec::new(),
+            type_vars: HashSet::new(),
             top_level_values: HashSet::new(),
             top_level_fixities: HashMap::new(),
             top_level_types: HashSet::new(),
@@ -494,6 +498,23 @@ impl<'a> Env<'a> {
 
     pub fn pop_scope(&mut self) {
         self.scopes.pop();
+    }
+
+    /// Runs `body` with `vars` added to the type variables in scope.
+    pub fn with_type_vars<T>(
+        &mut self,
+        vars: impl IntoIterator<Item = String>,
+        body: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let outer = self.type_vars.clone();
+        self.type_vars.extend(vars);
+        let result = body(self);
+        self.type_vars = outer;
+        result
+    }
+
+    pub fn type_var_in_scope(&self, name: &str) -> bool {
+        self.type_vars.contains(name)
     }
 
     /// Binds `name` in the innermost scope. Callers that need duplicate-in-one-

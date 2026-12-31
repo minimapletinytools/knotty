@@ -37,6 +37,13 @@ pub enum CanonErrorKind {
         name: String,
         decl: String,
     },
+    /// A type variable that nothing brings into scope: in a type argument
+    /// (`f @a`), or in a signature whose `forall` does not name it
+    /// (`unbound_by_forall`).
+    TypeVariableNotInScope {
+        name: String,
+        unbound_by_forall: bool,
+    },
     /// The qualifier on `Foo.bar` doesn't match any import's alias or module
     /// path in scope. Always checkable locally (needs only this module's own
     /// import list, never another module's contents) — see `lib.rs` on why this

@@ -218,9 +218,9 @@ captured = do
 grouped :: Float -> Float -> Float
 grouped x y = (({- use x here -} x))
 
-@label("sample")
+#label("sample")
 grouped_number :: Int
-grouped_number = @whip("first") @whip("second") (@label("inner") (({- 🧶 -} 0x10 {- keep -})))
+grouped_number = #whip("first") #whip("second") (#label("inner") (({- 🧶 -} 0x10 {- keep -})))
 
 local_fn :: Maybe Float
 local_fn = do
@@ -286,7 +286,7 @@ local_fn = do
     definition: 'local_fn', snapshot: local.snapshot, changes: [position],
   } })).json();
   assert.equal(edited.ok, true, edited.reason);
-  assert(fs.readFileSync(file, 'utf8').includes('let @position(24, 48) addOne v = v + 1'));
+  assert(fs.readFileSync(file, 'utf8').includes('let #position(24, 48) addOne v = v + 1'));
 
 
 }
@@ -432,7 +432,7 @@ local_fn = do
     const circleAt = await moved(circle), chainAt = await moved(chain), tableAt = await moved(table);
     await save();
     const pinnedSource = fs.readFileSync(file, 'utf8');
-    assert.equal((pinnedSource.match(/@position\(/g) || []).length, 3);
+    assert.equal((pinnedSource.match(/#position\(/g) || []).length, 3);
     assert(pinnedSource.includes('circle x y 25'));
     await checkTable(80, 25);
     await page.reload();
@@ -444,7 +444,7 @@ local_fn = do
     assert.deepEqual(positioned.position, tableAt);
     await drag(circle.locator('.knot-label'), 18, 9);
     await save();
-    assert.equal((fs.readFileSync(file, 'utf8').match(/@position\(/g) || []).length, 3);
+    assert.equal((fs.readFileSync(file, 'utf8').match(/#position\(/g) || []).length, 3);
     async function undoTo(expected) {
       await Promise.all([
         page.waitForResponse(response => response.url() === url + '/api/undo'),
@@ -458,7 +458,7 @@ local_fn = do
     await undoTo(original);
 
     const authored = original.replace('cafe_table ::',
-      '@position(1, 2)\n@{ label = "Café table", position = (44.5, 19) }\ncafe_table ::');
+      '#position(1, 2)\n#{ label = "Café table", position = (44.5, 19) }\ncafe_table ::');
     fs.writeFileSync(file, authored);
     await page.reload();
     await loaded();
@@ -471,7 +471,7 @@ local_fn = do
     const shadow = original
       .replace(
         'cafe_table ::',
-        'y = 999\n\n@whip(IntSlider "Seats" 1 8)\nseatCount :: Int\nseatCount = 4\n\ncafe_table ::',
+        'y = 999\n\n#whip(IntSlider "Seats" 1 8)\nseatCount :: Int\nseatCount = 4\n\ncafe_table ::',
       )
       .replace('circle (x - 30) y 7', 'circle (let y = 41 in y) y 7');
     const incompatible = '\nchoose :: Bool -> Float -> Node\nchoose flag x = circle x x 10\n';
@@ -604,7 +604,7 @@ nested_box x y z = map (\x -> x + y) [x]
     assert.deepEqual(after.scope.body.inputs[0].position, await moved(inner));
     await undoTo(before);
 
-    const computed = before.replace('x + y) [x]', '@position(x, 12) (x + y)) [x]');
+    const computed = before.replace('x + y) [x]', '#position(x, 12) (x + y)) [x]');
     fs.writeFileSync(file, computed);
     await page.reload();
     await plus.waitFor();

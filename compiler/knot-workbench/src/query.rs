@@ -198,6 +198,7 @@ fn visit(e: &mut Spanned<Expr>, f: &mut impl FnMut(&mut Spanned<Expr>) -> bool) 
         | Expr::Negate(b)
         | Expr::Section(_, _, b)
         | Expr::FieldAccess(b, _)
+        | Expr::TypeApp(b, _)
         | Expr::Annotated(_, b) => visit(b, f),
         Expr::App(a, b) => {
             visit(a, f);

@@ -10,7 +10,7 @@
 
 use crate::ast::ty::{Constraint, Type, TypeSignature};
 use crate::error::{ErrorKind, ParseError};
-use crate::span::Span;
+use crate::span::{Span, Spanned};
 use crate::state::ParseState;
 
 impl<'a> ParseState<'a> {
@@ -19,11 +19,68 @@ impl<'a> ParseState<'a> {
     /// `ParseState::try_parse`) — `(Integral a, Num b)` looks exactly like the
     /// start of an ordinary tuple type until we know whether `=>` follows it.
     pub fn type_signature(&mut self) -> Result<TypeSignature, ParseError> {
+        let forall = self.forall_binders()?;
         let constraints = self
             .try_parse(Self::constraint_list_arrow)
             .unwrap_or_default();
         let ty = self.type_arrow()?;
-        Ok(TypeSignature { constraints, ty })
+        Ok(TypeSignature {
+            forall,
+            constraints,
+            ty,
+        })
+    }
+
+    /// `forall a b.` in front of a signature, or `None` if there is none.
+    fn forall_binders(&mut self) -> Result<Option<Vec<String>>, ParseError> {
+        self.skip_trivia()?;
+        if !self.peek_keyword("forall") {
+            return Ok(None);
+        }
+        self.expect_keyword("forall")?;
+        let mut binders: Vec<String> = Vec::new();
+        loop {
+            self.skip_trivia()?;
+            if self.peek() == Some(b'.') {
+                self.bump();
+                return Ok(Some(binders));
+            }
+            if !self.starts_value_ident() {
+                return Err(ParseError::new(
+                    ErrorKind::Expected("a type variable or the `.` that ends the `forall`"),
+                    Span::new(self.pos.offset, self.pos.offset),
+                )
+                .fatal());
+            }
+            let binder = self.lower_ident()?;
+            if binders.contains(&binder.node) {
+                return Err(ParseError::new(
+                    ErrorKind::Custom(format!("the `forall` names `{}` twice", binder.node)),
+                    binder.span,
+                )
+                .fatal());
+            }
+            binders.push(binder.node);
+        }
+    }
+
+    /// `@T`, a type argument, with the cursor on its `@`. `T` is a single
+    /// atom: `@Int`, `@(Maybe Int)`, `@_`.
+    pub(crate) fn type_argument(&mut self) -> Result<Spanned<Type>, ParseError> {
+        self.bump(); // '@'
+        let start = self.pos.offset;
+        if self.peek().is_none_or(|b| b.is_ascii_whitespace()) {
+            return Err(ParseError::new(
+                ErrorKind::Custom("a type argument has no space after its `@`: `f @Int`".into()),
+                Span::new(start - 1, start),
+            )
+            .fatal());
+        }
+        let outer = std::mem::replace(&mut self.in_type_argument, true);
+        let ty = self.type_atom();
+        self.in_type_argument = outer;
+        let ty = ty.map_err(ParseError::fatal)?;
+        Ok(Spanned::new(Span::new(start, self.pos.offset), ty))
     }
 
     /// `pub` because M5's `instance` declarations reuse it directly for their
@@ -166,6 +223,19 @@ impl<'a> ParseState<'a> {
                 let name = self.qualified_upper_start()?.node;
                 Ok(Type::Named(name, Vec::new()))
             }
+            Some(b'_') if self.in_type_argument && !self.value_ident_at(1) => {
+                self.bump();
+                Ok(Type::Var("_".to_string()))
+            }
+            _ if self.peek_keyword("forall") => Err(ParseError::new(
+                ErrorKind::Custom(
+                    "a `forall` belongs in front of a whole signature: \
+                     `f :: forall a. a -> a`"
+                        .to_string(),
+                ),
+                Span::new(self.pos.offset, self.pos.offset),
+            )
+            .fatal()),
             _ if self.starts_value_ident() => {
                 let name = self.lower_ident()?.node;
                 Ok(Type::Var(name))

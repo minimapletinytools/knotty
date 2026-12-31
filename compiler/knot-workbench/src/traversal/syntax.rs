@@ -3,9 +3,9 @@ use knot_syntax::ast::pattern::PatternLiteral;
 use std::{cell::RefCell, collections::BTreeSet};
 
 /// A call that was unravelled into, with the request it was given: into a
-/// function body, or into the arguments of a `@splice` function.
+/// function body, or into the arguments of a `#splice` function.
 pub(super) struct Caller {
-    /// The call is a use of a `@splice` definition: a snag inside is
+    /// The call is a use of a `#splice` definition: a snag inside is
     /// answered by replacing the call.
     pub splice: bool,
     pub site: Site,
@@ -92,6 +92,28 @@ impl Site {
             locked: self.locked,
         }
     }
+    /// The site of `f` for the site of `f @Int`. It keeps the span and the type
+    /// of the whole, so a replacement takes the place of the type arguments
+    /// too: `Just 1` for `Nothing @Int`.
+    pub fn without_type_arguments(self) -> Self {
+        let CExpr::TypeApp(head, _) = &self.expr.node else {
+            return self;
+        };
+        let expr = Arc::new(Spanned::new(self.expr.span, head.node.clone()));
+        Self { expr, ..self }
+    }
+}
+/// A type argument as source text for a query module, `@(Maybe Types.Node)`.
+/// A type variable of the enclosing signature or instance has no name there,
+/// so it becomes the wildcard `_`, which the checker infers.
+fn type_argument(ty: &CType, module: &[String]) -> Result<String, EditError> {
+    let mut names = Vec::new();
+    ty.collect_vars(&mut names);
+    let wildcard = Ty::Named("_".into(), vec![]);
+    let vars = names.iter().map(|name| (name.as_str(), &wildcard)).collect();
+    records::instantiate(ty, &vars, module)
+        .map(|ty| format!("@{}", ty.source()))
+        .ok_or_else(|| EditError::Internal("type argument".into()))
 }
 pub(super) fn reference(r: &Ref, module: &[String]) -> GlobalName {
     match r {
@@ -260,6 +282,15 @@ fn render_inner(
         CExpr::FloatLit(n) => format!("({}e{})", n.significand(), n.exponent()),
         CExpr::StringLit(t) => quoted(t),
         CExpr::Unit => "()".into(),
+        CExpr::TypeApp(f, types) => format!(
+            "({} {})",
+            child(f)?,
+            types
+                .iter()
+                .map(|ty| type_argument(&ty.node, &s.module))
+                .collect::<Result<Vec<_>, _>>()?
+                .join(" ")
+        ),
         CExpr::App(f, a) => format!("({} {})", child(f)?, child(a)?),
         CExpr::BinOp(r, a, b) => format!("({} {} {})", named(r)?, child(a)?, child(b)?),
         CExpr::Section(SectionSide::Left, r, a) => format!("({} {})", named(r)?, child(a)?),

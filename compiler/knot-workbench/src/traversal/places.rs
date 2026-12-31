@@ -96,7 +96,10 @@ impl Places {
             CExpr::Section(SectionSide::Left | SectionSide::Right, op, a) => {
                 local(op, names).min(self.read(a, names, around))
             }
-            CExpr::Negate(a) | CExpr::Annotated(_, a) | CExpr::FieldAccess(a, _) => {
+            CExpr::Negate(a)
+            | CExpr::Annotated(_, a)
+            | CExpr::FieldAccess(a, _)
+            | CExpr::TypeApp(a, _) => {
                 self.read(a, names, around)
             }
             CExpr::If(a, b, c) => self

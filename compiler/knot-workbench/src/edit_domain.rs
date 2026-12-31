@@ -266,6 +266,7 @@ pub(crate) fn expressions(module: &CModule) -> impl Iterator<Item = &Spanned<CEx
             CExpr::Negate(e)
             | CExpr::Section(_, _, e)
             | CExpr::FieldAccess(e, _)
+            | CExpr::TypeApp(e, _)
             | CExpr::Annotated(_, e)
             | CExpr::Lambda(_, e) => pending.push(e),
             CExpr::Tuple(es) | CExpr::List(es) => pending.extend(es),

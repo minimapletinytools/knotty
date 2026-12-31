@@ -9,7 +9,7 @@ module Story where
 import KnottyDrawings
 import Types
 
-@whip(OnNodes dots (ScaleHandle "Dot scale"))
+#whip(OnNodes dots (ScaleHandle "Dot scale"))
 scale :: Float
 scale = 1.0
 

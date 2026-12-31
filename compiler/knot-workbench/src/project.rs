@@ -19,7 +19,7 @@ pub struct ProjectSnapshot {
     sources: BTreeMap<PathBuf, String>,
     entry: PathBuf,
     extension: EntryExtension,
-    /// Entry-file definitions marked `@belay`: read, never edited.
+    /// Entry-file definitions marked `#belay`: read, never edited.
     belayed: Vec<Span>,
 }
 impl ProjectSnapshot {
@@ -170,7 +170,7 @@ impl ProjectSnapshot {
             .get(&self.entry)?
             .get(span.start as usize..span.end as usize)
     }
-    /// The span lies in an entry-file definition marked `@belay`.
+    /// The span lies in an entry-file definition marked `#belay`.
     pub fn belayed(&self, span: Span) -> bool {
         self.belayed
             .iter()

@@ -11,7 +11,7 @@ Unravels translate output requests into input requests in a composable way. The 
 
 | Term | Meaning |
 | --- | --- |
-| unravel | A function attached to another function with `@unravel`. It takes the function's inputs and a request on its output, and returns requests on its inputs (§2). Never called a "rule". |
+| unravel | A function attached to another function with `#unravel`. It takes the function's inputs and a request on its output, and returns requests on its inputs (§2). Never called a "rule". |
 | unravelling | The process: the engine carries a request from the program's output back through the source by calling unravels (§3). |
 | request | An output that is requested. Unravelling tries to produce a candidate program whose output fits the request. |
 | constriction | The same thing as a request, at the lower level: a value of a `Constriction` type, which `fits` checks values against (§1). |
@@ -26,12 +26,17 @@ Unravels translate output requests into input requests in a composable way. The 
 | snag | A failure at one place in the source. The engine can still try to satisfy the request another way (§3 Snags). |
 | failure | The unravelling ends and the engine publishes no edit. A snag that reaches the top is a failure. Some failures are not snags and end the unravelling immediately (§3 Failures that are not snags). |
 | lash, lasher, cleat | To lash is to keep an expression and add a call around it. A lasher is a function that may be added. A cleat is a place where one may be added (§3 Lashing). |
-| belay | Belayed code is read-only: no edit may land in it. Library code is belayed. You can belay your own definition with `@belay` (§3 Read-only source). |
+| belay | Belayed code is read-only: no edit may land in it. Library code is belayed. You can belay your own definition with `#belay` (§3 Read-only source). |
 | candidate | The program that unravelling has produced, with the source edits made so far. A successful candidate type checks and its output fits the original request (§3). |
 | branch, converge | A request branches when an unravel sends a request to several inputs. Branches converge when two of them reach the same source value (§3). |
 | branch guard | A record of which branch of an `if` or `case` ran. The candidate must choose the same branch (§3 `if` and `case`). |
 | pass | The engine unravels converging requests in passes. Each pass changes one source value and pins it (§3 Branching and Converging). |
-| whip | An annotation that binds a value to a control in the application (§8). |
+| whip | An annotation that binds an expression to a becket in the application (§8). |
+| becket | The handle of a whip: a piece of UI that the application runtime defines, e.g. a slider or a drag handle, with which the user edits an annotated expression (§8). |
+| fancy whip | A whip with a whipping function (§8 Fancy whips). |
+| whipping function | A function that takes the value of a becket and the located request, and returns the request on the annotated expression (§8 Fancy whips). |
+| whip locating unravel | An unravel from an object in the output to an annotated expression that does not stop where a request already fits and edits no source (§8 Fancy whips). |
+| located request | The request that arrives at an annotated expression in a whip locating unravel (§8 Fancy whips). |
 
 ## 1. Constrictions and materialization
 
@@ -57,6 +62,44 @@ class Constriction c t where
 An instance that defines only `fits` gets a `materialize` that returns `current` if it fits `c`, and `Nothing` otherwise.
 
 We may refer to the value `c` as either a "request" or a "constriction". Do not refer to it as a "constraint".
+
+### Combining requests
+
+`combine` is a method of `Constriction` that takes two requests of one type and returns one request that asks for both:
+
+```knot
+class Constriction c t where
+  ...
+  combine :: c -> c -> Maybe c
+  combine _ _ = Nothing
+```
+
+`Nothing` means that the instance has no combined request. It does not mean that no value fits both. An instance that does not define `combine` returns `Nothing` for every two requests.
+
+`t` does not occur in the type of `combine`, so a call names both types with type arguments, as in GHC: `combine @(Maybe Int) @Int r1 r2`. The result depends on `t`: `Nothing` and `Just 3` combine to `Just 3` as `Maybe Int` requests for an `Int`, and to no request as exact requests for a `Maybe Int`.
+
+The instances for `Sensitivity` types define `combine`. The Prelude defines it for the built-in types, and the compiler generates it for data types:
+
+| The two `Sensitivity` requests | `combine` returns |
+| --- | --- |
+| `anything` and a request `r` | `Just r` |
+| two requests with the same constructor | `Just` that constructor with the requests for each field combined, or `Nothing` if a field has no combined request |
+| two requests for the same scalar value | `Just` that request |
+| two list requests | `Just` the list request with the requests for each element combined, or `Nothing` if an element has no combined request |
+| two requests for different scalar values, or with different constructors | `Nothing` |
+
+The other request types of the Prelude define `combine` too:
+
+| Request type | `combine` returns |
+| --- | --- |
+| `t`, as a request for exactly that value | `Just` the request if the two are equal, otherwise `Nothing` |
+| `Maybe t` | `Just` the other request if one is `Nothing`; otherwise the same as for `t` |
+| `List t`, as a list of alternatives | `Just` the alternatives that both lists have, or `Nothing` if they share none |
+| `MaybeRequest s` | `Just` the other request if one is `NoRequest`; otherwise the two requests that they hold, combined |
+| `ListConstriction s` | the same as for two list requests |
+| a tuple of requests | `Just` the tuple of the requests for each element combined, or `Nothing` if an element has no combined request |
+
+The compiler also writes `combine` for an instance between two records that leaves out `fits` (language-spec-notes.md §10.7), unless the instance defines `combine`. It returns `Just` the record of the requests for each field combined, or `Nothing` if a field has no combined request.
 
 ### Defaults
 
@@ -118,7 +161,7 @@ An unravel that can satisfy its request by changing more than one of its inputs 
 `Unravelled` is a monad, `Splice` and `Snag` both end a `do` block.
 
 
-TODO since we have Splice here, do we want @always_splice? Do we still want @splice_on_snag?
+TODO since we have Splice here, do we want #always_splice? Do we still want #splice_on_snag?
 
 
 ### Pins
@@ -150,7 +193,7 @@ data Feed a = Feed { value :: a, pinned :: Sensitivity a }
 - an unravel with one input never takes a `Feed`. If its only input is pinned nothing can change, so the engine does not call the unravel: the request must already fit
 - TODO `pinned` is `anything` for an input of which only some parts are fixed. Name the fixed parts, e.g. one field of a record. An unravel with one input then needs a `Feed` too
 
-Attach unravels using `@unravel(🧶name)` on functions or data constructors. An unravel is named 🧶 plus the name of the function it unravels.
+Attach unravels using `#unravel(🧶name)` on functions or data constructors. An unravel is named 🧶 plus the name of the function it unravels.
 
 ### Data constructors
 
@@ -176,6 +219,27 @@ The unravel function to be used is chosen in the following order
 2. Otherwise apply one declared `ToSensitivity` / `FromSensitivity` conversion (§5). If the conversion returns `Nothing`, the result is a `Snag`.
 3. Break ties within each group by annotation order. No ranking by input matches.
 4. If the selected unravel returns `Snag`, fail; do not try another unravel.
+
+### Unravel laws
+
+The laws for a constriction hold for every constriction `s`, values `a` and `b`, and `current :: Maybe a`:
+
+| Law | Note |
+| --- | --- |
+| `fits (exactly a) a` | For every `a` where `a == a`. `nan == nan` is `False`, so the law does not cover NaN |
+| `fits anything a` | Every value fits `anything` |
+| if `fits (exactly a) b` then `a == b` | |
+| if `fits s a` then `materialize s (Just a) == Just a` | An edit to one part of a value keeps the parts that already fit |
+| if `materialize s current == Just b` then `fits s b` | |
+| if `combine r1 r2 == Just r` and `fits r a` then `fits r1 a` and `fits r2 a` | A combined request can accept fewer values than the two requests do, and never more |
+
+**No-change law:** if the output of a function fits a request, an unravel of that function returns requests that the current inputs fit, or returns `Snag`.
+
+An unravel that computes an input from the output can break the no-change law by rounding: for `Float`, `(x + y) - y` is not always `x`. The unravel must first check whether the current inputs already give the requested output, and return `exactly` the current inputs if they do. The Prelude's unravels for `+`, `-`, `*` and `/` make this check.
+
+**Open request law:** an unravel that requests nothing of a value returns `anything` for that value. It does not return a constructor with `anything` in each field. Both requests accept every value of a type with one constructor, but the constructor shows that a request reached the value, and a fancy whip reads that difference (§8 Fancy whips).
+
+e.g. for an `Opening` that the request does not reach, an unravel returns `Sensitivity.Main.Opening.Any`, and not `Sensitivity.Main.Opening.Opening { x = anything, y = anything, panes = anything }`.
 
 
 ## 3. Unravelling
@@ -215,7 +279,7 @@ program = if x > 5 then x else 0
 
 ### Read-only source
 
-Imported library definitions are read-only. `@belay` on a definition flags your own code as read-only too, nothing inside can be edited in an unravel.
+Imported library definitions are read-only. `#belay` on a definition flags your own code as read-only too, nothing inside can be edited in an unravel.
 
 - an edit that would land in read-only source is a snag
 - read-only function can still arguments that are not read-only, and those arguments can be edited
@@ -226,10 +290,10 @@ A splice replaces the expression with a materialized request. A splice only happ
 
 - a literal: there are no inputs to request anything of, so the literal is replaced. If the request does not materialize it is a snag
 - an unravel that returns `Splice`: the call the unravel was run on is replaced
-- a use of a definition marked `@splice` (a call to it, or its name if it has no parameters): if unravelling through it snags, the use is replaced
+- a use of a definition marked `#splice` (a call to it, or its name if it has no parameters): if unravelling through it snags, the use is replaced
 
 ```knot
-@splice
+#splice
 tomato :: Color
 tomato = Rgb 255 99 71
 
@@ -238,7 +302,7 @@ program = circle 0 0 10 |> set_fill tomato
 program = circle 0 0 10 |> set_fill (Rgb 0 0 255)
 ```
 
-- there is no implicit splicing for now. A read only library constant is only replaced if it marked it `@splice`, otherwise it's a snag.
+- there is no implicit splicing for now. A read only library constant is only replaced if it marked it `#splice`, otherwise it's a snag.
 - the request must materialize, otherwise it is a snag
 
 FUTURE an "always splice" mark that replaces the use without unravelling through it first
@@ -250,7 +314,7 @@ Each of the following is a snag:
 
 - an unravel answers `Snag`
 - the edit would land in read-only source
-- a splice whose request does not materialize (at a literal, an unravel that answered `Splice`, or a `@splice` use)
+- a splice whose request does not materialize (at a literal, an unravel that answered `Splice`, or a `#splice` use)
 - an unravel requests something of a pinned input, and the pinned value does not fit that request
 - a request reaches a pinned source value that does not fit it, e.g. through an `if` that is not itself pinned
 - an unravel has no request it can send to one of its inputs, e.g. the value that input would need is not in the input's type. This is a snag in that input. No request was sent, so the unravel handles the snag itself: it treats that input as pinned and tries its other inputs, and answers `Snag` if none is left
@@ -262,14 +326,14 @@ A snag does not fail the edit right away. It goes back up one call at a time, an
 
 If the snag reaches the top the edit fails.
 
-e.g. with `plus` marked `@splice` and `plain` read-only
+e.g. with `plus` marked `#splice` and `plain` read-only
 
 ```knot
 plus plain shared   -- asking plain snags, so it is pinned and the `plus` unravel sends the request to shared
 plus plain plain    -- both snag, so unravelling has failed at `plus` and the call is spliced
 ```
 
-- a `@splice` value has no inputs, so a snag inside it has failed at that use and it is spliced. e.g. `set_fill tomato` asked for blue becomes `set_fill (Rgb 0 0 255)`
+- a `#splice` value has no inputs, so a snag inside it has failed at that use and it is spliced. e.g. `set_fill tomato` asked for blue becomes `set_fill (Rgb 0 0 255)`
 - `rings * 10` asked for 45 with `rings :: Int`. `rings` would need to be 4.5, which is not an `Int`. That is a snag in the `rings` input, so `*` sends the request to its other input and the `10` becomes `15`
 - `(rings * 7) + 0` asked for 45 with `rings = 4`. `+` requests 45 of `rings * 7`. Neither 45 / 7 nor 45 / 4 is an `Int`, so both inputs of `*` snag and `*` answers `Snag`. The engine pins the left input of `+` at 28 and calls `+` again, and `+` requests 17 of the `0`
 
@@ -292,23 +356,23 @@ List insertion can preserve existing expressions through constructor-context rec
 
 A lash keeps the expression and adds a call around it, e.g. `e` becomes `e |> set_stroke blue`.
 
-A function that can be lashed on is marked with `@lasher("name")`. The type it can lash onto is its last argument (the one `|>` feeds), which has the same type as its result.
+A function that can be lashed on is marked with `#lasher("name")`. The type it can lash onto is its last argument (the one `|>` feeds), which has the same type as its result.
 
 ```knot
-@lasher("stroke")
-@unravel(🧶set_stroke)
+#lasher("stroke")
+#unravel(🧶set_stroke)
 set_stroke :: Color -> Node -> Node
 ```
 
-A lash goes after a cleat. `@cleat` or `@cleat("name")` marks an expression as a cleat.
+A lash goes after a cleat. `#cleat` or `#cleat("name")` marks an expression as a cleat.
 
 ```knot
-@cleat (circle 120 80 30 |> set_fill tomato) |> rotate 30
+#cleat (circle 120 80 30 |> set_fill tomato) |> rotate 30
 -- asking for a blue stroke becomes
-@cleat (circle 120 80 30 |> set_fill tomato) |> set_stroke blue |> rotate 30
+#cleat (circle 120 80 30 |> set_fill tomato) |> set_stroke blue |> rotate 30
 ```
 
-`@cleat` can also go on a definition, then every use of it is a cleat. e.g. `@cleat` on `circle` makes every `circle x y r` a cleat. Prelude has `cleat x = x` marked this way so `e |> cleat` is a cleat.
+`#cleat` can also go on a definition, then every use of it is a cleat. e.g. `#cleat` on `circle` makes every `circle x y r` a cleat. Prelude has `cleat x = x` marked this way so `e |> cleat` is a cleat.
 
 The application sends with its request
 
@@ -323,13 +387,13 @@ If lashing fails either because no lash exists or no fit could be found, then th
 
 - a setter that got lashed onto after a cleat may pick up future requests thus preventing compatible lashes from acumulating.
 - a single lasher has to handle the full request by itself. We do not support double lashing yet.
-- each branch of a request lashes at its own cleat. e.g. `(@cleat (a), @cleat (b))` asked for a stroke on both becomes `(@cleat (a) |> set_stroke blue, @cleat (b) |> set_stroke blue)`. A branch that does not lash is unravelled as usual, and a value shared between branches converges as usual
+- each branch of a request lashes at its own cleat. e.g. `(#cleat (a), #cleat (b))` asked for a stroke on both becomes `(#cleat (a) |> set_stroke blue, #cleat (b) |> set_stroke blue)`. A branch that does not lash is unravelled as usual, and a value shared between branches converges as usual
 - if 2 branches reach the same cleat and their requsets are compatible, then it is lashed once. Otherwise the request fails
 - cleats can be nested, the outer one is reached first
 - a cleat in read-only source is ignored since nothing can be written after it
 - a cleat inside one branch of an `if` lashes inside that branch
 
-Creating a value with a library function uses the same marks, only the result type has to match. e.g. `circle` marked `@lasher("circle")` and a request that lists it writes a new list element as `circle default default default` and unravels through `circle`'s unravel. Otherwise the element is written using the engine's source deserialization of the element.
+Creating a value with a library function uses the same marks, only the result type has to match. e.g. `circle` marked `#lasher("circle")` and a request that lists it writes a new list element as `circle default default default` and unravels through `circle`'s unravel. Otherwise the element is written using the engine's source deserialization of the element.
 
 ### Braching and Converging
 
@@ -373,7 +437,7 @@ In the example
 
 Every unravel always runs on fresh values because each pass starts again from the output. There is no need to track which branch a value came from.
 
-If a pass fails the engine tries once more deciding values in the other order. It also tries the other order if the first one spliced a `@splice` use after a snag, and takes that edit if it splices none.
+If a pass fails the engine tries once more deciding values in the other order. It also tries the other order if the first one spliced a `#splice` use after a snag, and takes that edit if it splices none.
 
 This is not complete:
 - a pinned value is never revisited. `base * 2 + base` requested to be `36` needs `base = 12`, but going left first gives `13` and going right first gives `16`, and both fail. Only an unravel for the whole expression can solve this
@@ -961,18 +1025,18 @@ Skipping an input does not waive its pin, branch guards or final output validati
 
 By default, most runtimes will provide a default interfaces based on the program output so that the program can be unravelled based on those objects.
 
-We also want to allow such interafces to be manually declared in the program. A `@whip` annotation uses a "whipping" function to tie a variable of concrete non-function type to be unravelled to an "output object" which is application defined. 
+We also want to allow such interafces to be manually declared in the program. A `#whip` annotation uses a "whipping" function to tie a variable of concrete non-function type to be unravelled to an "output object" which is application defined. 
 The application will interpret this as it desires, in most cases binding the unravelling UI to some object in the program output or to some UI at the application scope
 
 e.g. 
 ```
-@whip(object_size_dragger wheel)
+#whip(object_size_dragger wheel)
 my_radius = 5
 
-@whip(object_center_dragger "x" wheel)
+#whip(object_center_dragger "x" wheel)
 some_number = 4
 
-@whip(object_center_dragger "y" wheel)
+#whip(object_center_dragger "y" wheel)
 my_expression = some_number + 1
 
 wheel = Circle some_number my_expression my_radius
@@ -983,19 +1047,136 @@ program = [wheel]
 (this example essentially illustrates how to reimplement what a reasonable default applicatio unravelling behavior for Circle might be)
 
 - several whips on one expression are allowed
-- the application defines the controls, where they are anchored, their UI and how they behave across program revisions
+- the application defines the beckets, where they are anchored, their UI and how they behave across program revisions
 - a whip previews its edit live like any other edit
 
-e.g. the drawing library has `IntSlider` and `ScaleHandle` controls and `OnNode` / `OnNodes` anchors:
+e.g. the drawing library has `IntSlider` and `ScaleHandle` beckets and `OnNode` / `OnNodes` anchors:
 
 ```knot
-@whip(OnNodes decorations (ScaleHandle "Shape scale"))
+#whip(OnNodes decorations (ScaleHandle "Shape scale"))
 shapeScale :: Float = 1.0
 ```
 
 Whips are implemented by the application. The engine only parses the annotation.
 
-FUTURE a whip's control is data the application reads, so it could also say which lashers (§3) to use, e.g. `@whip(Lash ["stroke"] (ColourPicker "Outline"))`
+FUTURE a becket is data the application reads, so it could also say which lashers (§3) to use, e.g. `#whip(Lash ["stroke"] (ColourPicker "Outline"))`
+
+### Fancy whips
+
+The drawing application has fancy whips for `IntSlider` beckets, e.g. the story `09-08-a-whip-on-one-window`.
+
+A fancy whip is a `#whip` with a whipping function. The whipping function returns the request on the annotated expression. It takes the value of the becket, and the request that arrives at the annotated expression when the engine unravels from the object that the whip is bound to.
+
+In the program below, every group in `facade_windows` comes from one element of `windows`. A plain whip on `windows` requests a value for the whole list, and cannot request a new `panes` for the selected window alone. A fancy whip can.
+
+```knot
+data Opening = Opening { x :: Float, y :: Float, panes :: Int } deriving (Eq)
+
+#whip(Fancy set_panes (OnNodes facade_windows (IntSlider "Panes" 1 6)))
+windows :: List Opening
+windows =
+    [ Opening { x = 45, y = 45, panes = 2 }
+    , Opening { x = 105, y = 45, panes = 3 }
+    ]
+
+facade_windows = map draw_window windows
+```
+
+`Fancy` is a constructor that takes a whipping function and a plain whip's argument:
+
+```knot
+data FancyWhip h s1 s2 = Fancy (h -> s1 -> s2) DrawingWhip
+```
+
+#### The whipping function
+
+For any `s1` and `s2` where `Constriction s1 t` and `Constriction s2 t` instances exist, and an annotated expression of type `t`:
+
+```knot
+some_valid_whipping_function :: h -> s1 -> s2
+```
+
+| Type | Value |
+| --- | --- |
+| `h` | The value of the becket, e.g. an `Int` for `IntSlider`. The application runtime defines its beckets and the type of the value that each one gives |
+| `s1` | The located request: a request on the annotated expression that shows which parts of it the object comes from |
+| `s2` | The request that the engine unravels from the annotated expression |
+
+`s1` and `s2` are concrete types. A function that is generic over `Constriction s1 t` can call only `fits` and `materialize`, so it cannot find the located part.
+
+The engine converts the located request to `s1` as it converts a request for an unravel (§2 Unravel selection). A whipping function that takes a `Sensitivity t` works with every request type that has a `ToSensitivity` instance. Several `#whip` annotations on one expression are separate beckets, not alternatives for one becket.
+
+e.g. `set_panes` requests `count` panes of each window that the located request reaches, and leaves every other window open:
+
+```knot
+set_panes :: Int -> ListConstriction (Sensitivity Opening) -> ListConstriction (Sensitivity Opening)
+set_panes count located = case located of
+  Prepend Sensitivity.Main.Opening.Any rest -> Prepend anything (set_panes count rest)
+  Prepend _ rest -> Prepend (Sensitivity.Main.Opening.Opening { x = anything, y = anything, panes = exactly count }) (set_panes count rest)
+  _ -> AnyRemainder
+```
+
+#### The located request
+
+The engine makes the located request with a whip locating unravel, which is `SourceEditor::locate`:
+
+1. Request `exactly` the current value of the object that the whip is bound to, and `anything` of the rest of the output. For a whip bound to a list of objects, the object is the one that the user selected.
+2. Unravel that request to the annotated expression. A normal unravel stops where the current value already fits the request. A whip locating unravel does not stop there. It stops only at a request for `anything`.
+3. Return the request that arrives at the annotated expression. A whip locating unravel edits no source.
+
+Step 1 is the default. An application runtime can start from a different request.
+
+| Part of the annotated expression | Located request for that part |
+| --- | --- |
+| One request reaches it | The request that reaches it |
+| Several requests reach it | The combination of the requests (Requests that meet, below) |
+| No request reaches it | `anything` |
+| The request snags on the way to it, or reaches an expression that the engine cannot unravel | `anything`. The whip locating unravel continues with the other parts of the output, and reports the reason |
+
+e.g. the user selects the second window. The located request is `anything` for the first window, which is `Sensitivity.Main.Opening.Any`, and requests `exactly` the current `x` and `y` of the second.
+
+The located request shows where unravelling the object leads. It does not list every value that the object depends on. e.g. `panes` can be `anything` for the selected window when `draw_window` uses `panes` only to choose how many bars to draw.
+
+A callback can read the annotated expression as a name and not through its argument, e.g. `k` in `map (\x -> x + k) xs`. The engine does not unravel through a callback to a name that it captures, so the located request on `k` is `anything`, and the engine reports the reason.
+
+The located request can also ask for the length of a list alone. e.g. the door comes after the windows in `map draw_window windows <> [draw_door door]`, so its position depends on the number of windows. The located request on `windows` for the door is `anything` for each window, followed by `ExactEnd`.
+
+The located request can reach several elements, e.g. when the position of a window depends on the window before it. The whipping function decides which of them to edit.
+
+#### Requests that meet
+
+Several requests can reach one part of the annotated expression, e.g. when `draw_window` uses `w.x` twice. The passes of §3 converge requests by editing a source value and evaluating the program again, so they do not combine two requests into one. A whip locating unravel edits no source, so it calls `combine` (§1 Combining requests):
+
+| The requests that meet | What the engine does |
+| --- | --- |
+| All have one type `s` | Calls `combine` of `Constriction s t` |
+| They have different types | Converts each one to `Sensitivity t` with its `ToSensitivity` instance, and calls `combine` of `Constriction (Sensitivity t) t` |
+
+The engine then converts the combined request to `s1`, the type that the whipping function takes, unless the request already has that type.
+
+The whip fails, and the engine reports why, in the following cases:
+
+- a request has no conversion that the engine needs
+- a conversion returns `Nothing`
+- `combine` returns `Nothing`
+
+`combine` of two `Sensitivity` requests does not return `Nothing` when every unravel on the way follows the no-change law: the current value fits both requests, so they cannot name different values.
+
+#### The current value of a becket
+
+The application runtime decides how a becket finds and shows its current value. It can use the whipping function: an `h` is the current value if the annotated expression fits `whipping_function h located`. A becket with few values, such as `IntSlider`, can try every value.
+
+e.g. with the second window selected, `windows` fits `set_panes 3 located` and does not fit `set_panes` of any other count, so the slider shows 3.
+
+#### Requests that fail
+
+An unravel from a becket can fail for any value of the becket. Every becket must expect this and show the failure to the user.
+
+FUTURE a way for a program to restrict the values that a becket offers
+
+#### Open questions
+
+- **Typing:** the checker does not type annotation values yet (unravel-design-followups.md §5). For a fancy whip it must check that `s1` and `s2` are request types for the annotated expression, and that `h` is the type of the value that the becket gives.
 
 
 # 9. Unsupported Features

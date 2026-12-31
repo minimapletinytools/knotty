@@ -14,7 +14,7 @@ impl Walker<'_> {
                     _ => false,
                 };
                 if retired {
-                    return unsupported("@materialize source templates were removed; implement Constriction.materialize instead");
+                    return unsupported("#materialize source templates were removed; implement Constriction.materialize instead");
                 }
             }
         }

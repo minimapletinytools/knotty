@@ -5,7 +5,7 @@ import Types
 
 -- Clear the selection to invite chicks, or select the moon to change the snow.
 -- Edit a scarf's fill or a lantern's radius in Properties to change the whole family.
-@whip(IntSlider "Trailing chicks" 1 4)
+#whip(IntSlider "Trailing chicks" 1 4)
 chickCount :: Int
 chickCount = 3
 
@@ -17,7 +17,7 @@ gusts = 4
 strays :: Int
 strays = 4
 
-@unravel(🧶snowfall)
+#unravel(🧶snowfall)
 snowfall :: Int -> Int -> Int
 snowfall groups singles = groups * 6 + singles
 
@@ -26,7 +26,7 @@ snowfall groups singles = groups * 6 + singles
     Nothing -> Unravel (anything, anything)
     Just total -> if total < 0 then Snag else Unravel (exactly (div total 6), exactly (mod total 6))
 
-@whip(OnNode moon (IntSlider "Snowflakes" 0 72))
+#whip(OnNode moon (IntSlider "Snowflakes" 0 72))
 snowCount :: Int
 snowCount = snowfall gusts strays
 
@@ -41,7 +41,7 @@ flame = 8.0
 negative :: Color -> Color
 negative (Rgb r g b) = Rgb (255 - r) (255 - g) (255 - b)
 
-@unravel(🧶dye)
+#unravel(🧶dye)
 dye :: Bool -> Color -> Color
 dye contrast color = if contrast then negative color else color
 
@@ -53,7 +53,7 @@ dye contrast color = if contrast then negative color else color
 
 -- Either the glass or its halo can drive the shared flame. Keep the five-unit
 -- halo and the housing sizes fixed; reject a radius below the unlit minimum.
-@unravel(🧶wick)
+#unravel(🧶wick)
 wick :: Float -> Float -> Float -> Float
 wick housing halo light = 2 + halo + housing * light
 

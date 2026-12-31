@@ -165,7 +165,21 @@ impl Walker<'_> {
             group(&pins),
             group(&vec!["False".into(); count])
         );
+        let locating = compiler.walker.locating.is_some();
         let (request_types, solve) = match answer {
+            // A contract that takes `Maybe a` can name only the whole input.
+            Answer::Value if locating => {
+                let open = compiler.is_open(output_request, &root.value);
+                let whole = values.iter().map(|v| format!("Just ({v})")).collect::<Vec<_>>();
+                (
+                    Ty::Tuple(types.iter().cloned().map(optional).collect()),
+                    format!(
+                        "  if {open} then Just {} else Just {}\n",
+                        group(&vec!["Nothing".into(); count]),
+                        group(&whole)
+                    ),
+                )
+            }
             Answer::Value => (
                 Ty::Tuple(types.iter().cloned().map(optional).collect()),
                 format!(
@@ -194,25 +208,40 @@ impl Walker<'_> {
                     count,
                     knot_canonical::derived::WILDCARD,
                 );
-                (
-                    Ty::Tuple(types.iter().map(constructor_rules::sensitivity_of).collect()),
-                    format!(
-                        "  {original}  in do\n    (asked, guard) <- {} input {} request\n    wanted <- {combine} {} asked\n    {} <- {candidate}\n    let {} = case wanted of\n          {parts} {} -> {}\n          _ -> {}\n    if guard ({}, {}, {}) && fits request (actual {}) && {checks}\n    then Just {} else Nothing\n",
+                let answered =
+                    Ty::Tuple(types.iter().map(constructor_rules::sensitivity_of).collect());
+                if locating {
+                    let solve = format!(
+                        "  {original}  in do\n    (asked, _) <- {} input {} request\n    wanted <- {combine} {} asked\n    pure (case wanted of\n      {parts} {} -> {}\n      _ -> {})\n",
                         root.unravel,
                         Compiler::nothing_asked(&unnamed),
                         group(&values),
-                        group(&candidates),
-                        group(&requests),
                         requests.join(" "),
                         group(&requests),
                         group(&open),
-                        group(&candidates),
-                        group(&pins),
-                        group(&vec!["False".into(); count]),
-                        candidates.join(" "),
-                        group(&requests)
-                    ),
-                )
+                    );
+                    (answered, solve)
+                } else {
+                    (
+                        answered,
+                        format!(
+                            "  {original}  in do\n    (asked, guard) <- {} input {} request\n    wanted <- {combine} {} asked\n    {} <- {candidate}\n    let {} = case wanted of\n          {parts} {} -> {}\n          _ -> {}\n    if guard ({}, {}, {}) && fits request (actual {}) && {checks}\n    then Just {} else Nothing\n",
+                            root.unravel,
+                            Compiler::nothing_asked(&unnamed),
+                            group(&values),
+                            group(&candidates),
+                            group(&requests),
+                            requests.join(" "),
+                            group(&requests),
+                            group(&open),
+                            group(&candidates),
+                            group(&pins),
+                            group(&vec!["False".into(); count]),
+                            candidates.join(" "),
+                            group(&requests)
+                        ),
+                    )
+                }
             }
         };
         let request_types = request_types.source();

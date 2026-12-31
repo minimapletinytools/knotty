@@ -10,6 +10,8 @@ mod lash;
 pub use lash::Lashing;
 use lash::{cleat_name, has, input_key};
 mod list_route;
+mod locate;
+pub use locate::Located;
 mod passes;
 mod materialization;
 mod places;
@@ -41,6 +43,7 @@ mod worklist;
 use projections::ProjectionKind;
 mod syntax;
 mod template;
+mod type_arguments;
 use crate::operation::TypedValue;
 use crate::{
     edit_domain::{CheckedSourceChange, EditDomain},
@@ -419,6 +422,66 @@ impl SourceEditor {
         walks.check()?;
         result
     }
+    /// A traversal of `snapshot` that has visited nothing and holds no pins.
+    fn walker<'a>(
+        &'a self,
+        snapshot: &'a ProjectSnapshot,
+        context: &'a PreparedContext,
+        limits: &EditLimits,
+        walks: &std::rc::Rc<source_walks::Walks>,
+    ) -> Walker<'a> {
+        Walker {
+            policies: growth::Policies::default(),
+            list_hints: vec![],
+            list_route_hits: 0,
+            list_route_misses: 0,
+            snapshot,
+            edit_domain: &context.edit_domain,
+            callback_factories: &self.callbacks,
+            callback_bodies: &self.bodies,
+            constructor_rules: &self.constructor_rules,
+            source_pins: Default::default(),
+            solver_pins: Default::default(),
+            proposals: vec![],
+            collect_proposals: false,
+            products: vec![],
+            bundled: &self.bundled,
+            probes: Probes::from_context(context.probes.clone(), limits.clone()),
+            scopes: vec![BTreeMap::new()],
+            patches: BTreeMap::new(),
+            replacements: BTreeMap::new(),
+            recipes: BTreeMap::new(),
+            patch_locations: BTreeMap::new(),
+            changed_spans: Default::default(),
+            visits: 0,
+            body_nodes: 0,
+            body_depth: 0,
+            pending: vec![],
+            source_values: Default::default(),
+            expr_keys: &context.expr_keys,
+            site_summaries: Default::default(),
+            unravel_cache: Default::default(),
+            obligations: vec![],
+            spliced: Default::default(),
+            spliced_calls: vec![],
+            splice_first: Default::default(),
+            splice_again: None,
+            patch_via: BTreeMap::new(),
+            snag: Default::default(),
+            snag_pins: Default::default(),
+            halt: None,
+            lasher_passed: false,
+            growth: Default::default(),
+            stepping: false,
+            stepped: false,
+            reversed: false,
+            step_proposals: vec![],
+            guards: vec![],
+            walks: walks.clone(),
+            entry_nodes: Default::default(),
+            locating: None,
+        }
+    }
     /// One attempt at the requests. `walks` records that a walk over source
     /// values stopped before its end; the caller then discards the result.
     #[allow(clippy::too_many_arguments)]
@@ -454,68 +517,21 @@ impl SourceEditor {
             .list_hints
             .as_ref()
             .filter(|_| requests.len() == 1);
-        let mut w = Walker {
-            policies: growth::Policies::default(),
-            list_hints: list_hints
-                .map(|h| h.lock().unwrap().clone())
-                .unwrap_or_default(),
-            list_route_hits: 0,
-            list_route_misses: 0,
-            snapshot,
-            edit_domain: &context.edit_domain,
-            callback_factories: &self.callbacks,
-            callback_bodies: &self.bodies,
-            constructor_rules: &self.constructor_rules,
-            source_pins: Default::default(),
-            solver_pins: Default::default(),
-            proposals: vec![],
-            collect_proposals: false,
-            products: vec![],
-            bundled: &self.bundled,
-            probes: Probes::from_context(context.probes.clone(), limits.clone()),
-            scopes: vec![BTreeMap::new()],
-            patches: BTreeMap::new(),
-            replacements: BTreeMap::new(),
-            recipes: BTreeMap::new(),
-            patch_locations: BTreeMap::new(),
-            changed_spans: Default::default(),
-            visits: 0,
-            body_nodes: 0,
-            body_depth: 0,
-            pending: vec![],
-            source_values: Default::default(),
-            expr_keys: &context.expr_keys,
-            site_summaries: Default::default(),
-            unravel_cache: Default::default(),
-            obligations: vec![],
-            spliced: Default::default(),
-            spliced_calls: vec![],
-            splice_first: Default::default(),
-            splice_again: None,
-            patch_via: BTreeMap::new(),
-            snag: snag.clone(),
-            snag_pins: snag_pins.clone(),
-            halt: halt.cloned(),
-            lasher_passed: false,
-            growth: growth.clone(),
-            stepping: false,
-            stepped: false,
-            reversed: false,
-            step_proposals: vec![],
-            guards: vec![],
-            walks: walks.clone(),
-            entry_nodes: Default::default(),
-        };
+        let mut w = self.walker(snapshot, context, &limits, walks);
+        w.list_hints = list_hints
+            .map(|h| h.lock().unwrap().clone())
+            .unwrap_or_default();
+        w.snag = snag.clone();
+        w.snag_pins = snag_pins.clone();
+        w.halt = halt.cloned();
+        w.growth = growth.clone();
         if context.reuse_route
             && requests.len() == 1
             && self.can_preload_queries(snapshot, requests[0], argument)
         {
             w.probes.enable_route()?;
         }
-        higher_order::validate_factories(&self.callbacks, &self.bodies)?;
-        w.reject_retired_materializers()?;
-        w.register_constructor_rules()?;
-        w.register_products(&self.products)?;
+        w.prepare_rules(self)?;
         // Check all roots against the immutable revision. Function-bearing
         // request values keep their original captures through final validation.
         let outputs = requests
@@ -852,7 +868,7 @@ struct Walker<'a> {
     spliced: std::collections::BTreeSet<(u32, u32)>,
     /// Those calls: what is reached through one is not unravelled further.
     spliced_calls: Vec<Arc<syntax::Caller>>,
-    /// The uses of `@splice` definitions that this order of the passes
+    /// The uses of `#splice` definitions that this order of the passes
     /// replaces without unravelling into them, by their spans.
     splice_first: std::collections::BTreeSet<(u32, u32)>,
     /// The span of a use that the current pass replaced and that an earlier
@@ -884,6 +900,8 @@ struct Walker<'a> {
     /// The expression nodes of the entry module, for `source_identity`, which
     /// fills it on its first use.
     entry_nodes: std::cell::OnceCell<solver_pins::ExpressionNodes>,
+    /// Set in a traversal of `SourceEditor::locate`, which edits nothing.
+    locating: Option<locate::Locating>,
 }
 /// The error of a splice whose request does not materialize: the request's
 /// type has no `materialize` for the value, it answered `Nothing`, or the
@@ -896,6 +914,13 @@ pub(in crate::traversal) enum RuleAnswer {
     Snag,
 }
 impl Walker<'_> {
+    /// Check and register what the application gave `editor`.
+    fn prepare_rules(&mut self, editor: &SourceEditor) -> Result<(), EditError> {
+        higher_order::validate_factories(&editor.callbacks, &editor.bodies)?;
+        self.reject_retired_materializers()?;
+        self.register_constructor_rules()?;
+        self.register_products(&editor.products)
+    }
     fn validate_candidate(
         &mut self,
         roots: &[std::path::PathBuf],
@@ -1225,8 +1250,14 @@ impl Walker<'_> {
         loop {
             s.whole = whole;
             self.visit_site()?;
-            self.obligations.push((s.clone(), r.clone(), t.clone()));
-            if self.fits(&s, &r, &t)? {
+            if self.locating.is_some() {
+                if self.is_open(&r, &t, s.ty.as_ref())? {
+                    return Ok(());
+                }
+            } else {
+                self.obligations.push((s.clone(), r.clone(), t.clone()));
+            }
+            if self.locating.is_none() && self.fits(&s, &r, &t)? {
                 // A later request in this pass must not break a request that
                 // names one value and fits. Hold nothing for any other request
                 // that fits, or some edits are lost: `Nothing` in
@@ -1297,6 +1328,10 @@ impl Walker<'_> {
                     s = inner;
                     continue;
                 }
+                CExpr::TypeApp(..) => {
+                    s = s.without_type_arguments();
+                    continue;
+                }
                 CExpr::Var(Ref::Local(n)) => {
                     let mut next = self.scopes[s.scope]
                         .get(n)
@@ -1315,15 +1350,18 @@ impl Walker<'_> {
                 }
                 CExpr::Var(reference_) => {
                     let g = reference(reference_, &s.module);
+                    if self.is_target(&g) {
+                        return self.arrive(s.ty.as_ref(), r, t);
+                    }
                     if let Some(f) = self.definition(&g) {
-                        // A value marked `@cleat` is a cleat where it is used.
+                        // A value marked `#cleat` is a cleat where it is used.
                         if f.params.is_empty() && f.annotations.iter().any(|a| a.key == "cleat") {
                             self.cleat(&s, cleat_name(&f.annotations))?;
                         }
                         // A value whose definition cannot be edited is
                         // read like a call with no arguments. An edit
                         // inside it is a snag, which replaces this use if
-                        // the definition is marked `@splice`.
+                        // the definition is marked `#splice`.
                         if f.params.is_empty() && !self.own(&g, &f) {
                             let caller = Arc::new(syntax::Caller {
                                 splice: has(&f.annotations, "splice"),
@@ -1339,7 +1377,7 @@ impl Walker<'_> {
                                 synthetic: false,
                                 projections: vec![],
                                 module: g.module,
-                                expr: Arc::new(f.body),
+                                expr: Arc::new(type_arguments::specialized_body(&f, s.ty.as_ref())),
                                 scope: 0,
                                 locked: s.locked,
                                 fixed: s.fixed,
@@ -1360,7 +1398,7 @@ impl Walker<'_> {
                                 synthetic: false,
                                 projections: vec![],
                                 module: g.module,
-                                expr: Arc::new(f.body),
+                                expr: Arc::new(type_arguments::specialized_body(&f, s.ty.as_ref())),
                                 scope: 0,
                                 locked: s.locked,
                                 fixed: s.fixed,
@@ -1445,14 +1483,18 @@ impl Walker<'_> {
     }
     /// Replace the expression at `s` with the value materialized from its
     /// request. A request that does not materialize is a snag at `s`.
+    /// A traversal that locates (`locate.rs`) edits nothing and ends here.
     fn materialize(&mut self, s: &Site, r: &TypedValue, t: &Ty) -> Result<(), EditError> {
+        if self.locating.is_some() {
+            return self.stop_reading(s, "takes a request that an edit answers by replacing it");
+        }
         match self.splice(s, r, t) {
             Err(Unmaterialized(cause)) => self.snag_because(s, cause),
             Ok(result) => result,
         }
     }
     /// Snag at `s`. Returns `cause`, the reason of the snag, where neither a
-    /// `@splice` definition nor an input of an unravel takes the snag.
+    /// `#splice` definition nor an input of an unravel takes the snag.
     fn snag_because(&mut self, s: &Site, cause: EditError) -> Result<(), EditError> {
         let recorded = self.snag.lock().unwrap().is_some();
         match self.snag(s) {
@@ -1555,7 +1597,7 @@ impl Walker<'_> {
         }
         Ok(Ok(()))
     }
-    /// Replace a whole call, a use of a `@splice` definition in source that
+    /// Replace a whole call, a use of a `#splice` definition in source that
     /// can be edited, because unravelling failed there. Edits already routed
     /// out through its arguments are dropped: the printed value takes their
     /// place. Returns `Err(Unmaterialized)`, with nothing changed, when the
@@ -1686,7 +1728,7 @@ impl Walker<'_> {
         let (fun, args) = self.application_parts(&s, "")?;
         let request_name = self.probes.reference(&r)?;
         let call = self.checked_call(&s, fun, args, &t, &request_name, "")?;
-        // A call to a function marked `@cleat` is a cleat.
+        // A call to a function marked `#cleat` is a cleat.
         if call
             .definition
             .as_ref()
@@ -1789,7 +1831,7 @@ impl Walker<'_> {
         }
         let (selected, input) = selection.unwrap();
         let expression = call_frame::feeds_rule(&self.source(&rules[selected])?, shape.0, shape.1);
-        // A snag in a call to a `@splice` function, from its rule or from
+        // A snag in a call to a `#splice` function, from its rule or from
         // below its arguments, replaces the call.
         let mut args = args;
         for (i, arg) in args.iter_mut().enumerate() {

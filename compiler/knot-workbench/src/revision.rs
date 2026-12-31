@@ -559,6 +559,7 @@ fn abi(
             let scheme = Scheme {
                 ty: instance.target,
                 vars: vec![],
+                specified: false,
                 constraints: instance
                     .context
                     .iter()

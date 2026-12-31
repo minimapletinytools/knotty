@@ -230,6 +230,7 @@ button, select, input { font: inherit; color: inherit; }
   padding: 2px 0 8px;
 }
 .drawing-slider output { font-variant-numeric: tabular-nums; }
+.drawing-slider-reason { grid-column: 1 / -1; margin: 0; color: var(--muted); font-size: 12px; }
 .drawing-slider input { grid-column: 1 / -1; width: 100%; margin: 0; accent-color: var(--accent); }
 
 .field {

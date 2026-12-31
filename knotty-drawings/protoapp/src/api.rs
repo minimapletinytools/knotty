@@ -123,6 +123,10 @@ pub(super) fn dispatch(
             Ok(edit) => editor.apply_whip(drawing, &edit),
             Err(e) => json!({"ok":false,"reason":format!("bad whip request: {e}")}),
         },
+        ("POST", "/api/whip/value") => match serde_json::from_str::<whips::WhipObject>(body) {
+            Ok(at) => editor.whip_value(drawing, &at),
+            Err(e) => json!({"ok":false,"reason":format!("bad whip request: {e}")}),
+        },
         ("POST", "/api/edit") => match serde_json::from_str::<EditRequest>(body) {
             Ok(edit) => editor.apply(drawing, &edit),
             Err(e) => json!({ "ok": false, "reason": format!("bad edit request: {e}") }),

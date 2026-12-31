@@ -72,7 +72,9 @@ pub(super) fn render_captured(
                 names.insert(reference(r, &[]).name);
                 pending.push(e);
             }
-            CExpr::Negate(e) | CExpr::FieldAccess(e, _) | CExpr::Annotated(_, e) => pending.push(e),
+            CExpr::Negate(e) | CExpr::FieldAccess(e, _) | CExpr::Annotated(_, e) | CExpr::TypeApp(e, _) => {
+                pending.push(e)
+            }
             CExpr::Tuple(es) | CExpr::List(es) => pending.extend(es),
             CExpr::Record(r, fs) => {
                 names.insert(reference(r, &[]).name);

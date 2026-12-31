@@ -410,7 +410,8 @@ impl std::fmt::Debug for Units {
 ///
 /// | Declarations | For the type | For each constructor | For each field |
 /// | --- | --- | --- | --- |
-/// | the data instance and the `Constriction` instance | 13 | 13 | 42 |
+/// | the data instance and the rest of the `Constriction` instance | 13 | 13 | 42 |
+/// | `combine` of the `Constriction` instance | 9 | 13, or 11 for the only constructor | 14 |
 /// | the `Sensitive` instance | 12 | 2, and 2 more for one without fields | 10 |
 ///
 /// Where the type has a `Default` instance, `materialize` matches on
@@ -433,8 +434,9 @@ fn unit_nodes(ty: &RequestType) -> u64 {
     };
     let fieldless = ty.variants.iter().filter(|(_, fields)| fields.is_empty()).count() as u64;
     let sensitive = 12 + 2 * constructors + 2 * fieldless + 10 * fields;
+    let combine = 9 + if constructors == 1 { 11 } else { 13 * constructors } + 14 * fields;
     let keyed = if ty.keyed { 20 } else { 0 };
-    13 + 13 * constructors + 42 * fields + default + sensitive + keyed
+    13 + 13 * constructors + 42 * fields + combine + default + sensitive + keyed
 }
 
 impl Units {

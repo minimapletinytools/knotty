@@ -197,7 +197,7 @@ data Node
 
 -- Defaults (SVG initial values) ------------------------------------------------
 
-@splice
+#splice
 black :: Color
 black = Rgb 0 0 0
 

@@ -475,7 +475,7 @@ fn resolve_decl(
 ) -> Option<Spanned<CDecl>> {
     let span = decl.span;
     let node = match &decl.node {
-        Decl::Fn(fndef) => CDecl::Fn(resolve_fndef(env, fndef, errors)),
+        Decl::Fn(fndef) => CDecl::Fn(resolve_fndef(env, fndef, true, errors)),
         Decl::TypeAlias(name, params, ty) => {
             let mut used = HashSet::new();
             ty::collect_type_vars(ty, &mut used);
@@ -677,7 +677,16 @@ fn check_unbound_type_vars(
 /// (spec §13) in the enclosing scope, not inside the function body's scope —
 /// an unravel function given as an annotation value manages its own scope via
 /// the ordinary `Lambda` case instead.
-fn resolve_fndef(env: &mut Env, fndef: &FnDef, errors: &mut Vec<CanonError>) -> CFnDef {
+///
+/// `scoped` is true for a definition whose `forall` brings its variables into
+/// scope in the body. It is false for a method in an instance: the checker
+/// does not read the signature there.
+fn resolve_fndef(
+    env: &mut Env,
+    fndef: &FnDef,
+    scoped: bool,
+    errors: &mut Vec<CanonError>,
+) -> CFnDef {
     let signature = fndef.signature.as_ref().map(|sig| {
         Spanned::new(
             sig.span,
@@ -692,10 +701,19 @@ fn resolve_fndef(env: &mut Env, fndef: &FnDef, errors: &mut Vec<CanonError>) -> 
             value: resolve_expr(env, &a.value, errors),
         })
         .collect();
-    env.push_scope();
-    let params = resolve_pattern_group(env, &fndef.params, errors);
-    let body = resolve_expr(env, &fndef.body, errors);
-    env.pop_scope();
+    let binders = fndef
+        .signature
+        .as_ref()
+        .filter(|_| scoped)
+        .and_then(|sig| sig.node.forall.clone())
+        .unwrap_or_default();
+    let (params, body) = env.with_type_vars(binders, |env| {
+        env.push_scope();
+        let params = resolve_pattern_group(env, &fndef.params, errors);
+        let body = resolve_expr(env, &fndef.body, errors);
+        env.pop_scope();
+        (params, body)
+    });
     CFnDef {
         name: fndef.name.clone(),
         signature,
@@ -711,6 +729,22 @@ fn resolve_interface(
     span: Span,
     errors: &mut Vec<CanonError>,
 ) -> CInterfaceDecl {
+    let (methods, defaults) = env.with_type_vars(i.vars.iter().cloned(), |env| {
+        let methods = i
+            .methods
+            .iter()
+            .map(|(m, sig)| {
+                let csig = ty::resolve_signature(env, &sig.node, sig.span, errors);
+                (m.clone(), Spanned::new(sig.span, csig))
+            })
+            .collect();
+        let defaults = i
+            .defaults
+            .iter()
+            .map(|f| resolve_fndef(env, f, false, errors))
+            .collect();
+        (methods, defaults)
+    });
     CInterfaceDecl {
         name: i.name.clone(),
         vars: i.vars.clone(),
@@ -719,19 +753,8 @@ fn resolve_interface(
             .iter()
             .map(|c| ty::resolve_constraint(c, span, errors))
             .collect(),
-        methods: i
-            .methods
-            .iter()
-            .map(|(m, sig)| {
-                let csig = ty::resolve_signature(env, &sig.node, sig.span, errors);
-                (m.clone(), Spanned::new(sig.span, csig))
-            })
-            .collect(),
-        defaults: i
-            .defaults
-            .iter()
-            .map(|f| resolve_fndef(env, f, errors))
-            .collect(),
+        methods,
+        defaults,
     }
 }
 
@@ -757,11 +780,14 @@ fn resolve_instance(
         .iter()
         .map(|t| ty::resolve_type(env, t, span, errors))
         .collect();
-    let methods = inst
-        .methods
-        .iter()
-        .map(|m| resolve_fndef(env, m, errors))
-        .collect();
+    let mut head_vars = Vec::new();
+    inst.targets.iter().for_each(|t| t.collect_vars(&mut head_vars));
+    let methods = env.with_type_vars(head_vars, |env| {
+        inst.methods
+            .iter()
+            .map(|m| resolve_fndef(env, m, false, errors))
+            .collect()
+    });
     CInstanceDecl {
         interface: inst.interface.clone(),
         constraints,
@@ -912,7 +938,7 @@ instance Frobnicable Shape where
     #[test]
     fn annotation_value_can_reference_a_sibling_top_level_binding() {
         let src = "\
-@{ unravel = myCustomUnraveler }
+#{ unravel = myCustomUnraveler }
 myFunc :: Int -> Int
 myFunc x = x + 1
 

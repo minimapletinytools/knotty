@@ -27,6 +27,7 @@ pub mod prelude;
 mod resolve;
 
 pub use env::ModuleRegistry;
+pub use resolve::alias::{substitute_vars, visit_type_arguments};
 pub use resolve::decl::requests_of;
 pub use error::{CanonError, CanonErrorKind};
 

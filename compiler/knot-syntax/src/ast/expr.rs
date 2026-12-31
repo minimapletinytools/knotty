@@ -19,6 +19,10 @@ pub enum Expr {
     Hole,
     Lambda(Vec<Spanned<Pattern>>, Box<Spanned<Expr>>),
     App(Box<Spanned<Expr>>, Box<Spanned<Expr>>),
+    /// `f @Int @(Maybe a)`: the function and its type arguments, which come
+    /// before its value arguments. A type argument may hold the wildcard `_`,
+    /// written `Type::Var("_")`.
+    TypeApp(Box<Spanned<Expr>>, Vec<Spanned<crate::ast::ty::Type>>),
     /// `a + b * c`, `` x `div` 2 ``: the operands and operators of an infix
     /// chain, in source order and *not* yet grouped. Grouping needs each
     /// operator's fixity, which can be declared anywhere in the module (or,
@@ -51,7 +55,7 @@ pub enum Expr {
     RecordUpdate(Box<Spanned<Expr>>, Vec<(Spanned<Vec<String>>, Spanned<Expr>)>),
     /// `r.x`, written with no space around the dot.
     FieldAccess(Box<Spanned<Expr>>, String),
-    /// Prefix `@ann` attached to the closest-*following* atom only — never to a
+    /// Prefix `#ann` attached to the closest-*following* atom only — never to a
     /// wider application or operator expression (spec §13.3's binding rule).
     Annotated(Vec<Annotation>, Box<Spanned<Expr>>),
 }
@@ -90,7 +94,7 @@ pub enum DoStmt {
     Let(Vec<(Spanned<Pattern>, Spanned<Expr>)>),
 }
 
-/// `@name(args)` desugars into this shape at parse time (single arg -> bare value,
+/// `#name(args)` desugars into this shape at parse time (single arg -> bare value,
 /// multiple args -> tuple, per spec §13 desugaring rule) — one representation, not two.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Annotation {

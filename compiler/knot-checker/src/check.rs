@@ -406,6 +406,12 @@ fn check_in_scope(
             }
         }
     }
+    errors.extend(crate::kind::check_type_arguments(
+        decls,
+        [&kinds, known_kinds],
+        &mut sub,
+        &env,
+    ));
     // A unit declares its data instance, and names no field of a record.
     let none = crate::request::RequestScope::default();
     let requests = if unit.is_some() { &none } else { &table.requests };

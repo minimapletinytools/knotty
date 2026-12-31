@@ -161,10 +161,23 @@ pub fn seed(sub: &mut Substitution) -> (SchemeEnv, InstanceTable) {
 fn scheme_from(sub: &mut Substitution, sig: &TypeSignature, extra: &[Constraint]) -> Scheme {
     let mut vars: HashMap<String, VarBinding> = HashMap::new();
     let mut order: Vec<TypeVarId> = Vec::new();
-    let ty = build(sub, &sig.ty, &mut vars, &mut |sub, _| {
+    // Type arguments give the variables of a method's class first.
+    let mut names: Vec<String> = Vec::new();
+    for c in extra {
+        c.args.iter().for_each(|arg| arg.collect_vars(&mut names));
+    }
+    for name in sig.quantified_vars() {
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    for name in names {
         let v = sub.fresh_unbound();
         order.push(v);
-        v
+        vars.insert(name, VarBinding::Ty(v));
+    }
+    let ty = build(sub, &sig.ty, &mut vars, &mut |_, name| {
+        unreachable!("`quantified_vars` leaves out `{name}`")
     });
     let constraints = sig
         .constraints
@@ -176,6 +189,7 @@ fn scheme_from(sub: &mut Substitution, sig: &TypeSignature, extra: &[Constraint]
         .collect();
     Scheme {
         vars: order,
+        specified: true,
         constraints,
         ty,
     }

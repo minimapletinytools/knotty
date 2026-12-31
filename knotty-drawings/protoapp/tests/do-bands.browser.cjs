@@ -83,7 +83,7 @@ const server = require('./reap.cjs')(spawn(path.join(app, 'target/release/knotty
     await page.getByRole('button', { name: 'Save', exact: true }).click();
     await page.waitForFunction(() => document.querySelector('#status').textContent === 'Saved.');
     const saved = fs.readFileSync(file, 'utf8');
-    const [, y] = saved.match(/@position\(\s*[\d.]+,\s*([\d.]+)\)\s*\(?x \+ 1/).map(Number);
+    const [, y] = saved.match(/#position\(\s*[\d.]+,\s*([\d.]+)\)\s*\(?x \+ 1/).map(Number);
     assert(Math.abs(y - offset) < 2, `${y} vs ${offset}`);
     await open();
     [node, band] = [await box(plus), await box(letBand)];

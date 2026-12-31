@@ -10,8 +10,8 @@ pageWidth = 210
 pageHeight :: Float
 pageHeight = 297
 
-@whip(OnNode snakeCurve (IntSlider "Shape density" 1 128))
-@whip(OnNode snakeRibbon (IntSlider "Shape density" 1 128))
+#whip(OnNode snakeCurve (IntSlider "Shape density" 1 128))
+#whip(OnNode snakeRibbon (IntSlider "Shape density" 1 128))
 shapeCount :: Int
 shapeCount = 64
 
@@ -19,7 +19,7 @@ sparkleCount :: Int
 sparkleCount = 160
 
 -- Select any shape on the curve and drag its round handle to scale them all.
-@whip(OnNodes decorations (ScaleHandle "Shape scale"))
+#whip(OnNodes decorations (ScaleHandle "Shape scale"))
 shapeScale :: Float
 shapeScale = 1.0
 
@@ -143,7 +143,7 @@ gradientPaint node =
         ShapeNode _ (PolylineShape s) -> paint s.fill.paint s.stroke.paint
         _ -> Nothing
 
-@unravel(🧶gradient)
+#unravel(🧶gradient)
 gradient :: Tint -> List Node -> List Node
 gradient tint nodes =
     let

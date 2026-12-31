@@ -33,6 +33,7 @@ Knot is a subset of Haskell, tailored specifically to visual node graphs, with a
 * **`.` and `$` Operators**: Backward composition (`.`), low-precedence application (`$`) and the flipped bind (`=<<`).
 * **Operator Sections**: `(+ 2)` and `(2 +)` (§7.6).
 * **As-patterns**: `x@pattern` (§8.1).
+* **Type arguments**: `f @Int x`, GHC's `TypeApplications`, with `forall` in signatures and `ScopedTypeVariables` (§6.4).
 * **Lazy evaluation (call-by-need)**: Values are computed only when demanded (unlike Elm's strict evaluation). This allows for infinite structures and deferred graph computation.
 * **Built-in typeclasses**: Overloaded operations use Haskell's classes — the closed class list is in the prelude (§12).
 * **Type Signatures**: Standard `::` syntax.
@@ -106,12 +107,28 @@ The spaces around a `.` decide its meaning, as with GHC's `OverloadedRecordDot`:
 | `f . g`, `f. g` | composition |
 | `f .x`, `(.x)` | parse error; write `f . g`, or `\r -> r.x` for a field function |
 
-`name@pattern` is an as-pattern (§8.1). `@name` after a space or an opening
-bracket starts an annotation (§15).
+The spaces around an `@` decide its meaning, as in GHC:
+
+| Written | Meaning |
+|---|---|
+| `name@pattern` | an as-pattern (§8.1) |
+| `f @Int`, `f @(Maybe a)` | a type argument (§6.4) |
+| `f @ Int` | parse error |
+
+`#name` or `#{` starts an annotation (§15) where a space or an opening bracket is
+before the `#`. Any other `#` is an operator character:
+
+| Written | Meaning |
+|---|---|
+| `f #cleat x`, `(#cleat x)`, `#{ label = "a" } x` | an annotation |
+| `a # b`, `a#b`, `a #+ b` | an operator |
+
+GHC tells `#name` from an operator in the same way for `OverloadedLabels`, which
+Knot does not have.
 
 Reserved words: `module`, `import`, `data`, `type`, `let`, `in`,
 `if`, `then`, `else`, `case`, `of`, `do`, `deriving`, `class`, `where`,
-`instance`, `infixl`, `infixr`, `infix`. `qualified`, `as` and `hiding` are
+`instance`, `infixl`, `infixr`, `infix`. `forall` is special only in a type. `qualified`, `as` and `hiding` are
 special only in an import, as in Haskell. `family` is special only after `data`.
 `True` and `False` are ordinary constructors.
 
@@ -456,6 +473,12 @@ own for their names.
   `fromSensitivity`. The instance of a type with parameters has the context
   `Constriction (Sensitivity a) a` for each parameter `a` that a field
   mentions, and no constraint of another class.
+
+  The generated `combine` returns `Just` the other request where one is `Any`,
+  and the constructor applied to `combine` of each two field requests where
+  both have one constructor. It returns `Nothing` for two constructors, and
+  where `combine` returns `Nothing` for a field.
+
   A generated instance derives no other class: `Sensitivity T` has no
   `Eq` or `Show` instance unless a module declares one. A module cannot
   declare a `Constriction` instance whose first type is a `Sensitivity`
@@ -515,7 +538,67 @@ later uses determine them; unresolved ones default at module end.
 
 Undetermined constraints that cannot default are errors, e.g. `show empty`.
 A signature cannot constrain a variable absent from its type:
-`f :: Eq b => Int -> Int` is invalid.
+`f :: Eq b => Int -> Int` is invalid, although a type argument (§6.4) could give
+`b`: GHC accepts such a signature only with `AllowAmbiguousTypes`.
+
+### 6.4 Type Arguments & `forall`
+
+A type argument gives the type of one type variable of a name. Knot follows
+GHC's `TypeApplications` and `ScopedTypeVariables`, which GHC2021 includes:
+
+```knot
+pair :: (Show b, Eq a) => a -> b -> String
+
+pair @Float @Int      -- b is Float, a is Int
+fmap @Maybe           -- a type constructor for the f of Functor f
+pair @_ @Int          -- the checker infers b
+```
+
+A type argument is a single type atom, so an applied type needs parentheses:
+`@(Maybe Int)`. The wildcard `_` leaves a type to inference, alone or inside a
+type argument (`@(Maybe _)`); it is not allowed in a signature. Type arguments
+come directly after a name and before its value arguments. `f x @Int` and
+`(f x) @Int` are errors.
+
+The name decides which type variables the type arguments give, and in which
+order:
+
+| Name | Type variables, in order |
+|---|---|
+| a function or value with a signature | as the signature first names them, the context included |
+| one whose signature has a `forall` | as the `forall` lists them |
+| a class method | those of the class, then those of the method's signature |
+| a constructor of a `data` type | the parameters of the type |
+| a constructor of a `data instance` | as the head of the instance first names them |
+| `[]` | that of the elements |
+| a name without a signature, a parameter, a `let` binding | none: a type argument is an error |
+
+A type argument has the kind of its variable: `fmap @Int` and `id @Maybe` are
+errors.
+
+`forall` lists the type variables of a signature:
+
+```knot
+describe :: forall a. (Show a, Monoid a) => a -> String
+describe x = show (mempty @a) <> show x
+```
+
+It names every type variable of the signature or is left out, and it stands in
+front of the whole signature: Knot has no higher-rank types. These type
+variables are in scope in the type arguments of a body:
+
+| Body | Type variables in scope |
+|---|---|
+| a function whose signature has a `forall` | those of the `forall` |
+| a method in an instance | those of the instance head |
+| a default method in a class | those of the class |
+
+The checker does not read a signature that an instance gives for a method, so a
+`forall` there brings nothing into scope. GHC checks such a signature
+(`InstanceSigs`).
+
+Constructor patterns take no type arguments; GHC accepts them with
+`TypeAbstractions`.
 
 ## 7. Expressions
 
@@ -729,6 +812,7 @@ section. The closed Prelude includes:
 class Constriction s t where
   fits :: s -> t -> Bool
   materialize :: s -> Maybe t -> Maybe t
+  combine :: s -> s -> Maybe s
 ```
 
 `fits request value` returns `True` if `value` meets `request`.
@@ -750,6 +834,21 @@ defines `fits` alone therefore checks values and changes none. An instance
 whose `materialize` builds a whole value from the request calls
 `fittingOr request current built`, which returns `current` where the current
 value fits and `built` otherwise.
+
+`combine first second` returns `Just` a request that asks for what both
+requests ask for, or `Nothing` where the instance has none
+([unravel-design.md](unravel-design.md) §1). Every value that fits the combined
+request fits `first` and `second`. The default returns `Nothing`. The type of
+`combine` does not name `t`, which GHC accepts with `AllowAmbiguousTypes`, so a
+call gives both types (§6.4):
+
+```knot
+combine @(Maybe Int) @Int Nothing (Just 3)        -- Just (Just 3)
+combine @(Maybe Int) @(Maybe Int) Nothing (Just 3)  -- Nothing
+```
+
+A call on two `Sensitivity` requests can leave the types out, because the type
+of the request gives the type of the value.
 
 Builtins: `Eq t => Constriction t t` (exact), `Constriction (Maybe t) t`
 (optional exact), and `Constriction (List t) t` (alternatives); the latter two also
@@ -788,9 +887,13 @@ is:
 | `Nothing` | none | `Nothing` |
 
 The compiler adds no constraint to the instance for `Default`. The compiler
-writes the same `materialize` for a tuple of requests, with `Nothing` for each
-element where there is no current tuple. `default` of a tuple is the tuple of
-the `default` of each element, so a tuple needs no `Default` instance there.
+writes the `combine` of such an instance as well, unless the instance defines
+one: it returns `Just` the record of `combine` of each two field requests, or
+`Nothing` where `combine` returns `Nothing` for a field. A tuple of requests has
+the same `combine`. The compiler writes the same `materialize` for a tuple of
+requests, with `Nothing` for each element where there is no current tuple.
+`default` of a tuple is the tuple of the `default` of each element, so a tuple
+needs no `Default` instance there.
 
 Instance patterns may use variables and nominal applications in both positions.
 The complete pair selects the instance; any potentially overlapping pair is
@@ -1145,7 +1248,7 @@ data Solid
 
 box :: Float -> Float -> Float -> Solid
 
-@unravel(🧶extrude)
+#unravel(🧶extrude)
 extrude :: Profile -> Float -> Solid
 ```
 
@@ -1157,7 +1260,7 @@ extrude :: Profile -> Float -> Solid
   evaluation.
 - The rest of the module is ordinary Knot: types, instances, definitions that
   call the host functions, and unravels.
-- `@unravel` attaches to a host signature as it does to any function (§16.1).
+- `#unravel` attaches to a host signature as it does to any function (§16.1).
   A host function has no body to unravel through, so a request that reaches one
   with no matching unravel is a snag.
 
@@ -1174,31 +1277,31 @@ validation of unravel candidates all assume it.
 
 ## 15. Metadata & Annotations
 
-Syntax and name resolution are implemented. `@unravel` rules are type checked
+Syntax and name resolution are implemented. `#unravel` rules are type checked
 against the function they are attached to (§16). The values of other keys are
 **not yet checked or evaluated**. Annotations do not affect forward execution.
 Typed keys and graph-construction-time evaluation are future design, not
 current guarantees.
 
-### 15.1 Stacked single-key form: `@name(args)`
+### 15.1 Stacked single-key form: `#name(args)`
 
 Place above a definition/signature or let binding:
 
 ```knot
-@nodeId("f1")
-@position(100, 200)
+#nodeId("f1")
+#position(100, 200)
 f x = x + 1
 ```
 
 One argument becomes the key's value; multiple arguments become a tuple. A mark
-with no value is written bare: `@splice`. Arguments must follow the name
-directly, so `@cleat (e)` is the bare mark `@cleat` on the expression `(e)`,
-and `@cleat("name")` is the mark with a value.
+with no value is written bare: `#splice`. Arguments must follow the name
+directly, so `#cleat (e)` is the bare mark `#cleat` on the expression `(e)`,
+and `#cleat("name")` is the mark with a value.
 
-### 15.2 Block form: `@{ ... }`
+### 15.2 Block form: `#{ ... }`
 
 ```knot
-@{ nodeId = "f1", position = (100, 200), label = "Increment" }
+#{ nodeId = "f1", position = (100, 200), label = "Increment" }
 f x = x + 1
 ```
 
@@ -1213,7 +1316,7 @@ behavior.
 ### 15.3 Inline sub-expression annotations
 
 Prefix annotations attach to the next **atom**, not the whole application:
-`f @nodeId("n") x` annotates `x`. Use `@nodeId("n") (f x)` for the application.
+`f #nodeId("n") x` annotates `x`. Use `#nodeId("n") (f x)` for the application.
 
 ### 15.4 Standard annotation keys
 
@@ -1239,9 +1342,9 @@ Unravel marks. Their meaning is defined by the
 | `splice` | A definition | A use of it may be replaced by the printed request |
 | `cleat` | An expression or definition | The only place a lash goes: right after it. Takes an optional name, and then only a request that asks for that name uses it |
 | `lasher` | A function | It may be lashed on after a cleat, or written as a call to make a new value. Takes an optional name; unnamed, its name is the function's |
-| `whip` | A top-level binding | A control the application binds to that value. Repeatable |
+| `whip` | A top-level binding | A becket (the handle of a whip) that the application binds to that value. Repeatable |
 
-`@materialize` was removed; a declaration that still carries it is rejected when
+`#materialize` was removed; a declaration that still carries it is rejected when
 an edit is prepared. Materialization belongs to `Constriction` instances.
 
 ### 15.5 Annotation Typing & Scope
@@ -1266,7 +1369,7 @@ only what the language itself provides. Working examples are the
 
 ### 16.1 Rules
 
-`@unravel(rule)` attaches a rule to a function or instance method. For
+`#unravel(rule)` attaches a rule to a function or instance method. For
 `f :: a -> out` a rule has the shape
 
 ```knot
@@ -1314,14 +1417,14 @@ t`, and sends `Just` of it to a rule that takes `Maybe`.
 - `Splice` replaces the whole call with the printed request.
 - `Snag` says the request cannot go this way. The engine then tries, one call at
   a time going up: another input of the rule the request came through, then
-  replacing a use of a `@splice` definition, then the call above.
+  replacing a use of a `#splice` definition, then the call above.
 
 Source is read-only if it is library source or inside a definition marked
-`@belay`. An edit that would land there is a snag. Nothing is spliced or lashed
+`#belay`. An edit that would land there is a snag. Nothing is spliced or lashed
 unless the source says so: a splice happens only at a literal, a rule answering
-`Splice`, or a use of a `@splice` definition; a lash happens only right after a
-`@cleat`, using a `@lasher` the request names. The Prelude's `cleat x = x` is
-marked `@cleat`, so `e |> cleat` is a cleat.
+`Splice`, or a use of a `#splice` definition; a lash happens only right after a
+`#cleat`, using a `#lasher` the request names. The Prelude's `cleat x = x` is
+marked `#cleat`, so `e |> cleat` is a cleat.
 
 Every edit is checked by evaluating the edited program again: each request made
 on the way must still fit. An edit that does not pass is refused. See
@@ -1335,8 +1438,8 @@ are inferred from the forward and unravel signatures. Captures and supplied argu
 
 ### 16.4 Whips
 
-`@whip(control)` on a top-level binding of concrete, non-function type declares
-a control that the application binds to that value. What a control is and where
+`#whip(becket)` on a top-level binding of concrete, non-function type declares
+a becket that the application binds to that value. What a becket is and where
 it appears is the application's to define. See
 [whipping](unravel-design.md#8-whipping-unravelling-heads).
 
@@ -1415,11 +1518,6 @@ Language items that are not settled or not built, beyond the open questions
 Specified but not built:
 
 - Host modules (§14.4).
-
-Agreed, not yet specified:
-
-- A new syntax for annotations, so that `@` belongs only to as-patterns (§4.2).
-  One candidate is Haskell's pragma form, `{-# name args #-}`.
 
 Undecided:
 

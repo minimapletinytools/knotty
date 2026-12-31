@@ -1,7 +1,7 @@
 -- story: cleat as a pipeline stage
 -- group: 2. Setters and optional properties
 -- status: works
--- try: Change the stroke width. `e |> cleat` means the same as `@cleat (e)`, without the
+-- try: Change the stroke width. `e |> cleat` means the same as `#cleat (e)`, without the
 --   parentheses: what comes before it stays as written and the set_stroke_width is added right
 --   after it, before set_opacity.
 -- check: edit 0 stroke.width 6

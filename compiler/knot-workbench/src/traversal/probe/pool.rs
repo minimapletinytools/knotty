@@ -74,6 +74,7 @@ fn normalized_key(
             CExpr::Lambda(_, body)
             | CExpr::Negate(body)
             | CExpr::Section(_, _, body)
+            | CExpr::TypeApp(body, _)
             | CExpr::FieldAccess(body, _) => pending.push(body),
             CExpr::If(c, a, b) => {
                 pending.push(c);

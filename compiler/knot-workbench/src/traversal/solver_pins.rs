@@ -180,7 +180,7 @@ impl Walker<'_> {
         }
         let mut aliased = (None, false);
         if site.projections.is_empty() {
-            if let CExpr::Var(reference) = &site.expr.node {
+            if let CExpr::Var(reference) = site.expr.node.without_type_arguments() {
                 if let Ref::Local(name) = reference {
                     if let Some(value) = self.scopes[site.scope].get(name) {
                         aliased = self.assignment(value, depth + 1);

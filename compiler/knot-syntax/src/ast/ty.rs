@@ -48,6 +48,54 @@ impl Constraint {
 /// of the signature, not of `Type` itself, so `Type` stays unconstrained-only.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TypeSignature {
+    /// The variables of a `forall a b.` in front of the signature. They are in
+    /// scope in the types that the body writes, as with GHC's
+    /// `ScopedTypeVariables`. `None` where the signature has no `forall`.
+    pub forall: Option<Vec<String>>,
     pub constraints: Vec<Constraint>,
     pub ty: Type,
+}
+
+impl Type {
+    /// Appends the type variables of the type to `out`, in the order of their
+    /// first use, without the ones that `out` already holds.
+    pub fn collect_vars(&self, out: &mut Vec<String>) {
+        let mut add = |name: &String| {
+            if !out.contains(name) {
+                out.push(name.clone());
+            }
+        };
+        match self {
+            Type::Var(name) => add(name),
+            Type::VarApp(name, args) => {
+                add(name);
+                args.iter().for_each(|a| a.collect_vars(out));
+            }
+            Type::Named(_, args) | Type::Tuple(args) => {
+                args.iter().for_each(|a| a.collect_vars(out));
+            }
+            Type::Fn(a, b) => {
+                a.collect_vars(out);
+                b.collect_vars(out);
+            }
+            Type::Unit => {}
+        }
+    }
+}
+
+impl TypeSignature {
+    /// The type variables of the signature in the order in which type
+    /// arguments give them (`f @Int @Bool`): the order of the `forall`, or
+    /// else of their first use, with the context before the type, as in GHC.
+    pub fn quantified_vars(&self) -> Vec<String> {
+        if let Some(vars) = &self.forall {
+            return vars.clone();
+        }
+        let mut out = Vec::new();
+        for constraint in &self.constraints {
+            constraint.args.iter().for_each(|a| a.collect_vars(&mut out));
+        }
+        self.ty.collect_vars(&mut out);
+        out
+    }
 }

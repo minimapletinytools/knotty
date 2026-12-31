@@ -5,7 +5,7 @@ import Types
 import qualified DrawingUnravel
 
 -- Controls in the properties pane can be parked on a drawing node.
--- Controls a drawing attaches to its own bindings with @whip.
+-- Controls a drawing attaches to its own bindings with #whip.
 -- IntSlider label low high: a slider for an Int, in the properties panel.
 -- ScaleHandle label: a canvas handle that multiplies a Float as it is dragged.
 -- OnNode node control: show the control when that node is selected.
@@ -16,9 +16,15 @@ data DrawingWhip
     | OnNode Node DrawingWhip
     | OnNodes (List Node) DrawingWhip
 
+-- Fancy function whip: a whip that sets only the part of its binding that the
+-- selected object comes from. The function takes the value of the control and
+-- the request that arrives at the binding from the selected object, and returns
+-- the request for the binding.
+data FancyWhip h s1 s2 = Fancy (h -> s1 -> s2) DrawingWhip
+
 -- Opt in to adding new shapes separately from the generated part of a drawing.
 -- The unravel routes new slots to additions; existing shapes keep their routes.
-@unravel(DrawingUnravel.🧶editableShapes)
+#unravel(DrawingUnravel.🧶editableShapes)
 editableShapes :: List Node -> List Node -> List Node
 editableShapes generated additions = generated <> additions
 
@@ -32,7 +38,7 @@ rgb :: Int -> Int -> Int -> Color
 rgb red green blue = Rgb red green blue
 
 -- Hue in degrees; saturation and lightness from 0 to 1. Produces an RGB color.
-@unravel(DrawingUnravel.🧶hsl)
+#unravel(DrawingUnravel.🧶hsl)
 hsl :: Float -> Float -> Float -> Color
 hsl hue saturation lightness =
     let
@@ -59,63 +65,63 @@ floor_int x = floor x
 floor_float :: Float -> Float
 floor_float x = fromIntegral (floor_int x)
 
-@splice
+#splice
 white :: Color
 white = Rgb 255 255 255
 
-@splice
+#splice
 red :: Color
 red = Rgb 255 0 0
 
-@splice
+#splice
 green :: Color
 green = Rgb 0 128 0
 
-@splice
+#splice
 blue :: Color
 blue = Rgb 0 0 255
 
-@splice
+#splice
 yellow :: Color
 yellow = Rgb 255 255 0
 
-@splice
+#splice
 orange :: Color
 orange = Rgb 255 165 0
 
-@splice
+#splice
 purple :: Color
 purple = Rgb 128 0 128
 
-@splice
+#splice
 gray :: Color
 gray = Rgb 128 128 128
 
-@splice
+#splice
 dark_gray :: Color
 dark_gray = Rgb 169 169 169
 
-@splice
+#splice
 gainsboro :: Color
 gainsboro = Rgb 220 220 220
 
-@splice
+#splice
 slate_gray :: Color
 slate_gray = Rgb 112 128 144
 
-@splice
+#splice
 dark_slate_gray :: Color
 dark_slate_gray = Rgb 47 79 79
 
-@splice
+#splice
 alice_blue :: Color
 alice_blue = Rgb 240 248 255
 
-@splice
+#splice
 tomato :: Color
 tomato = Rgb 255 99 71
 
-@splice
+#splice
 dark_red :: Color
 dark_red = Rgb 139 0 0
 
@@ -128,75 +134,75 @@ point x y = Point { x = x, y = y }
 shape :: Shape -> Node
 shape geometry = ShapeNode defaultCommon geometry
 
-@cleat
-@lasher
-@unravel(DrawingUnravel.🧶rect)
+#cleat
+#lasher
+#unravel(DrawingUnravel.🧶rect)
 rect :: Float -> Float -> Float -> Float -> Node
 rect x y width height =
     shape (RectShape Rect { x = x, y = y, width = width, height = height, rx = 0, ry = 0, fill = defaultFill, stroke = defaultStroke })
 
-@cleat
-@lasher
-@unravel(DrawingUnravel.🧶rounded_rect)
+#cleat
+#lasher
+#unravel(DrawingUnravel.🧶rounded_rect)
 rounded_rect :: Float -> Float -> Float -> Float -> Float -> Node
 rounded_rect x y width height cornerRadius =
     shape (RectShape Rect { x = x, y = y, width = width, height = height, rx = cornerRadius, ry = cornerRadius, fill = defaultFill, stroke = defaultStroke })
 
-@cleat
-@lasher
-@unravel(DrawingUnravel.🧶circle)
+#cleat
+#lasher
+#unravel(DrawingUnravel.🧶circle)
 circle :: Float -> Float -> Float -> Node
 circle centerX centerY radius =
     shape (CircleShape Circle { cx = centerX, cy = centerY, r = radius, fill = defaultFill, stroke = defaultStroke })
 
-@cleat
-@lasher
-@unravel(DrawingUnravel.🧶ellipse)
+#cleat
+#lasher
+#unravel(DrawingUnravel.🧶ellipse)
 ellipse :: Float -> Float -> Float -> Float -> Node
 ellipse centerX centerY radiusX radiusY =
     shape (EllipseShape Ellipse { cx = centerX, cy = centerY, rx = radiusX, ry = radiusY, fill = defaultFill, stroke = defaultStroke })
 
-@cleat
-@lasher
-@unravel(DrawingUnravel.🧶line)
+#cleat
+#lasher
+#unravel(DrawingUnravel.🧶line)
 line :: Float -> Float -> Float -> Float -> Node
 line startX startY endX endY =
     shape (LineShape Line { x1 = startX, y1 = startY, x2 = endX, y2 = endY, stroke = defaultStroke })
 
-@cleat
-@unravel(DrawingUnravel.🧶polyline)
+#cleat
+#unravel(DrawingUnravel.🧶polyline)
 polyline :: List Point -> Node
 polyline points =
     shape (PolylineShape Polyline { points = points, closed = False, fill = defaultFill, stroke = defaultStroke })
 
 -- A closed polyline; exported as <polygon>.
-@cleat
-@unravel(DrawingUnravel.🧶polygon)
+#cleat
+#unravel(DrawingUnravel.🧶polygon)
 polygon :: List Point -> Node
 polygon points =
     shape (PolylineShape Polyline { points = points, closed = True, fill = defaultFill, stroke = defaultStroke })
 
-@cleat
-@unravel(DrawingUnravel.🧶path)
+#cleat
+#unravel(DrawingUnravel.🧶path)
 path :: List PathCommand -> Node
 path commands = shape (PathShape Path { commands = commands, fill = defaultFill, stroke = defaultStroke })
 
-@cleat
-@lasher
-@unravel(DrawingUnravel.🧶text)
+#cleat
+#lasher
+#unravel(DrawingUnravel.🧶text)
 text :: Float -> Float -> String -> Node
 text x y content =
     shape (TextShape Text { x = x, y = y, content = content, font = defaultFont, fill = defaultFill, stroke = defaultStroke })
 
 -- A cleat for transforms only: any other setter lashed onto a group would
 -- answer a request for one child by changing them all.
-@cleat("transform")
-@unravel(DrawingUnravel.🧶group)
+#cleat("transform")
+#unravel(DrawingUnravel.🧶group)
 group :: List Node -> Node
 group children = ContainerNode Container { kind = Group, common = defaultCommon, children = children }
 
 -- The program's output: a single <svg> container.
-@unravel(DrawingUnravel.🧶svg)
+#unravel(DrawingUnravel.🧶svg)
 svg :: Float -> Float -> List Node -> Container
 svg width height children =
     Container { kind = ViewportContainer Viewport { width = width, height = height, viewBox = Nothing }
@@ -205,11 +211,11 @@ svg width height children =
     }
 
 -- An <svg> nested inside another container.
-@unravel(DrawingUnravel.🧶nested_svg)
+#unravel(DrawingUnravel.🧶nested_svg)
 nested_svg :: Float -> Float -> List Node -> Node
 nested_svg width height children = ContainerNode (svg width height children)
 
-@unravel(DrawingUnravel.🧶set_view_box)
+#unravel(DrawingUnravel.🧶set_view_box)
 set_view_box :: Float -> Float -> Float -> Float -> Container -> Container
 set_view_box minX minY width height document =
     case document.kind of
@@ -218,7 +224,7 @@ set_view_box minX minY width height document =
         Group -> document
 
 -- Use an optional value when the view box must also be removable.
-@unravel(DrawingUnravel.🧶set_optional_view_box)
+#unravel(DrawingUnravel.🧶set_optional_view_box)
 set_optional_view_box :: Maybe ViewBox -> Container -> Container
 set_optional_view_box box document = case document.kind of
     ViewportContainer viewport -> document { kind = ViewportContainer viewport { viewBox = box } }
@@ -342,125 +348,125 @@ map_text update =
 
 -- Style setters (reach every shape that has the property) ---------------------
 
-@lasher("fill.paint")
-@unravel(DrawingUnravel.🧶set_fill)
+#lasher("fill.paint")
+#unravel(DrawingUnravel.🧶set_fill)
 set_fill :: Color -> Node -> Node
 set_fill color = map_fill (\fill -> fill { paint = Solid color })
 
-@unravel(DrawingUnravel.🧶set_fill_paint)
+#unravel(DrawingUnravel.🧶set_fill_paint)
 set_fill_paint :: Paint -> Node -> Node
 set_fill_paint paint = map_fill (\fill -> fill { paint = paint })
 
-@lasher("fill.paint")
-@unravel(DrawingUnravel.🧶set_no_fill)
+#lasher("fill.paint")
+#unravel(DrawingUnravel.🧶set_no_fill)
 set_no_fill :: Node -> Node
 set_no_fill = map_fill (\fill -> fill { paint = NoPaint })
 
-@lasher("fill.opacity")
-@unravel(DrawingUnravel.🧶set_fill_opacity)
+#lasher("fill.opacity")
+#unravel(DrawingUnravel.🧶set_fill_opacity)
 set_fill_opacity :: Float -> Node -> Node
 set_fill_opacity opacity = map_fill (\fill -> fill { opacity = opacity })
 
-@unravel(DrawingUnravel.🧶set_fill_rule)
+#unravel(DrawingUnravel.🧶set_fill_rule)
 set_fill_rule :: FillRule -> Node -> Node
 set_fill_rule rule = map_fill (\fill -> fill { rule = rule })
 
-@lasher("stroke.paint")
-@unravel(DrawingUnravel.🧶set_stroke)
+#lasher("stroke.paint")
+#unravel(DrawingUnravel.🧶set_stroke)
 set_stroke :: Color -> Node -> Node
 set_stroke color = map_stroke (\stroke -> stroke { paint = Solid color })
 
-@unravel(DrawingUnravel.🧶set_stroke_paint)
+#unravel(DrawingUnravel.🧶set_stroke_paint)
 set_stroke_paint :: Paint -> Node -> Node
 set_stroke_paint paint = map_stroke (\stroke -> stroke { paint = paint })
 
-@lasher("stroke.paint")
-@unravel(DrawingUnravel.🧶set_no_stroke)
+#lasher("stroke.paint")
+#unravel(DrawingUnravel.🧶set_no_stroke)
 set_no_stroke :: Node -> Node
 set_no_stroke = map_stroke (\stroke -> stroke { paint = NoPaint })
 
-@lasher("stroke.opacity")
-@unravel(DrawingUnravel.🧶set_stroke_opacity)
+#lasher("stroke.opacity")
+#unravel(DrawingUnravel.🧶set_stroke_opacity)
 set_stroke_opacity :: Float -> Node -> Node
 set_stroke_opacity opacity = map_stroke (\stroke -> stroke { opacity = opacity })
 
-@lasher("stroke.width")
-@unravel(DrawingUnravel.🧶set_stroke_width)
+#lasher("stroke.width")
+#unravel(DrawingUnravel.🧶set_stroke_width)
 set_stroke_width :: Float -> Node -> Node
 set_stroke_width width = map_stroke (\stroke -> stroke { width = width })
 
-@unravel(DrawingUnravel.🧶set_stroke_linecap)
+#unravel(DrawingUnravel.🧶set_stroke_linecap)
 set_stroke_linecap :: LineCap -> Node -> Node
 set_stroke_linecap cap = map_stroke (\stroke -> stroke { cap = cap })
 
-@unravel(DrawingUnravel.🧶set_stroke_linejoin)
+#unravel(DrawingUnravel.🧶set_stroke_linejoin)
 set_stroke_linejoin :: LineJoin -> Node -> Node
 set_stroke_linejoin join = map_stroke (\stroke -> stroke { join = join })
 
-@lasher("stroke.dashArray")
-@unravel(DrawingUnravel.🧶set_stroke_dasharray)
+#lasher("stroke.dashArray")
+#unravel(DrawingUnravel.🧶set_stroke_dasharray)
 set_stroke_dasharray :: List Float -> Node -> Node
 set_stroke_dasharray dashes = map_stroke (\stroke -> stroke { dashes = dashes })
 
-@lasher("stroke.dashOffset")
-@unravel(DrawingUnravel.🧶set_stroke_dashoffset)
+#lasher("stroke.dashOffset")
+#unravel(DrawingUnravel.🧶set_stroke_dashoffset)
 set_stroke_dashoffset :: Float -> Node -> Node
 set_stroke_dashoffset offset = map_stroke (\stroke -> stroke { dashOffset = offset })
 
-@lasher("stroke.miterLimit")
-@unravel(DrawingUnravel.🧶set_stroke_miterlimit)
+#lasher("stroke.miterLimit")
+#unravel(DrawingUnravel.🧶set_stroke_miterlimit)
 set_stroke_miterlimit :: Float -> Node -> Node
 set_stroke_miterlimit limit = map_stroke (\stroke -> stroke { miterLimit = limit })
 
-@lasher("font.family")
-@unravel(DrawingUnravel.🧶set_font_family)
+#lasher("font.family")
+#unravel(DrawingUnravel.🧶set_font_family)
 set_font_family :: String -> Node -> Node
 set_font_family family = map_font (\font -> font { family = family })
 
-@lasher("font.size")
-@unravel(DrawingUnravel.🧶set_font_size)
+#lasher("font.size")
+#unravel(DrawingUnravel.🧶set_font_size)
 set_font_size :: Float -> Node -> Node
 set_font_size size = map_font (\font -> font { size = size })
 
-@unravel(DrawingUnravel.🧶set_text_anchor)
+#unravel(DrawingUnravel.🧶set_text_anchor)
 set_text_anchor :: TextAnchor -> Node -> Node
 set_text_anchor anchor = map_font (\font -> font { anchor = anchor })
 
-@unravel(DrawingUnravel.🧶set_dominant_baseline)
+#unravel(DrawingUnravel.🧶set_dominant_baseline)
 set_dominant_baseline :: DominantBaseline -> Node -> Node
 set_dominant_baseline baseline = map_font (\font -> font { baseline = baseline })
 
-@lasher("closed")
-@unravel(DrawingUnravel.🧶set_closed)
+#lasher("closed")
+#unravel(DrawingUnravel.🧶set_closed)
 set_closed :: Bool -> Node -> Node
 set_closed closed = map_polyline (\p -> p { closed = closed })
 
 -- Node setters (affect only the node itself) -----------------------------------
 
-@unravel(DrawingUnravel.🧶set_optional_id)
+#unravel(DrawingUnravel.🧶set_optional_id)
 set_optional_id :: Maybe Id -> Node -> Node
 set_optional_id nodeId = map_common (\common -> common { id = nodeId })
 
-@unravel(DrawingUnravel.🧶set_id)
+#unravel(DrawingUnravel.🧶set_id)
 set_id :: Id -> Node -> Node
 set_id nodeId = map_common (\common -> common { id = Just nodeId })
 
-@unravel(DrawingUnravel.🧶set_transform)
+#unravel(DrawingUnravel.🧶set_transform)
 set_transform :: Transform -> Node -> Node
 set_transform transform = map_common (\common -> common { transform = transform })
 
-@lasher("transform")
-@unravel(DrawingUnravel.🧶add_transform)
+#lasher("transform")
+#unravel(DrawingUnravel.🧶add_transform)
 add_transform :: TransformOp -> Node -> Node
 add_transform operation = map_common (\common -> common { transform = operation : common.transform })
 
-@lasher("opacity")
-@unravel(DrawingUnravel.🧶set_opacity)
+#lasher("opacity")
+#unravel(DrawingUnravel.🧶set_opacity)
 set_opacity :: Float -> Node -> Node
 set_opacity opacity = map_common (\common -> common { opacity = opacity })
 
-@lasher("visible")
-@unravel(DrawingUnravel.🧶set_visible)
+#lasher("visible")
+#unravel(DrawingUnravel.🧶set_visible)
 set_visible :: Bool -> Node -> Node
 set_visible visible = map_common (\common -> common { visible = visible })
 

@@ -45,6 +45,10 @@ pub(super) struct GeneratedBody {
 /// does not fit the request for the result. The source walker holds the
 /// branches of a lambda against the values that the whole edit ends with
 /// (`Walker::retain_callback_branches`).
+///
+/// In a traversal that locates (`locate.rs`), no value changes: a node stops
+/// only at an open request, a companion makes no candidate and runs no check,
+/// and `Compiler::combined` combines the collected requests with `combine`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Answer {
     Request,
@@ -239,7 +243,24 @@ impl Walker<'_> {
             Answer::Value => String::new(),
             Answer::Request => compiler.materialize_requests(input, "wanted", "input")?,
         };
+        let locating = compiler.walker.locating.is_some();
         let (answered, solve) = match answer {
+            // A contract that takes `Maybe a` can name only the whole input.
+            Answer::Value if locating => {
+                let open = compiler.is_open(output_request, output);
+                (
+                    optional(*input.clone()),
+                    format!("if {open} then Just Nothing else Just (Just input)\n"),
+                )
+            }
+            Answer::Request if locating => {
+                let open_request = compiler.is_open(output_request, output);
+                let open = open.as_ref().unwrap();
+                (
+                    constructor_rules::sensitivity_of(input),
+                    format!("if {open_request} then Just {open} else do\n  (asked, _) <- {} input {} request\n  {combine} input asked\n", root.unravel, Compiler::nothing_asked(open)),
+                )
+            }
             Answer::Value => (
                 optional(*input.clone()),
                 format!("if fits request (actual input) then Just Nothing else do\n  (candidate, guard) <- {} input input request\n  if guard candidate && fits request (actual candidate) then Just (Just candidate) else Nothing\n", root.unravel),
@@ -502,10 +523,77 @@ impl Compiler<'_, '_> {
         site.ty = Some(value.clone());
         let node_value = value.clone();
         let fitting = format!("fits request ({forward} value)");
+        let body = self.node_body(&site, request, value, depends, whole, &forward, &unravel);
+        let body = if self.walker.locating.is_some() {
+            // Every value of a node fits its request here, so only an open
+            // request stops the node. A node that snags, or that has no
+            // unravel, asks nothing of the input.
+            let open = self.is_open(request, &node_value);
+            let opaque =
+                node_value.is_opaque() && request == &constructor_rules::sensitivity_of(&node_value);
+            if !depends && !opaque {
+                self.walker.stop_reading(&site, "is captured by a callback")?;
+            }
+            let keep = self.keep("True");
+            match body {
+                Ok(body) => format!(
+                    "if {open} then {keep} else\n{}",
+                    indent(&format!(
+                        "let\n{}in case twineAnswered of\n  Nothing -> {keep}\n  _ -> twineAnswered\n",
+                        indent(&format!("twineAnswered =\n{}", indent(&body)))
+                    ))
+                ),
+                Err(EditError::Unsupported(reason)) => {
+                    self.walker.stop_part(unsupported(&reason))?;
+                    keep
+                }
+                Err(error) => return Err(error),
+            }
+        } else {
+            // Match the source walker's no-op semantics while retaining a guard
+            // for siblings that may subsequently change this same input.
+            format!(
+                "if fits request ({forward} {}) then {} else\n{}",
+                self.current_value(),
+                self.keep(&fitting),
+                indent(&body?)
+            )
+        };
+        self.declarations.push_str(&format!(
+            "{unravel} :: {} -> {} -> {} -> {}\n{unravel} input current request =\n{}",
+            self.input.source(),
+            self.carried().source(),
+            request.source(),
+            optional(self.returned()).source(),
+            indent(&body)
+        ));
+        Ok(Node {
+            value: node_value,
+            forward,
+            unravel,
+            depends,
+        })
+    }
+    /// The expression that unravels a request of the type `request` through the
+    /// node `site`. `Compiler::emit` puts the test that stops at the node
+    /// before it. `value` is the type of the
+    /// node, and `depends` is true if the node reads the input.
+    #[allow(clippy::too_many_arguments)]
+    fn node_body(
+        &mut self,
+        site: &Site,
+        request: &Ty,
+        value: Ty,
+        depends: bool,
+        whole: Whole,
+        forward: &str,
+        unravel: &str,
+    ) -> Result<String, EditError> {
+        let fitting = format!("fits request ({forward} value)");
         // Every value fits the request for a function or an `IO` action, so
         // no request goes on to what the value reads.
         let opaque = value.is_opaque() && request == &constructor_rules::sensitivity_of(&value);
-        let body = if !depends || opaque {
+        Ok(if !depends || opaque {
             format!(
                 "if fits request ({forward} input) then {} else Nothing",
                 self.keep(&fitting)
@@ -514,11 +602,17 @@ impl Compiler<'_, '_> {
             && site.module.is_empty()
             && matches!(&site.expr.node, CExpr::Var(Ref::TopLevel(name)) if name == &self.symbol)
         {
-            self.returned_input(&value, request, &forward, whole)?
-        } else if !site.projections.is_empty() || self.multi_root(&site).is_some() {
-            self.projected_input(&site, request, &forward)?
+            self.returned_input(&value, request, forward, whole)?
+        } else if !site.projections.is_empty() || self.multi_root(site).is_some() {
+            self.projected_input(site, request, forward)?
         } else {
             match &site.expr.node {
+                CExpr::TypeApp(..) => {
+                    let mut head = site.clone().without_type_arguments();
+                    head.ty = Some(value);
+                    let node = self.emit(head, request)?;
+                    format!("{} input current request", node.unravel)
+                }
                 CExpr::Annotated(_, child) => {
                     let mut child = site.child(child);
                     child.ty = Some(value);
@@ -526,7 +620,7 @@ impl Compiler<'_, '_> {
                     format!("{} input current request", node.unravel)
                 }
                 CExpr::Let(bindings, body) => {
-                    let body = self.walker.let_site(&site, bindings, body)?;
+                    let body = self.walker.let_site(site, bindings, body)?;
                     let node = self.emit(body, request)?;
                     format!("{} input current request", node.unravel)
                 }
@@ -555,7 +649,7 @@ impl Compiler<'_, '_> {
                     )
                 }
                 CExpr::Case(scrutinee, arms) => {
-                    self.case_body(&site, scrutinee, arms, request, &forward)?
+                    self.case_body(site, scrutinee, arms, request, forward)?
                 }
                 CExpr::FieldAccess(base, name) => {
                     let projected = site
@@ -566,26 +660,26 @@ impl Compiler<'_, '_> {
                 }
                 CExpr::Tuple(_) => {
                     let (children, rule, input) =
-                        self.walker.default_product_rule(&site, request)?;
-                    self.unravel_apply(&rule, children, input, &forward, None)?
+                        self.walker.default_product_rule(site, request)?;
+                    self.unravel_apply(&rule, children, input, forward, None)?
                 }
                 CExpr::Record(_, _) | CExpr::RecordUpdate(_, _) => {
-                    let (constructor, fields) = self.walker.record_fields(&site)?;
-                    self.constructed(&site, &constructor, fields, request, &forward)?
+                    let (constructor, fields) = self.walker.record_fields(site)?;
+                    self.constructed(site, &constructor, fields, request, forward)?
                 }
                 CExpr::List(_) => {
                     let fields = site.list_fields().ok_or_else(|| {
                         EditError::Unsupported("empty generated list has no editable fields".into())
                     })?;
                     self.constructed(
-                        &site,
+                        site,
                         &GlobalName {
                             module: vec!["Prelude".into()],
                             name: ":".into(),
                         },
                         fields.into(),
                         request,
-                        &forward,
+                        forward,
                     )?
                 }
                 CExpr::Negate(child) => {
@@ -605,37 +699,29 @@ impl Compiler<'_, '_> {
                             ..site.clone()
                         },
                         request,
-                        &forward,
+                        forward,
                     )?
                 }
                 CExpr::App(_, _) | CExpr::BinOp(_, _, _) => {
-                    self.application(&site, request, &forward)?
+                    self.application(site, request, forward)?
                 }
                 _ => return unsupported("no generated body reverse route for this expression"),
             }
-        };
-        // Match the source walker's no-op semantics while retaining a guard for
-        // siblings that may subsequently change this same input.
-        let body = format!(
-            "if fits request ({forward} {}) then {} else\n{}",
-            self.current_value(),
-            self.keep(&fitting),
-            indent(&body)
-        );
-        self.declarations.push_str(&format!(
-            "{unravel} :: {} -> {} -> {} -> {}\n{unravel} input current request =\n{}",
-            self.input.source(),
-            self.carried().source(),
-            request.source(),
-            optional(self.returned()).source(),
-            indent(&body)
-        ));
-        Ok(Node {
-            value: node_value,
-            forward,
-            unravel,
-            depends,
         })
+    }
+    /// The expression that is true if `request`, of the type `ty`, is the open
+    /// request of its type (`Walker::open_request`).
+    /// `value` is the type of the value that the request is for.
+    fn is_open(&mut self, ty: &Ty, value: &Ty) -> String {
+        let Some(open) = self.walker.open_request(ty, Some(value)) else {
+            return "False".into();
+        };
+        let name = format!("{}Open{}", self.prefix, self.declarations.len());
+        self.declarations.push_str(&format!(
+            "{name} :: {} -> Bool\n{name} request = case request of\n  {open} -> True\n  _ -> False\n",
+            ty.source()
+        ));
+        format!("{name} request")
     }
     fn application(
         &mut self,
