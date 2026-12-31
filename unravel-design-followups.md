@@ -207,27 +207,49 @@ there, and the first two need a decision:
 
 Not covered by the audit: inputs supplied by the host, and `IO` programs.
 
-### Candidate, P0: granular pins, and `Sensitivity` built for real
+### Deferred: partial pins
 
-Priority: P0. `Feed.pinned` has the type `Sensitivity a`, and `zipWith` and
-`Map.insertWith` pass the pin of each element to the unravel of their function.
-The engine still builds `exactly value` or `anything` for an input. The next
-step is a pin that names the fixed parts of a list, a record or a constructor.
-The paragraphs on the spine of a list literal, on deletion and on
-`SimpleListConstriction` describe the list rearrangement of pull request #142,
-which was reverted (§6). Read them as notes on that build.
+Partial pins were built in
+[pull request #202](https://github.com/minimapletinytools/knot/pull/202) and are
+deferred: the pull request is not merged. It has the code, the measurements and the
+discussion.
 
-**The problem.** An unravel with several inputs sees each input as
-`Feed a`, so an input is pinned as a whole or not at
-all. The engine's own pins are finer: it pins source nodes. A list whose
-second element is decided, or whose spine (which elements it has, in what
-order) is decided while its elements are free, has `pinned = anything` for the
-unravel. This cannot cause a wrong edit, because the engine enforces its pins
-after the unravel answers: a request that reaches a pinned source value it
-does not fit is a snag or a failed validation. What it costs is routing. An
-unravel such as `<>` cannot send a request away from the part of an input that
-is pinned, because it cannot see that part. It finds out only when the request
-it sent snags, and then the whole input is pinned.
+**The limitation without them.** A function with an unravel of its own cannot learn
+which part of an input is stuck. It learns only that the whole input is. With a
+read-only `k = 10` and `m = 3`, asked for `Vec 20 9 50`:
+
+```knot
+add a b = Vec (a.x + b.x) (a.y + b.y) (a.z + b.z)
+program = add (Vec k 1 k) (Vec 2 m 5)      -- the edit: add (Vec k 6 k) (Vec 10 m 40)
+```
+
+If `add` has no attached unravel, the engine goes through its body and finds the edit.
+Each of the three `+` has two inputs of its own, so a snag in one does not affect the
+others.
+
+If `add` has an attached `🧶add`, the engine makes one call for all three fields, and
+refuses the edit:
+
+1. `🧶add` requests `Vec 18 6 45` of the left input. The first `k` cannot become 18 and
+   snags.
+2. The constructor `Vec` has no other place to send that request, so the whole left
+   input snags, and the engine pins all of it. The `1` is now pinned too.
+3. `🧶add` runs again and requests `Vec 10 8 40` of the right input. `m` cannot become
+   8 and snags. Both inputs are stuck.
+
+A partial pin tells `🧶add` which fields are fixed: `pinned` is
+`Vec (exactly 10) anything (exactly 10)` for the left input. `zipWith` and `map` have
+the same limitation, because they divide a request over the elements of a list:
+`zipWith (+) [k, 1, k] [2, m, 5]` asked for `[20, 9, 50]` is refused.
+
+**Why it is deferred.** Partial pins gained 250 edits in 16,900 random programs with
+many read-only values, of which the engine edits about 8,000.
+The cost is a second search step, which makes a refused edit
+about 20% slower, and a walk over the source that finds the fixed parts.
+
+The paragraphs below on the spine of a list literal and on deletion describe the
+list rearrangement of pull request #142, which was reverted (§6). Read them as notes on
+that build.
 
 **What the code does today.**
 
@@ -262,34 +284,6 @@ it sent snags, and then the whole input is pinned.
   made inside a deleted element is a conflict when the literal is written. The
   final validation checks every request against the new list.
 
-**The proposal.** `pinned` describes what is fixed in the input, part by part:
-`Prepend anything (Prepend (exactly 5) AnyRemainder)` says that the second
-element is fixed at 5. An unravel may still take plain values and ignore pins.
-`anything` for a part says that the engine does not know the part to be fixed.
-`Sensitivity (List a)` cannot say that the number of elements is fixed and an
-element is free without a request for each element.
-
-**What it needs.**
-
-- `Sensitivity` exists as a type: a data family with an instance for each
-  built-in type and each data type, and a `Constriction` instance for each
-  (§2 below). The engine splits a request of it at a written-out value and
-  converts a request to or from it at a first-order call (§2, "Conversions
-  of requests"). The unravels on the way to a pin have to take `Sensitivity`
-  requests, or a request type with a declared conversion.
-- The engine does not compare a request with a partial pin. A request that
-  reaches a fixed part that it does not fit is a snag there, as it is today.
-
-**Open questions.**
-
-- Whether an unravel with one input then needs a `Feed`. The spec's existing
-  TODO says so: with a partial pin the request no longer either fits or fails
-  as a whole.
-- The cost on an ordinary edit, where nothing is pinned. The description
-  should not be built until an unravel reads it.
-- The order to build in. Lists first, since the spine is the case that has no
-  pin at all today.
-
 ### Candidate: a snag that carries a reason
 
 An unravel answers `Snag` with nothing attached, and the engine reports every
@@ -301,6 +295,121 @@ which the engine passes on when the snag reaches the top and drops when a
 caller routes around it, would let the application say why. Open: the type of
 the reason (a string, or a type the library owns), and which reason is
 reported when several inputs snag.
+
+### Candidate, promising: pin read-only values from the start
+
+The measurements below use the partial pins of pull request #202 (Deferred: partial
+pins, above). Coarse pinning is what the engine does today: an input is pinned as a
+whole or not at all.
+
+An input is pinned for one of three reasons:
+
+| Reason | When the engine knows it |
+| --- | --- |
+| it is read-only: it is written in belayed or library source, and so is everything it depends on | from the source, before it calls the first unravel |
+| a pass decided every source value it depends on | after that pass |
+| a request for it snagged | after that snag |
+
+Outside the passes, the engine does not use the first reason. It sends a request to
+a read-only value, which snags, and then calls the unravel again. The proposal
+is to give `pinned` for the first reason in the first call.
+
+| The input is | `pinned` |
+| --- | --- |
+| a read-only primitive | `exactly value` |
+| a constructor application, a list, a tuple or a record | built from the pin of each part |
+| a name | the pin of its definition |
+| a function call where the function, its arguments and everything they use are read-only | `exactly value`. The engine has the value from running the program, so it does not have to know how the function works |
+| any other function call | `anything` |
+
+A read-only definition can use a value that can change. With a belayed
+`xs = [p, 2]` and a `p` that can change, only the `2` and the length of `xs` are fixed.
+The engine must therefore follow every name that a definition reaches, also through a
+function, a lambda or an instance method of the entry file. A use marked `#splice`
+or `#cleat` is not pinned: the engine can replace the first, and can write a lasher
+after the second.
+
+**Measured on 2026-12-30**, with a prototype and 16,900 random programs:
+
+| The engine pins read-only values from the start, and uses | Lost edits | Gained edits |
+| --- | --- | --- |
+| coarse pinning only | 0 | 2 |
+| coarse pinning, then partial pins | 0 | 253, against 250 without the change |
+
+The change mostly saves attempts, because the engine finds the same pins later
+through snags. It helps an edit that is close to a limit: 17 uses of a read-only `k`
+exceed the limit of 16 snag pins today, and fit with the change. It is worth more if
+the engine gives partial pins in every call: an edit of a belayed list of 2,000
+elements then took 2.9 s in place of 11.3 s.
+
+### Candidate, promising: partial snags
+
+Partial snags need partial pins (above) to pass the stuck parts on to an unravel.
+
+A snag is about the whole output of a call, so the engine pins the whole input
+that the call is. That also pins the parts that could change. With a belayed `k = 7`:
+
+```knot
+zipWith (+) (zipWith (+) [k, k, k] [k, 5, k]) [1, k, 1]   -- request: exactly [22, 22, 22]
+```
+
+The inner `zipWith` returns `[14, 12, 14]`. Its first and last elements are stuck at
+14, and its second becomes 15 if the `5` becomes `8`. The snag at the first element pins
+all three, and the edit fails. Partial pins do not help: the inner list is a
+function call, so its pin is `anything`.
+
+A partial snag holds a `Sensitivity` of the output, in the same form as `pinned`:
+`exactly` the current value for a part that is stuck, and `anything` for every other
+part.
+
+```knot
+SnagIn (Sensitivity.List (Prepend (exactly 14) (Prepend anything (Prepend (exactly 14) AnyRemainder))))
+```
+
+The engine adds it to the pin of the input that the call is, and calls the unravel
+above again. In the example the outer `zipWith` then sends the first and last
+requests to its right input, where both `1`s become `8`, and the second to the inner
+`zipWith`, where the `5` becomes `8`.
+
+- `Snag` still means that the whole output is stuck. An unravel does not have to
+  name parts.
+- If the unravel above takes plain values, it cannot see the parts, and the
+  engine pins the whole input.
+- `Unravelled s` becomes `Unravelled out s`, so the signature of every unravel changes.
+- A `do` block ends at the first snag. An unravel that names parts has to try each
+  part and combine the answers itself.
+
+**Measured on 2026-12-30**, with a prototype and 3,000 random programs with nested
+calls. All rows pin read-only values from the start:
+
+| The engine uses | Lost edits | Gained edits |
+| --- | --- | --- |
+| coarse pinning, then partial pins | 0 | 33 |
+| coarse pinning, then partial pins and partial snags | 0 | 33 |
+| partial pins in every call | 18 | 109 |
+| partial pins and partial snags in every call | 15 | 123 |
+
+In the first two rows both steps share one limit of 512 queries, and coarse pinning uses
+most of it. A second measurement gave the step with partial pins limits of its own, of
+the same size. It compares each variant with coarse pinning, then partial pins, under
+the shared limits, on all 16,900 programs:
+
+| The second step has its own limits, and uses | Lost edits | Gained edits, nested programs | Gained edits, other programs | Time of refused edits, other programs |
+| --- | --- | --- | --- | --- |
+| partial pins | 0 | 84 | 150 | 17% longer |
+| partial pins and partial snags | 0 | 98 | 149 | 27% longer |
+
+- Limits of its own for the second step give most of the gain, and need no change to the
+  language.
+- Partial snags add 13 edits to that. Most of them have the pattern of the example above:
+  the inner list is stuck at one element, and the other input of the outer call is
+  stuck at another.
+- No limit that was tried, up to 4 times the size, finds the edit of the example without
+  partial snags.
+- Only `map` and `zipWith` returned partial snags in this measurement.
+
+Partial snags therefore wait until programs need this pattern. The gain does not yet
+pay for a change to the signature of every unravel.
 
 ### Candidate: better handling of `if` and `case` branches
 
@@ -446,7 +555,7 @@ Questions to answer before building it:
   type holds another request type and does not define `alreadyFits` would
   cover it.
 - **Generated request types.** A `Sensitivity` type that the compiler
-  generates (see the granular pins follow-up) needs a generated
+  generates (see Deferred: partial pins) needs a generated
   `alreadyFits` as well.
 - **Whether lash removal needs it.** Lash removal is the second case. Design
   the two together, and add the method only if both use it.

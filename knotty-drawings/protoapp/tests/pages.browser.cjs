@@ -311,6 +311,21 @@ async function checkLanternWaddle(page) {
     const draggedLines = dragged.filter((line, i) => line !== edited.split("\n")[i]);
     assert.equal(draggedLines.length, 1, draggedLines.join("\n"));
     assert.match(draggedLines[0], /Opening \{ x = \(.*\), y = \(.*\), panes = 2 \}/);
+    // A drag of the wall is kept when the edit makes its line longer than the lint allows.
+    const wall = await page.locator('#stage svg [data-key="0"]').boundingBox();
+    await page.mouse.click(wall.x + 10, wall.y + 10);
+    await page.locator(".geometry-move").waitFor({ state: "attached" });
+    await page.mouse.move(wall.x + 10, wall.y + 10);
+    await page.mouse.down();
+    await page.mouse.move(wall.x + 35, wall.y + 25, { steps: 5 });
+    await page.waitForTimeout(300);
+    await page.mouse.up();
+    await page.waitForFunction(() => !geometryDrag && !paintPicker);
+    const walled = (await page.evaluate(async () =>
+      (await (await window.drawingGraphHost.request("/api/scene")).json()).source)).split("\n");
+    const wallLines = walled.filter((line, i) => line !== dragged[i]);
+    assert.equal(wallLines.length, 1, await page.locator("#edit-status").innerText());
+    assert(wallLines[0].length > 100, wallLines[0]);
     await page.goto(base + "unravel/?story=tidy-source-after-growth");
     assert(await page.getByRole("navigation", { name: "Unravelling stories" }).isHidden());
     const grown = page.frameLocator("#drawing");

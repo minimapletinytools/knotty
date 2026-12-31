@@ -372,7 +372,20 @@ function setupCanvas() {
     if (event.button === 1) event.preventDefault();
   });
 
-  new ResizeObserver(() => { if (shapeTool?.gesture) stopShape(); if (geometryDrag && !geometryDrag.ended) finishGeometryDrag(false); updateBoxes(); }).observe(canvas);
+  // A resize moves the drawing under the pointer, so it ends a gesture. A text
+  // change beside the canvas, e.g. the lint of the source pane, can change the
+  // height by a fraction of a pixel: keep the gesture then.
+  let canvasSize = canvas.getBoundingClientRect();
+  new ResizeObserver(() => {
+    const size = canvas.getBoundingClientRect();
+    const resized = Math.abs(size.width - canvasSize.width) >= 1 || Math.abs(size.height - canvasSize.height) >= 1;
+    if (resized) {
+      canvasSize = size;
+      if (shapeTool?.gesture) stopShape();
+      if (geometryDrag && !geometryDrag.ended) finishGeometryDrag(false);
+    }
+    updateBoxes();
+  }).observe(canvas);
 }
 
 // The deepest keyed node under the pointer; clicking the bare page selects nothing.

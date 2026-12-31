@@ -333,6 +333,7 @@ plus plain shared   -- asking plain snags, so it is pinned and the `plus` unrave
 plus plain plain    -- both snag, so unravelling has failed at `plus` and the call is spliced
 ```
 
+- the engine stops an attempt at its first snag, pins that one input and calls the unravel again. It does this even if there are more snags to be found in the attempt, because the next call can send different requests. e.g. `x * 2` with `x :: Int` snags for 21 and not for 22, so a pin from the request for 21 would be wrong if the next request is 22
 - a `#splice` value has no inputs, so a snag inside it has failed at that use and it is spliced. e.g. `set_fill tomato` asked for blue becomes `set_fill (Rgb 0 0 255)`
 - `rings * 10` asked for 45 with `rings :: Int`. `rings` would need to be 4.5, which is not an `Int`. That is a snag in the `rings` input, so `*` sends the request to its other input and the `10` becomes `15`
 - `(rings * 7) + 0` asked for 45 with `rings = 4`. `+` requests 45 of `rings * 7`. Neither 45 / 7 nor 45 / 4 is an `Int`, so both inputs of `*` snag and `*` answers `Snag`. The engine pins the left input of `+` at 28 and calls `+` again, and `+` requests 17 of the `0`
