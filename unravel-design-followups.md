@@ -1,4 +1,4 @@
-<!-- 🤖🤖🤖🤖🤖🤖 -->
+<!-- 🧑🤖🤖🤖🤖🤖 -->
 # Unravel design follow-ups
 
 Updated 2026-11-26 · Open work only.
@@ -2057,14 +2057,9 @@ This is the main thing the Bézier demo runs into
 current way around it is a whip on the shared value (§5), or a wrapper function
 with its own rule (`06-04-wrapper-with-a-rule`).
 
-To design: unravels on function types themselves, so that a request on `f x`
-can reach `x`, possibly through `f`'s own rule. Open questions:
+"Unravelling into the callbacks of higher-order functions" below is the design that lets a request on
+`f x` reach `x`. These questions stay open after it:
 
-- How shared requests are reconciled when several elements ask for different
-  values of the one captured `x`.
-- What provenance a generated lambda needs to carry a route back to an
-  enclosing editable input. Until that exists, such captures reject; they are
-  not silently treated as one more editable argument.
 - (V2, to consider) Editing the callback's own code is the same idea: a
   request on the function value, unravelled into the lambda's source. In
   `map (\x -> circle x 80 18) xs`, moving one circle in `y` can only be done by
@@ -2077,6 +2072,114 @@ can reach `x`, possibly through `f`'s own rule. Open questions:
 - Generated bodies for a partial application need a concrete source body
   today ("generated callback partial application needs a concrete source
   body").
+
+### Unravelling into the callbacks of higher-order functions (designed, not built)
+
+The engine treats an argument that a callback was supplied with as an input of
+the callback, and sends a request to it. A value that a lambda captures stays
+pinned.
+
+| Callback | Value | Can an edit change the value? |
+| --- | --- | --- |
+| `map (f x) ys`, where `f` is a named function | `x` | Yes. The request has the type that the unravel of `f` returns for that argument. |
+| `map (\y -> y + k) ys` | `k` | No. |
+| `map f ys` | none | |
+
+To let an edit change `k`, the author lifts the lambda to a named function
+that takes `k` as an argument, e.g. `map (add k) ys`. The language needs no
+annotation for this: the signature of the unravel of `add` already declares a
+request for every argument.
+
+#### Example
+
+`draw_window` draws one window as a group, and draws the panes of the window
+with a second `map`:
+
+```knot
+facade_windows = map draw_window windows
+
+draw_window w = group
+    ( [rect w.x w.y 40 50]
+        <> map (draw_pane w) (enumFromTo 0 (w.panes - 1))
+    )
+
+🧶draw_pane :: (Feed Opening, Feed Int) -> Sensitivity Node
+           -> Unravelled (Sensitivity Opening, Sensitivity Int)
+```
+
+A drag of the window by 10 asks every shape of the group to move:
+
+| Shape | Request for `w` |
+| --- | --- |
+| The frame `rect w.x w.y 40 50` | `x = 115` |
+| Each pane, through `🧶draw_pane` | `x = 115` |
+
+The engine joins these requests with `combine` and sends `x = 115` to the
+argument of `draw_window`. The outer `map` sends that request to the entry of
+the window in `windows`. Today the engine refuses this edit with "nested
+callback captures its enclosing editable input".
+
+#### The request for a function input
+
+The request for a function input of a higher-order function is the request for
+the supplied arguments of the callback. `Unraveller` gains the type parameter
+`sC` for that request, and the unravel of the callback returns it beside the
+request for the argument:
+
+```knot
+data Unraveller a b sIn sOut sC = Unraveller
+  { forward :: a -> b
+  , unravel :: a -> sOut -> Unravelled (sC, sIn)
+  }
+```
+
+| Callback | `sC` |
+| --- | --- |
+| A named function with no supplied argument, or a lambda | `()` |
+| `f x` | The request type of `x` in the unravel of `f` |
+| `f x y` | The pair of the request types of `x` and `y` |
+
+The unravel of a higher-order function returns one `sC` as the request for its
+function input. It joins the `sC` of every call of the callback with `combine`
+and returns `Snag` when two of them do not combine. In `🧶map`:
+
+```knot
+Prepend r more -> do
+    (c, a)     <- f.unravel x r
+    (cs, rest) <- walk xs more
+    both       <- orSnag (combine c cs)
+    pure (both, Prepend a rest)
+```
+
+The rule does not depend on lists. Every higher-order function that calls its
+callback, e.g. a fold or a function that builds a list from an index, joins
+one `sC` per call in the same way.
+
+The engine sends the `sC` request to the expressions that the source supplies
+to the callback, as it sends a request to any other input. A supplied
+expression that reads the argument of an enclosing callback sends its request
+to that argument, where the request joins the other requests of the body.
+
+#### A supplied argument that several calls share
+
+Several calls of one callback share its supplied arguments, in `map` and in a
+chain such as `twice (add k) x`. This is the case of one input with several
+uses that the engine already solves for source: it joins the requests, changes
+one value, evaluates the program again and checks every request
+([shared-input solving](compiler/knot-workbench/shared-input-solving.md)).
+Supplied arguments need no rule of their own.
+
+#### Open questions
+
+- Every higher-order unravel in the Prelude changes its signature to return
+  `sC`.
+- An expression such as `if b then f x else g y` chooses between callbacks
+  whose `sC` types differ. `Unraveller` has one `sC`.
+- A lambda cannot declare a capture as an input. If lifting the lambda to a
+  named function is too heavy in practice, a marker on the lambda is the
+  alternative.
+- A lambda that captures the argument of an enclosing callback is refused
+  today. This design can keep the refusal or pin the capture.
 
 ### Requests that converge inside a callback body (not built)
 

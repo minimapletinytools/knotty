@@ -296,6 +296,21 @@ async function checkLanternWaddle(page) {
     const edited = await page.evaluate(async () =>
       (await (await window.drawingGraphHost.request("/api/scene")).json()).source);
     assert.deepEqual([...edited.matchAll(/^    [\[,].*panes = \(?(\d)\)? }$/gm)].map(m => m[1]), ["2", "5", "2"]);
+    // A drag moves one window and keeps its panes.
+    const firstWindow = await page.locator('#stage svg [data-key="1"]').first().boundingBox();
+    const dragX = firstWindow.x + firstWindow.width / 2, dragY = firstWindow.y + firstWindow.height / 2;
+    await page.mouse.click(dragX, dragY);
+    await page.locator(".geometry-move").waitFor({ state: "attached" });
+    await page.mouse.move(dragX, dragY);
+    await page.mouse.down();
+    await page.mouse.move(dragX - 20, dragY + 15, { steps: 5 });
+    await page.mouse.up();
+    await page.waitForFunction(() => !geometryDrag && !paintPicker);
+    const dragged = (await page.evaluate(async () =>
+      (await (await window.drawingGraphHost.request("/api/scene")).json()).source)).split("\n");
+    const draggedLines = dragged.filter((line, i) => line !== edited.split("\n")[i]);
+    assert.equal(draggedLines.length, 1, draggedLines.join("\n"));
+    assert.match(draggedLines[0], /Opening \{ x = \(.*\), y = \(.*\), panes = 2 \}/);
     await page.goto(base + "unravel/?story=tidy-source-after-growth");
     assert(await page.getByRole("navigation", { name: "Unravelling stories" }).isHidden());
     const grown = page.frameLocator("#drawing");

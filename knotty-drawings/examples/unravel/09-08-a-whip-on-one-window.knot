@@ -4,11 +4,13 @@
 -- try: Select a window. Its Panes slider shows the panes of that window, and moving it changes
 --   the entry of that window alone. The windows share one list and one draw_window: the
 --   whipping function set_panes takes the part of the list that the window comes from.
---   A window cannot be dragged here: draw_pane is a callback that captures the window.
+--   Drag a window and its x and y change.
 -- check: whip 0 2 4
 -- source: Opening { x = 105, y = 45, panes = (4) }
 -- check: whip 0 1 1
 -- source: Opening { x = 45, y = 45, panes = (1) }
+-- check: move 3 10 5
+-- source: Opening { x = (175.0), y = (50.0), panes = 2 }
 -- reject: whip 0 0 4
 -- reject: whip 0 1 9
 module Story where
@@ -34,18 +36,26 @@ set_panes count located = case located of
     _ -> AnyRemainder
 
 panes_only :: Int -> Sensitivity Opening
-panes_only count = Sensitivity.Story.Opening.Opening { x = anything, y = anything, panes = exactly count }
+panes_only count =
+    Sensitivity.Story.Opening.Opening { x = anything, y = anything, panes = exactly count }
 
+-- The window is drawn at the origin and moved into place, so a drag changes x and y.
 draw_window :: Opening -> Node
-draw_window w = group
-    ( [rect w.x w.y 40 50 |> set_fill (rgb 70 90 110)]
-        <> map (draw_pane w) (enumFromTo 0 (w.panes - 1))
-    )
+draw_window w = group ([rect 0 0 40 50 |> set_fill (rgb 70 90 110)] <> pane_row w.panes)
+    |> add_transform (Types.Translate w.x w.y)
 
-draw_pane :: Opening -> Int -> Node
-draw_pane w i =
-    let step = 37 / fromIntegral w.panes
-    in rect (w.x + 3 + fromIntegral i * step) (w.y + 3) (step - 3) 44 |> set_fill (rgb 170 210 230)
+#unravel(🧶pane_row)
+pane_row :: Int -> List Node
+pane_row count = map (draw_pane count) (enumFromTo 0 (count - 1))
+
+-- An edit of the drawing keeps the number of panes. Only the whip changes it.
+🧶pane_row :: Int -> ListConstriction (Sensitivity Node) -> Unravelled (Sensitivity Int)
+🧶pane_row count _ = Unravel (exactly count)
+
+draw_pane :: Int -> Int -> Node
+draw_pane count i =
+    let step = 37 / fromIntegral count
+    in rect (3 + fromIntegral i * step) 3 (step - 3) 44 |> set_fill (rgb 170 210 230)
 
 facade_windows :: List Node
 facade_windows = map draw_window windows
